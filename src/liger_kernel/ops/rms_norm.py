@@ -559,6 +559,7 @@ def _rms_group_norm_backward_kernel(
     rows_per_program,
     casting_mode: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    COMPUTE_DW: tl.constexpr,
 ):
     """
     Grouped RMSNorm backward. The grid is (num_row_blocks * n_groups,); program `pid` handles the
@@ -596,10 +597,12 @@ def _rms_group_norm_backward_kernel(
 
         rstd_row = tl.load(rstd_base)
         dX_row, dW_update = _rms_group_norm_backward_row(dY_row, X_row, W_row, rstd_row, n_cols, casting_mode, X_dtype)
-        dW_row += dW_update
+        if COMPUTE_DW:
+            dW_row += dW_update
         tl.store(dx_base + col_offsets, dX_row, mask=mask)
 
-    tl.store(dW_ptr + pid * dW_row_stride + col_offsets, dW_row, mask=mask)
+    if COMPUTE_DW:
+        tl.store(dW_ptr + pid * dW_row_stride + col_offsets, dW_row, mask=mask)
 
 
 @triton.jit
@@ -895,7 +898,9 @@ def rms_group_norm_backward_add2(
     )
 
 
-def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warps, in_place, row_mode, needs_dw=None, *, n_groups=None):
+def rms_norm_backward(
+    dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warps, in_place, row_mode, needs_dw=None, *, n_groups=None
+):
     shape = dY.shape
     dim = shape[-1]
 
@@ -909,7 +914,10 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
 
         # Programs are (row_block, group) pairs and each writes one complete compact group slice.
         # No columns are left unwritten, so this workspace does not need a zero-fill.
-        _dW = torch.empty((sm_count * n_groups, group_size), dtype=torch.float32, device=W.device)
+        compute_dw = needs_dw is None or needs_dw
+        _dW = (
+            torch.empty((sm_count * n_groups, group_size), dtype=torch.float32, device=W.device) if compute_dw else None
+        )
 
         if n_cols > BLOCK_SIZE:
             raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
@@ -933,7 +941,7 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
                 RSTD,
                 RSTD.stride(0),
                 _dW,
-                _dW.stride(0),
+                _dW.stride(0) if compute_dw else 0,
                 n_token_rows,
                 n_groups,
                 n_cols,
@@ -941,10 +949,11 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
                 rows_per_program,
                 casting_mode,
                 BLOCK_SIZE=BLOCK_SIZE,
+                COMPUTE_DW=compute_dw,
                 num_warps=num_warps,
             )
 
-        dW = _dW.view(sm_count, n_groups, group_size).sum(dim=0).reshape(dim).to(W.dtype)
+        dW = _dW.view(sm_count, n_groups, group_size).sum(dim=0).reshape(dim).to(W.dtype) if compute_dw else None
         return dX.view(*shape), dW
 
     dY = dY.view(-1, dim)

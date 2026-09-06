@@ -351,21 +351,78 @@ def test_grouped_backward_fully_overwrites_empty_dx(monkeypatch, dtype):
         num_warps,
         False,
         None,
-        n_groups,
     )
-    expected_dx, expected_dw = rms_norm_backward(*backward_args)
+    expected_dx, expected_dw = rms_norm_backward(*backward_args, n_groups=n_groups)
 
     original_empty_like = torch.empty_like
+    original_empty = torch.empty
 
     def poisoned_empty_like(*args, **kwargs):
         return original_empty_like(*args, **kwargs).fill_(torch.nan)
 
+    def poisoned_empty(*args, **kwargs):
+        return original_empty(*args, **kwargs).fill_(torch.nan)
+
     monkeypatch.setattr(torch, "empty_like", poisoned_empty_like)
-    actual_dx, actual_dw = rms_norm_backward(*backward_args)
+    monkeypatch.setattr(torch, "empty", poisoned_empty)
+    actual_dx, actual_dw = rms_norm_backward(*backward_args, n_groups=n_groups)
 
     assert not torch.isnan(actual_dx).any()
+    assert not torch.isnan(actual_dw).any()
     assert_verbose_allclose(actual_dx, expected_dx, atol=0.0, rtol=0.0)
     assert_verbose_allclose(actual_dw, expected_dw, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("n_groups", [None, 4])
+@pytest.mark.parametrize("needs_dw", [False, True, None])
+def test_rms_norm_backward_preserves_upstream_needs_dw(n_groups, needs_dw):
+    # The upstream trailing positional argument is needs_dw, not n_groups.
+    x = torch.randn(3, 32, device=device, dtype=torch.float32)
+    weight = torch.randn(32, device=device, dtype=torch.float32)
+    grad = torch.randn_like(x)
+    reference_x = x.detach().clone().requires_grad_(True)
+    reference_weight = weight.detach().clone().requires_grad_(True)
+    grouped = reference_x.reshape(3, n_groups or 1, -1)
+    reference = (grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + 1e-6)).reshape_as(x)
+    (reference * (1.0 + reference_weight)).backward(grad)
+    _, saved_x, rstd, block_size, num_warps, casting_mode = rms_norm_forward(
+        x, weight, 1e-6, 1.0, "gemma", None, n_groups=n_groups
+    )
+    dx, dw = rms_norm_backward(
+        grad, saved_x, weight, rstd, 1.0, casting_mode, block_size, num_warps, False, None, needs_dw, n_groups=n_groups
+    )
+    torch.testing.assert_close(dx, reference_x.grad, atol=2e-5, rtol=2e-5)
+    if needs_dw is False:
+        assert dw is None
+    else:
+        torch.testing.assert_close(dw, reference_weight.grad, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("n_groups, has_weight", [(None, False), (None, True), (4, True)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rms_norm_frozen_weight_autograd(n_groups, has_weight, dtype):
+    if dtype == torch.bfloat16 and not supports_bfloat16():
+        pytest.skip("bfloat16 not supported on this GPU")
+    x = torch.randn(3, 32, device=device, dtype=dtype).requires_grad_(True)
+    weight = torch.randn(32, device=device, dtype=dtype) if has_weight else None
+    grad = torch.randn_like(x)
+    ref_x = x.detach().clone().requires_grad_(True)
+    grouped = ref_x.float().reshape(3, n_groups or 1, -1)
+    ref = (grouped * torch.rsqrt(grouped.square().mean(-1, keepdim=True) + 1e-6)).reshape_as(ref_x)
+    if weight is not None:
+        ref = ref * (1.0 + weight.float())
+    ref = ref.to(dtype)
+    ref.backward(grad)
+    args = (x, weight, 1e-6, 1.0, "gemma", False, None)
+    if n_groups is not None:
+        args += (n_groups,)
+    output = LigerRMSNormFunction.apply(*args)
+    output.backward(grad)
+    tol = 2e-5 if dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(output, ref, atol=tol, rtol=tol)
+    torch.testing.assert_close(x.grad, ref_x.grad, atol=tol, rtol=tol)
+    if weight is not None:
+        assert weight.grad is None
 
 
 def test_grouped_requires_elementwise_affine_weight():
