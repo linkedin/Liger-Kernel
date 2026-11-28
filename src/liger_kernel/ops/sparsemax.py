@@ -7,64 +7,99 @@ import triton.language as tl
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import ensure_contiguous
 
+# Cap on the fixed-point steps of the forward threshold search. Rows that have not settled by then
+# take the bisection fallback in _sparsemax_forward_kernel, so the cap does not change the result
+# (up to rounding).
+_SPARSEMAX_MAX_FIXED_POINT_STEPS = 32
+
+
+@triton.jit
+def _add_pairs(a_sum, a_cnt, b_sum, b_cnt):
+    return a_sum + b_sum, a_cnt + b_cnt
+
+
+@triton.jit
+def _support_sum_and_size(z, tau):
+    # sum and size of {z > tau} in a single reduction
+    in_support = z > tau
+    return tl.reduce((tl.where(in_support, z, 0.0), in_support.to(tl.int32)), 0, _add_pairs)
+
+
+@triton.jit
+def _sparsemax_threshold_fixed_point(z, tau, s, k, k_prev, MAX_STEPS: tl.constexpr):
+    # tau <- (sum_{z > tau} z - 1) / |{z > tau}| (Michelot). Started at or below the threshold, tau
+    # never decreases and {z > tau} only shrinks, so the loop stops once the support size stops
+    # shrinking. Equal sizes mean a fixed point, where tau is the sort-based formula over the same
+    # support. A size that grows back can only come from rounding when an entry lies within
+    # rounding of tau; tau is then already the threshold to rounding, and is kept.
+    step = tl.zeros((), tl.int32)
+    while (k < k_prev) & (step < MAX_STEPS):
+        tau = (s - 1.0) / k.to(tl.float32)
+        k_prev = k
+        s, k = _support_sum_and_size(z, tau)
+        step += 1
+    return tau, s, k, k_prev
+
 
 @triton.jit
 def _sparsemax_forward_kernel(
     x_ptr,
     x_stride_row,
-    sorted_x_ptr,
-    sorted_x_stride_row,
     o_ptr,
     o_stride_row,
     n_cols,
     BLOCK_SIZE: tl.constexpr,
+    MAX_FIXED_POINT_STEPS: tl.constexpr,
     num_warps: tl.constexpr,
 ):
     pid_row = tl.program_id(0).to(tl.int64)
     ptr_x_data_row = x_ptr + pid_row * x_stride_row
-    ptr_sorted_x_data_row = sorted_x_ptr + pid_row * sorted_x_stride_row
     ptr_output_row = o_ptr + pid_row * o_stride_row
 
     offs = tl.arange(0, BLOCK_SIZE)
     mask = offs < n_cols
 
-    z_sorted_block = tl.load(
-        ptr_sorted_x_data_row + offs,
+    x_block = tl.load(
+        ptr_x_data_row + offs,
         mask=mask,
         other=-float("inf"),
         cache_modifier=".cg",
     ).to(tl.float32)
 
     # sparsemax is shift-invariant: subtract the row max so that a large common offset does not
-    # absorb the "- 1" in the threshold (rows whose max is not finite are left unshifted)
-    z_max = tl.load(ptr_sorted_x_data_row).to(tl.float32)
-    z_max = tl.where(tl.abs(z_max) < float("inf"), z_max, 0.0)
-    z_sorted_block = z_sorted_block - z_max
+    # absorb the "- 1" in the threshold (rows whose max is not finite are left unshifted).
+    # A NaN counts as the row max, as in the descending sort this kernel used to take.
+    z_max = tl.max(tl.where(x_block == x_block, x_block, float("inf")), 0)
+    row_is_finite = tl.abs(z_max) < float("inf")
+    z_max = tl.where(row_is_finite, z_max, 0.0)
+    z = x_block - z_max
 
-    z_valid = tl.where(mask, z_sorted_block, 0.0)
-    cssv = tl.cumsum(z_valid, 0)
+    # The threshold solves sum(max(z - tau, 0)) = 1, so it lies in [max(z) - 1, max(z)) = [-1, 0).
+    # Run the fixed point from the lower bound -1 instead of sorting the row. Rows whose max is not
+    # finite keep tau = -1 (an empty support), as before.
+    tau = tl.full((), -1.0, tl.float32)
+    s, k = _support_sum_and_size(z, tau)
+    k_prev = tl.where(row_is_finite, n_cols + 1, k)
+    tau, s, k, k_prev = _sparsemax_threshold_fixed_point(z, tau, s, k, k_prev, MAX_FIXED_POINT_STEPS)
 
-    r = (offs + 1).to(tl.float32)
-    t_vec = (cssv - 1.0) / r
+    if k < k_prev:
+        # Not settled within MAX_FIXED_POINT_STEPS: bisect f(t) = sum(max(z - t, 0)) - 1, which
+        # decreases with f(-1) >= 0 > f(0) = -1, until lo and hi are adjacent floats (every step
+        # moves one end to a float strictly between them). {z > lo} is then the support, and the
+        # fixed point started from lo returns its threshold.
+        lo = tl.full((), -1.0, tl.float32)
+        hi = tl.zeros((), tl.float32)
+        mid = 0.5 * (lo + hi)
+        while (mid > lo) & (mid < hi):
+            f = tl.sum(tl.where(z > mid, z - mid, 0.0), 0) - 1.0
+            lo = tl.where(f >= 0.0, mid, lo)
+            hi = tl.where(f >= 0.0, hi, mid)
+            mid = 0.5 * (lo + hi)
+        s, k = _support_sum_and_size(z, lo)
+        k_prev = k + 1
+        tau, s, k, k_prev = _sparsemax_threshold_fixed_point(z, lo, s, k, k_prev, MAX_FIXED_POINT_STEPS)
 
-    support = (z_sorted_block > t_vec) & mask
-
-    k_int = tl.sum(support.to(tl.int32), 0)
-    k_clamped_int = tl.maximum(k_int, 1)
-    k = k_clamped_int.to(tl.float32)
-
-    s = tl.sum(tl.where(support, z_sorted_block, 0.0), 0)
-
-    tau = (s - 1.0) / k
-
-    x_block = tl.load(
-        ptr_x_data_row + offs,
-        mask=mask,
-        other=0.0,
-        cache_modifier=".cg",
-    ).to(tl.float32)
-
-    y = tl.maximum((x_block - z_max) - tau, 0.0)
+    y = tl.maximum(z - tau, 0.0)
 
     tl.store(
         ptr_output_row + offs,
@@ -118,7 +153,6 @@ def _sparsemax_forward(x: torch.Tensor, dim: int) -> Tuple[torch.Tensor, torch.T
     n_cols = x_sw.size(-1)
     n_rows = x_sw.numel() // n_cols
     x_flat = x_sw.view(n_rows, n_cols)
-    x_sorted_flat = torch.sort(x_flat.float(), dim=-1, descending=True).values
 
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
     out_flat = torch.empty_like(x_flat)
@@ -126,12 +160,11 @@ def _sparsemax_forward(x: torch.Tensor, dim: int) -> Tuple[torch.Tensor, torch.T
     _sparsemax_forward_kernel[grid](
         x_flat,
         x_flat.stride(0),
-        x_sorted_flat,
-        x_sorted_flat.stride(0),
         out_flat,
         out_flat.stride(0),
         n_cols,
         BLOCK_SIZE=BLOCK_SIZE,
+        MAX_FIXED_POINT_STEPS=_SPARSEMAX_MAX_FIXED_POINT_STEPS,
         num_warps=num_warps,
     )
 
