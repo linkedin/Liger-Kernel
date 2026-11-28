@@ -32,9 +32,13 @@ def _sparsemax_threshold_fixed_point(z, tau, s, k, k_prev, MAX_STEPS: tl.constex
     # shrinking. Equal sizes mean a fixed point, where tau is the sort-based formula over the same
     # support. A size that grows back can only come from rounding when an entry lies within
     # rounding of tau; tau is then already the threshold to rounding, and is kept.
+    # The division is IEEE round-to-nearest (tl.math.div_rn; a plain fp32 "/" is approximate on CUDA,
+    # and tl.fdiv ignores ieee_rounding before Triton 3.8). When an entry equals the exact threshold
+    # (common with bf16/fp16 inputs) and the sum is exact, tau lands on that entry and the entry
+    # leaves the support, instead of staying in it with an output of one ulp.
     step = tl.zeros((), tl.int32)
     while (k < k_prev) & (step < MAX_STEPS):
-        tau = (s - 1.0) / k.to(tl.float32)
+        tau = tl.math.div_rn(s - 1.0, k.to(tl.float32))
         k_prev = k
         s, k = _support_sum_and_size(z, tau)
         step += 1

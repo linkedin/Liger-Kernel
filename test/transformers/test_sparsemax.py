@@ -214,6 +214,37 @@ def test_sparsemax_forward_large_magnitude_rows(x, expected):
     torch.testing.assert_close(out, torch.full_like(out, expected), atol=0, rtol=0)
 
 
+def _threshold64(x: torch.Tensor) -> torch.Tensor:
+    # exact sort-based threshold of the (already rounded) rows, in float64
+    xs = torch.sort(x.double(), dim=-1, descending=True).values
+    css = torch.cumsum(xs, dim=-1)
+    r = torch.arange(1, x.size(-1) + 1, device=x.device, dtype=torch.float64)
+    k = (1 + r * xs > css).sum(dim=-1, keepdim=True)
+    return (css.gather(-1, k - 1) - 1) / k
+
+
+@_skip_on_npu
+def test_sparsemax_entries_at_the_threshold():
+    """bf16 rows often hold an entry equal to the exact threshold. Its output must be exactly 0, so
+    that the backward, which takes the support from out > 0, uses the exact support."""
+    set_seed(0)
+    x = _masked_rows(-1e9)(1024, 4096).to(torch.bfloat16)
+    tau = _threshold64(x)
+    support = x.double() > tau
+    assert (x.double() == tau).any(), "the rows should hold entries equal to the exact threshold"
+
+    x_l = x.clone().requires_grad_(True)
+    out = LigerSparsemax(dim=-1)(x_l)
+    assert torch.equal(out > 0, support)
+
+    grad_out = torch.randn_like(out)
+    out.backward(grad_out)
+    go = grad_out.double()
+    k = support.sum(dim=-1, keepdim=True)
+    grad_ref = torch.where(support, go - (go * support).sum(dim=-1, keepdim=True) / k, 0.0)
+    assert_verbose_allclose(x_l.grad.float(), grad_ref.float(), atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("scale", [0.1, 1.0])
 @_skip_on_npu
 def test_sparsemax_forward_bisection_fallback(scale):
