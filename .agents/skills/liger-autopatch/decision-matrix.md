@@ -96,7 +96,7 @@ When analyzing a HuggingFace model for Liger Kernel support, you must resolve th
 **How to detect:** Read the return statement and type annotation:
 - Standard → `LigerCausalLMOutputWithPast`
 - MoE (has `aux_loss`) → `LigerMoeCausalLMOutputWithPast`
-- Custom VL output → create model-specific output class in `output_classes.py`
+- Custom VL output → create model-specific output class in `output_classes.py` and return it via `build_liger_output(...)`
 
 ## 10. Hidden State Access
 

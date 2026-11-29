@@ -50,7 +50,7 @@ Add the function in three locations (maintain alphabetical order):
 
 ### 4. `src/liger_kernel/transformers/model/output_classes.py` (MODIFY if needed)
 
-Only for models needing custom output (MoE with `aux_loss`, VL with `rope_deltas`). Follow the existing guarded-import pattern in the file.
+Only for models needing custom output (MoE with `aux_loss`, VL with `rope_deltas`). Follow the existing guarded-import pattern in the file. Return VL outputs with `build_liger_output(OutputCls, outputs, loss=..., logits=..., token_accuracy=..., predicted_tokens=...)` rather than listing base-model fields, so fields transformers renames (e.g. `past_key_values` → `cache`, `image_hidden_states` → `image_outputs`) pass through.
 
 ### 5. `test/transformers/test_monkey_patch.py` (MODIFY)
 
@@ -71,6 +71,8 @@ See [templates/test-convergence.md](templates/test-convergence.md). Every model 
 - `test/convergence/fp32/test_mini_models_multimodal.py`
 
 Each file needs: imports, availability guard, `MiniModelConfig` entry in `MINI_MODEL_SETUPS` dict, and a `pytest.param` entry in the parametrize block. The `MiniModelConfig` entry is identical across all files for the same model. The `pytest.param` tolerances differ — use bf16 tolerances (looser) for bf16 files and fp32 tolerances (tighter) for fp32 files. Copy tolerance values from a similar existing model (e.g., Llama for dense, Mixtral for MoE).
+
+Entries in the fp32 `MINI_MODEL_SETUPS` are also picked up by `make test-contract` (CPU-only), which checks the patched forward against the transformers forward; run it locally on CPU before the GPU suites.
 
 ### 7. `test/utils.py` (MODIFY)
 
