@@ -13,6 +13,7 @@ from transformers.utils import logging
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerPaliGemmaCausalLMOutputWithPast
+from liger_kernel.transformers.model.output_classes import build_liger_output
 
 logger = logging.get_logger(__name__)
 
@@ -200,12 +201,12 @@ def lce_forward(
         return output
 
     # Return PaliGemma output with token_accuracy field
-    return LigerPaliGemmaCausalLMOutputWithPast(
+    return build_liger_output(
+        LigerPaliGemmaCausalLMOutputWithPast,
+        outputs,
         loss=loss,
         logits=logits,
-        past_key_values=outputs.past_key_values,
-        hidden_states=outputs.hidden_states,
-        attentions=outputs.attentions,
+        # Dropped automatically on transformers versions where this is no longer an output field.
         image_hidden_states=image_features if pixel_values is not None else None,
         token_accuracy=token_accuracy,
         predicted_tokens=predicted_tokens,

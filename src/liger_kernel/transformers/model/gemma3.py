@@ -12,6 +12,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerCausalLMOutputWithPast
 from liger_kernel.transformers.model.output_classes import LigerGemma3CausalLMOutputWithPast
+from liger_kernel.transformers.model.output_classes import build_liger_output
 
 logger = logging.get_logger(__name__)
 
@@ -225,7 +226,9 @@ def multimodal_forward(
         token_type_ids=token_type_ids,
         attention_mask=attention_mask,
         position_ids=position_ids,
-        past_key_values=past_key_values,
+        # Newer transformers renamed this kwarg to `cache` (passed through `**kwargs` by `generate`) and warn
+        # whenever `past_key_values` is passed, even as None, so only forward an explicitly provided cache.
+        **({"past_key_values": past_key_values} if past_key_values is not None else {}),
         inputs_embeds=inputs_embeds,
         use_cache=use_cache,
         labels=labels,
@@ -295,13 +298,11 @@ def multimodal_forward(
         output = output + (predicted_tokens,) if predicted_tokens is not None else output
         return output
 
-    return LigerGemma3CausalLMOutputWithPast(
+    return build_liger_output(
+        LigerGemma3CausalLMOutputWithPast,
+        outputs,
         loss=loss,
         logits=logits,
-        past_key_values=outputs.past_key_values,
-        hidden_states=outputs.hidden_states,
-        attentions=outputs.attentions,
-        image_hidden_states=outputs.image_hidden_states,
         token_accuracy=token_accuracy,
         predicted_tokens=predicted_tokens,
     )

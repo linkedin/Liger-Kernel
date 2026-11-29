@@ -9,6 +9,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils.generic import can_return_tuple
 
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
+from liger_kernel.transformers.model.output_classes import build_liger_output
 
 if TYPE_CHECKING:
     from transformers.cache_utils import Cache
@@ -97,7 +98,9 @@ def lce_forward(
         input_ids=input_ids,
         attention_mask=attention_mask,
         position_ids=position_ids,
-        past_key_values=past_key_values,
+        # Newer transformers renamed this kwarg to `cache` (passed through `**kwargs` by `generate`) and warn
+        # whenever `past_key_values` is passed, even as None, so only forward an explicitly provided cache.
+        **({"past_key_values": past_key_values} if past_key_values is not None else {}),
         inputs_embeds=inputs_embeds,
         pixel_values=pixel_values,
         pixel_attention_mask=pixel_attention_mask,
@@ -148,11 +151,4 @@ def lce_forward(
         output = (logits,) + outputs[1:]
         return (loss,) + output if loss is not None else output
 
-    return SmolVLMCausalLMOutputWithPast(
-        loss=loss,
-        logits=logits,
-        past_key_values=outputs.past_key_values,
-        hidden_states=outputs.hidden_states,
-        attentions=outputs.attentions,
-        image_hidden_states=outputs.image_hidden_states,
-    )
+    return build_liger_output(SmolVLMCausalLMOutputWithPast, outputs, loss=loss, logits=logits)

@@ -3,7 +3,10 @@ Custom output classes for Liger-Kernel that extend transformers' ModelOutput cla
 with optional token accuracy field.
 """
 
+import functools
+
 from dataclasses import dataclass
+from dataclasses import fields
 from typing import Optional
 
 import torch
@@ -231,3 +234,24 @@ if _Qwen3_5MoeCausalLMOutputWithPast is not None:
         rope_deltas: Optional[torch.LongTensor] = None
         token_accuracy: Optional[torch.FloatTensor] = None
         predicted_tokens: Optional[torch.LongTensor] = None
+
+
+@functools.lru_cache(maxsize=None)
+def _output_field_names(output_cls) -> frozenset:
+    return frozenset(field.name for field in fields(output_cls))
+
+
+def build_liger_output(output_cls, base_outputs, **liger_fields):
+    """Build ``output_cls`` from the base model's outputs plus fields computed by the Liger forward.
+
+    Base-model fields are passed through by name instead of being listed explicitly, so fields that
+    transformers renames or replaces across versions (e.g. ``past_key_values`` -> ``cache``, or
+    ``image_hidden_states`` -> ``image_outputs``) reach the output without per-version handling.
+    ``liger_fields`` (``loss``, ``logits``, ``token_accuracy``, ...) take precedence. Keys that are not
+    fields of ``output_cls`` in the installed transformers version are dropped.
+    """
+    field_names = _output_field_names(output_cls)
+    # `ModelOutput.items()` yields only real fields that are set, never deprecated properties.
+    kwargs = {key: value for key, value in base_outputs.items() if key in field_names}
+    kwargs.update((key, value) for key, value in liger_fields.items() if key in field_names)
+    return output_cls(**kwargs)

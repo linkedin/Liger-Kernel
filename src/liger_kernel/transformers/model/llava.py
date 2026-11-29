@@ -8,6 +8,7 @@ import torch
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerLlavaCausalLMOutputWithPast
+from liger_kernel.transformers.model.output_classes import build_liger_output
 
 
 def lce_forward(
@@ -88,7 +89,9 @@ def lce_forward(
         pixel_values=pixel_values,
         attention_mask=attention_mask,
         position_ids=position_ids,
-        past_key_values=past_key_values,
+        # Newer transformers renamed this kwarg to `cache` (passed through `**kwargs` by `generate`) and warn
+        # whenever `past_key_values` is passed, even as None, so only forward an explicitly provided cache.
+        **({"past_key_values": past_key_values} if past_key_values is not None else {}),
         inputs_embeds=inputs_embeds,
         vision_feature_layer=vision_feature_layer,
         vision_feature_select_strategy=vision_feature_select_strategy,
@@ -148,13 +151,11 @@ def lce_forward(
         return output
 
     # Return custom output class with token_accuracy field
-    return LigerLlavaCausalLMOutputWithPast(
+    return build_liger_output(
+        LigerLlavaCausalLMOutputWithPast,
+        outputs,
         loss=loss,
         logits=logits,
-        past_key_values=outputs.past_key_values,
-        hidden_states=outputs.hidden_states,
-        attentions=outputs.attentions,
-        image_hidden_states=outputs.image_hidden_states,
         token_accuracy=token_accuracy,
         predicted_tokens=predicted_tokens,
     )

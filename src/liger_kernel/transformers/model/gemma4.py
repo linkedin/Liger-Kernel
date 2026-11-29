@@ -10,6 +10,7 @@ from transformers.utils import logging
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerCausalLMOutputWithPast
+from liger_kernel.transformers.model.output_classes import build_liger_output
 
 try:
     from liger_kernel.transformers.model.output_classes import LigerGemma4CausalLMOutputWithPast
@@ -187,8 +188,8 @@ def multimodal_forward(
 
     Mirrors :func:`liger_kernel.transformers.model.gemma3.multimodal_forward`
     with Gemma 4-specific kwargs (``pixel_values_videos``, ``input_features``,
-    ``image_position_ids``, ``video_position_ids``, ``mm_token_type_ids``) and
-    output fields (``image_hidden_states``, ``audio_hidden_states``).
+    ``image_position_ids``, ``video_position_ids``, ``mm_token_type_ids``). Image/audio
+    output fields are passed through from the base model's outputs.
 
     The win on Gemma 4 multimodal is large: vocab=262,144 means the (B, T, V)
     fp32 logits tensor is ~17 GB at T=8192 in bf16 (and another ~34 GB once the
@@ -223,7 +224,9 @@ def multimodal_forward(
         position_ids=position_ids,
         image_position_ids=image_position_ids,
         video_position_ids=video_position_ids,
-        past_key_values=past_key_values,
+        # Newer transformers renamed this kwarg to `cache` (passed through `**kwargs` by `generate`) and warn
+        # whenever `past_key_values` is passed, even as None, so only forward an explicitly provided cache.
+        **({"past_key_values": past_key_values} if past_key_values is not None else {}),
         mm_token_type_ids=mm_token_type_ids,
         inputs_embeds=inputs_embeds,
         labels=labels,
@@ -284,14 +287,11 @@ def multimodal_forward(
         output_tuple = output_tuple + (predicted_tokens,) if predicted_tokens is not None else output_tuple
         return output_tuple
 
-    return LigerGemma4CausalLMOutputWithPast(
+    return build_liger_output(
+        LigerGemma4CausalLMOutputWithPast,
+        outputs,
         loss=loss,
         logits=logits,
-        past_key_values=outputs.past_key_values,
-        hidden_states=outputs.hidden_states,
-        attentions=outputs.attentions,
-        image_hidden_states=getattr(outputs, "image_hidden_states", None),
-        audio_hidden_states=getattr(outputs, "audio_hidden_states", None),
         token_accuracy=token_accuracy,
         predicted_tokens=predicted_tokens,
     )
