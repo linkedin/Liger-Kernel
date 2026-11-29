@@ -366,8 +366,10 @@ def get_discovery_failures() -> Dict[str, Tuple[type, str]]:
     return dict(_DISCOVERY_FAILURES)
 
 
-def get_registered(op_name: str, backend: str) -> Optional[OpImpl]:
-    _discover(op_name)
+def get_registered(op_name: str, backend: str, *, discover: bool = True) -> Optional[OpImpl]:
+    """Look up an implementation, optionally discovering candidates first."""
+    if discover:
+        _discover(op_name)
     with _REGISTRY_LOCK:
         return _REGISTRY.get((op_name, backend))
 
