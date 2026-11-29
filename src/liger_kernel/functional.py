@@ -81,7 +81,7 @@ declare_op_locations(
     ),
 )
 
-# SwiGLU: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU.
+# SwiGLU: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU + TileLang on NPU.
 declare_op_locations(
     "swiglu",
     (

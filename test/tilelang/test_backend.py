@@ -1,5 +1,6 @@
 """Verify real TileLang exports and dispatch with LIGER_KERNEL_IMPL=ascend-tilelang."""
 
+import importlib
 import os
 import sys
 
@@ -8,6 +9,9 @@ from unittest import mock
 import pytest
 
 ASCEND_PREFIX = "liger_kernel.ops.backends._ascend."
+TRANSFORMER_MODULES = {
+    "LigerSiLUMulFunction": "liger_kernel.transformers.swiglu",
+}
 
 
 def test_tilelang_device_selection(monkeypatch):
@@ -51,5 +55,25 @@ def test_liger_kernel_impl_ascend_tilelang_routes(_require_ascend950):
 
     from liger_kernel.ops.backends._ascend import ops as triton_ops
 
+    for name in tilelang_ops.__all__:
+        expected = getattr(tilelang_ops, name)
+        assert getattr(ops, name) is expected, name
+        assert expected.__module__.startswith(ASCEND_PREFIX + "ops.tilelang."), name
+
     for name in set(triton_ops.__all__) - set(tilelang_ops.__all__):
         assert getattr(ops, name) is getattr(triton_ops, name), name
+
+    for name, module_path in TRANSFORMER_MODULES.items():
+        assert getattr(importlib.import_module(module_path), name) is getattr(tilelang_ops, name)
+
+
+def test_tilelang_functional_registration(_require_ascend950):
+    import liger_kernel.functional  # noqa: F401
+
+    from liger_kernel.backends.dispatch import resolve_impl
+
+    for op in ("swiglu",):
+        impl = resolve_impl(op, requested="ascend-tilelang")
+        assert impl.impl_name == "ascend-tilelang"
+        adapter = importlib.import_module(ASCEND_PREFIX + op)
+        assert impl.forward is getattr(adapter, f"{op}_ascend_tilelang")
