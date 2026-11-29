@@ -38,6 +38,7 @@ declare_op_locations(
         "liger_kernel.ops.backends._cutedsl.rms_norm",
         "liger_kernel.ops.backends._ascend.rms_norm",
         "liger_kernel.ops.backends._cutile.rms_norm",
+        "liger_kernel.ops.tilelang.ascend.rms_norm",
     ),
 )
 
