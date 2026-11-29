@@ -6,7 +6,9 @@ import os
 import pytest
 
 TILELANG_PREFIX = "liger_kernel.ops.tilelang.ascend."
-TRANSFORMER_MODULES = {}
+TRANSFORMER_MODULES = {
+    "LigerSiLUMulFunction": "liger_kernel.transformers.swiglu",
+}
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("LIGER_KERNEL_IMPL", "").strip().lower() != "ascend-tilelang",
@@ -42,7 +44,7 @@ def test_tilelang_functional_registration():
 
     from liger_kernel.backends.dispatch import resolve_impl
 
-    for op in ():
+    for op in ("swiglu",):
         impl = resolve_impl(op, requested="ascend-tilelang")
         assert impl.impl_name == "ascend-tilelang"
         assert impl.forward.__module__ == TILELANG_PREFIX + op

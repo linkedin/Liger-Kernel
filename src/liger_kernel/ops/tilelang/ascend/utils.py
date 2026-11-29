@@ -1,4 +1,4 @@
-"""Device queries for TileLang Ascend kernels."""
+"""Shared dtype mappings, SIMD helpers and device queries for TileLang Ascend kernels."""
 
 import configparser
 import os
@@ -8,9 +8,31 @@ from functools import cache
 from pathlib import Path
 from typing import Optional
 
+import tilelang.ascend.language as T
 import torch
 
 from liger_kernel.utils import is_npu_available
+
+DTYPE_MAP = {torch.float16: "float16", torch.bfloat16: "bfloat16", torch.float32: "float32"}
+
+
+@T.macro
+def load_float(buf, offset, dtype):
+    if dtype == "float32":
+        value = T.simd.vld(buf[offset])
+    else:
+        packed = T.simd.vld(buf[offset], dist="UNPK_B16")
+        value = T.simd.vcvt(packed, "float32")
+    return value
+
+
+@T.macro
+def store_float(buf, offset, value, dtype):
+    if dtype == "float32":
+        T.simd.vsts(buf[offset], value)
+    else:
+        narrow = T.simd.vcvt(value, dtype, sat=False)
+        T.simd.vsts(buf[offset], narrow, dist="PK_B32")
 
 
 @cache
