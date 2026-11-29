@@ -190,7 +190,7 @@ def fused_scaled_cross_entropy_forward(
 ):
     """Compute per-token NLL and optional entropy in token chunks.
 
-    Returns per-token NLL, optional entropy, and log-sum-exp. When selected
+    Returns FP32 per-token NLL, optional entropy, and log-sum-exp. When selected
     IDs are supplied, appends FP32 selected log-probabilities ``[M,K]``.
     """
     _validate_inputs(_input, weight, target, ignore_index)
@@ -211,12 +211,12 @@ def fused_scaled_cross_entropy_forward(
     block_size = _select_cross_entropy_block_size(V)
 
     nll = torch.empty(BT, dtype=torch.float32, device=_input.device)
-    entropy = torch.empty(BT, dtype=_input.dtype, device=_input.device) if return_entropy else None
+    entropy = torch.empty(BT, dtype=torch.float32, device=_input.device) if return_entropy else None
     lse = torch.empty(BT, dtype=torch.float32, device=_input.device)
     num_selected = selected_token_ids.numel() if selected_token_ids is not None else 0
     selected = nll.new_empty(BT, num_selected) if selected_token_ids is not None else None
     selected_arg = selected if num_selected else nll.view(BT, 1)
-    dummy_entropy = torch.empty(1, dtype=_input.dtype, device=_input.device)
+    dummy_entropy = nll.new_empty(1)
     target = target.contiguous()
 
     for start in range(0, BT, chunk_size):
@@ -468,7 +468,7 @@ class _LigerFusedLinearScaledCrossEntropyCuTileFunction(torch.autograd.Function)
         selected = outputs[3] if selected_token_ids is not None else None
         selected_token_ids = selected_token_ids.contiguous() if selected_token_ids is not None else None
 
-        saved_entropy = entropy if entropy is not None else _input.new_empty(0)
+        saved_entropy = entropy if entropy is not None else nll.new_empty(0)
         ctx.save_for_backward(_input, weight, target, lse, saved_entropy, selected_token_ids)
         ctx.temperature = temperature
         ctx.ignore_index = ignore_index

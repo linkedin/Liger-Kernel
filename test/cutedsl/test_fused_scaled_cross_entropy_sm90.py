@@ -217,10 +217,10 @@ def test_sm90_differentiable_entropy_matches_torch(m_tiles_per_cluster, accum_dt
     ref_nll, ref_entropy = _reference_nll_entropy(xr, wr, target, -100, temperature)
     torch.autograd.backward((ref_nll, ref_entropy), (grad_nll, grad_entropy))
 
-    assert entropy.dtype == torch.bfloat16
+    assert entropy.dtype == torch.float32
     assert entropy[target == -100].count_nonzero().item() == 0
     assert_verbose_allclose(nll.float(), ref_nll.float(), atol=5e-2, rtol=5e-2)
-    assert_verbose_allclose(entropy.float(), ref_entropy.float(), atol=5e-2, rtol=5e-2)
+    assert_verbose_allclose(entropy, ref_entropy, atol=2e-4, rtol=2e-4)
     assert_verbose_allclose(xa.grad.float(), xr.grad.float(), atol=3e-2, rtol=1.5e-1)
     assert_verbose_allclose(wa.grad.float(), wr.grad.float(), atol=3e-2, rtol=1.5e-1)
 
@@ -448,7 +448,7 @@ def test_sm90_m_tiles_values_route_fragment_forward(monkeypatch, m_tiles_per_clu
     def fake_fragment(x, weight, target, temperature, ignore_index, return_entropy, config):
         calls.append((temperature, ignore_index, return_entropy, config))
         zeros = torch.zeros(x.shape[0], device=x.device)
-        entropy = zeros.to(torch.bfloat16) if return_entropy else None
+        entropy = zeros if return_entropy else None
         return zeros, entropy, zeros
 
     monkeypatch.setattr(module, "scaled_ce_forward_fragment", fake_fragment)

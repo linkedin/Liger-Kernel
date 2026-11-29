@@ -47,7 +47,7 @@ def reference(name, x, weight, target, ids, temperature, entropy):
     selected = log_probs[:, ids].masked_fill(~valid[:, None], 0)
     outputs = (nll.masked_fill(~valid, 0),)
     if entropy:
-        ent = -(log_probs.exp() * log_probs).sum(-1).to(x.dtype).masked_fill(~valid, 0)
+        ent = -(log_probs.exp() * log_probs).sum(-1).masked_fill(~valid, 0)
         outputs += (ent,)
     return outputs + (selected,)
 
