@@ -1,4 +1,4 @@
-.PHONY: test test-verbose checkstyle test-convergence test-cutedsl test-cutile test-cute all serve build clean
+.PHONY: test test-verbose checkstyle test-convergence test-contract test-cutedsl test-cutile test-cute all serve build clean
 
 
 all: checkstyle test test-convergence
@@ -10,7 +10,12 @@ test:
 		--ignore=test/cutedsl \
 		--ignore=test/cutile \
 		--ignore=test/cute \
+		--ignore=test/contract \
 		test/
+
+# Command to run CPU-only contract tests: Liger's patched forwards vs. the transformers forwards they replace
+test-contract:
+	python -m pytest --disable-warnings -rs test/contract/ test/transformers/test_model_output_compat.py
 
 # Command to run pytest for CuTe DSL kernel tests
 # Requires nvidia-cutlass-dsl: pip install -e '.[cutedsl]'
@@ -42,6 +47,7 @@ test-verbose:
 		--ignore=test/cutedsl \
 		--ignore=test/cutile \
 		--ignore=test/cute \
+		--ignore=test/contract \
 		test/
 
 # Command to run coverage report
