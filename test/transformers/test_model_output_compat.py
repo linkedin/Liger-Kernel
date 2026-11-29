@@ -126,22 +126,17 @@ def test_muse_glimmer_forward_builds_output_across_contracts(multimodal, return_
     multimodal outputs. This covers the construction path without a GPU.
     """
     pytest.importorskip("transformers.models.muse_glimmer.modeling_muse_glimmer")
+    from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerModelOutputWithPast
+
     from liger_kernel.transformers.model.muse_glimmer import lce_forward
     from liger_kernel.transformers.model.output_classes import LigerMuseGlimmerCausalLMOutputWithPast
 
     hidden_states = torch.randn(1, 2, 4)
     sentinel = BaseModelOutputWithPooling(pooler_output=(torch.randn(1, 4),)) if multimodal else None
-    outputs = SimpleNamespace(
-        last_hidden_state=hidden_states,
-        past_key_values=None,
-        hidden_states=None,
-        attentions=None,
-        image_outputs=sentinel,
-        video_outputs=None,
-        audio_outputs=None,
-        # Only read on older transformers where it is a real field.
-        image_hidden_states=sentinel,
-    )
+    # Newer transformers carry image features in `image_outputs`; older versions in `image_hidden_states`.
+    base_fields = {field.name for field in fields(MuseGlimmerModelOutputWithPast)}
+    image_field = "image_outputs" if "image_outputs" in base_fields else "image_hidden_states"
+    outputs = MuseGlimmerModelOutputWithPast(last_hidden_state=hidden_states, **{image_field: sentinel})
     text_config = SimpleNamespace(
         output_multiplier=1.0,
         final_logit_softcapping=30.0,

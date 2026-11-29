@@ -1,5 +1,3 @@
-import dataclasses
-
 from typing import Optional
 from typing import Tuple
 from typing import Union
@@ -12,6 +10,7 @@ from transformers.utils import can_return_tuple
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMuseGlimmerCausalLMOutputWithPast
+from liger_kernel.transformers.model.output_classes import build_liger_output
 
 
 @can_return_tuple
@@ -76,7 +75,9 @@ def lce_forward(
         video_grid_thw=video_grid_thw,
         attention_mask=attention_mask,
         position_ids=position_ids,
-        past_key_values=past_key_values,
+        # Newer transformers renamed this kwarg to `cache` (passed through `**kwargs` by `generate`) and warn
+        # whenever `past_key_values` is passed, even as None, so only forward an explicitly provided cache.
+        **({"past_key_values": past_key_values} if past_key_values is not None else {}),
         inputs_embeds=inputs_embeds,
         use_cache=use_cache,
         **kwargs,
@@ -138,29 +139,11 @@ def lce_forward(
                 **kwargs,
             )
 
-    # The base transformers output contract shifts across versions: `past_key_values` was
-    # renamed to `cache`, and `image_hidden_states` became a read-only property backed by the
-    # native `image_outputs`/`video_outputs`/`audio_outputs` fields. Forward only the keyword
-    # arguments the installed dataclass actually accepts so the patched forward stays
-    # compatible across transformers versions (otherwise construction raises TypeError on an
-    # unexpected keyword, or AttributeError from the deprecated property on text-only batches).
-    valid_fields = {field.name for field in dataclasses.fields(LigerMuseGlimmerCausalLMOutputWithPast)}
-    past_key_values = getattr(outputs, "past_key_values", None)
-    candidate_kwargs = {
-        "loss": loss,
-        "logits": logits,
-        "hidden_states": outputs.hidden_states,
-        "attentions": outputs.attentions,
-        "token_accuracy": token_accuracy,
-        "predicted_tokens": predicted_tokens,
-        "cache": past_key_values,
-        "past_key_values": past_key_values,
-    }
-    # Only read image_hidden_states when it is a real field (older transformers); on newer
-    # versions it is a deprecated property that raises for text-only batches.
-    for field in ("image_outputs", "video_outputs", "audio_outputs", "image_hidden_states"):
-        if field in valid_fields:
-            candidate_kwargs[field] = getattr(outputs, field, None)
-
-    output_kwargs = {key: value for key, value in candidate_kwargs.items() if key in valid_fields}
-    return LigerMuseGlimmerCausalLMOutputWithPast(**output_kwargs)
+    return build_liger_output(
+        LigerMuseGlimmerCausalLMOutputWithPast,
+        outputs,
+        loss=loss,
+        logits=logits,
+        token_accuracy=token_accuracy,
+        predicted_tokens=predicted_tokens,
+    )
