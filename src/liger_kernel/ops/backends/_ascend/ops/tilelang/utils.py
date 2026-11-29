@@ -8,6 +8,8 @@ import torch
 from liger_kernel.ops.backends._ascend.ub_manager import get_ub_manager
 
 DTYPE_MAP = {torch.float16: "float16", torch.bfloat16: "bfloat16", torch.float32: "float32"}
+# Space for the VF stack and compiler scratch in RMSNorm and FusedMoE.
+UB_RESERVED_BYTES = 16 * 1024
 
 
 @T.macro

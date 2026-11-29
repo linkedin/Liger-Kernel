@@ -10,6 +10,7 @@ import pytest
 
 ASCEND_PREFIX = "liger_kernel.ops.backends._ascend."
 TRANSFORMER_MODULES = {
+    "LigerRMSNormFunction": "liger_kernel.transformers.rms_norm",
     "LigerSiLUMulFunction": "liger_kernel.transformers.swiglu",
 }
 
@@ -72,7 +73,7 @@ def test_tilelang_functional_registration(_require_ascend950):
 
     from liger_kernel.backends.dispatch import resolve_impl
 
-    for op in ("swiglu",):
+    for op in ("swiglu", "rms_norm"):
         impl = resolve_impl(op, requested="ascend-tilelang")
         assert impl.impl_name == "ascend-tilelang"
         adapter = importlib.import_module(ASCEND_PREFIX + op)
