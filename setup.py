@@ -87,6 +87,7 @@ def get_optional_dependencies():
         "prek>=0.2.28",
     ]
     return {
+        "tilelang": ["tilelang>=0.1.15"],
         "cutile": cutile_deps,
         "cutile-tileiras": cutile_tileiras_deps,
         "cutedsl": cutedsl_deps,
