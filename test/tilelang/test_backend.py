@@ -10,6 +10,7 @@ import pytest
 
 ASCEND_PREFIX = "liger_kernel.ops.backends._ascend."
 TRANSFORMER_MODULES = {
+    "LigerFusedMoEFunction": "liger_kernel.transformers.swiglu",
     "LigerRMSNormFunction": "liger_kernel.transformers.rms_norm",
     "LigerSiLUMulFunction": "liger_kernel.transformers.swiglu",
 }

@@ -50,6 +50,12 @@ def get_npu_vector_cores(device_index: int) -> int:
     return max(1, torch.npu.get_device_properties(device_index).vector_core_num)
 
 
+@cache
+def get_npu_cube_cores(device_index: int) -> int:
+    """Return the Cube core count, cached per device."""
+    return torch.npu.get_device_properties(device_index).cube_core_num
+
+
 def get_npu_ub_size() -> int:
     """Return UB capacity in bytes before kernel-specific reservations."""
     return get_ub_manager().ub_capacity_bytes

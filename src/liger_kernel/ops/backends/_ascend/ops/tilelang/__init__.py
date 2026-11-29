@@ -5,6 +5,7 @@ from liger_kernel.ops.backends._ascend.dispatch_common import is_ascend_950_avai
 if not is_ascend_950_available():
     raise RuntimeError("Ascend TileLang requires an available NPU")
 
+from liger_kernel.ops.backends._ascend.ops.tilelang.fused_moe import LigerFusedMoEFunction
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import LigerRMSNormFunction
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import rms_norm_backward
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import rms_norm_forward
@@ -13,6 +14,7 @@ from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import swiglu_backwar
 from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import swiglu_forward
 
 __all__ = [
+    "LigerFusedMoEFunction",
     "LigerRMSNormFunction",
     "LigerSiLUMulFunction",
     "rms_norm_backward",
