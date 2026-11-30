@@ -8,6 +8,7 @@ from test.utils import assert_verbose_allclose
 from test.utils import set_seed
 
 from liger_kernel.ops import LigerFusedLinearCrossEntropyFunction
+from liger_kernel.ops.fused_linear_cross_entropy import fused_linear_cross_entropy_forward
 from liger_kernel.transformers.functional import CrossEntropyOutput
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
@@ -1108,3 +1109,84 @@ def test_correctness_reduction_none_per_token_grad_output(B, T, H, V, bias, dtyp
     assert_verbose_allclose(lig_gw, ref_gw, atol=atol, rtol=rtol)
     if bias:
         assert_verbose_allclose(lig_gb, ref_gb, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for synchronization checks")
+@pytest.mark.parametrize("ce_impl", [None, "nvidia-triton"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("ignored", ["none", "some", "all"])
+@pytest.mark.parametrize("extra_features", [False, True])
+def test_mean_normalization_without_host_sync(ce_impl, dtype, ignored, extra_features):
+    BT, H, V = 41, 32, 127
+    x = (torch.randn(BT, H, device="cuda", dtype=dtype) * 0.1).requires_grad_()
+    w = (torch.randn(V, H, device="cuda", dtype=dtype) * 0.1).requires_grad_()
+    b = torch.randn(V, device="cuda", dtype=dtype, requires_grad=True)
+    target = torch.randint(V, (BT, 2), device="cuda")[:, 0]
+    if ignored == "some":
+        target[::3] = -100
+    elif ignored == "all":
+        target.fill_(-100)
+    kwargs = dict(
+        bias=b,
+        ce_impl=ce_impl,
+        return_z_loss=True,
+        return_token_accuracy=True,
+        return_predicted_tokens=True,
+        label_smoothing=0.1 if extra_features else 0.0,
+        softcap=5.0 if extra_features else None,
+        lse_square_scale=1e-4 if extra_features else 0.0,
+    )
+    with torch.no_grad():
+        fused_linear_cross_entropy_forward(x, w, target, **kwargs)
+    torch.cuda.synchronize()
+    previous_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        # FLCE computes its gradients in forward. Its separate backward scaling
+        # still has a host check and is intentionally outside this regression.
+        with torch.no_grad():
+            loss, z_loss, accuracy, predicted, dx, dw, db = fused_linear_cross_entropy_forward(x, w, target, **kwargs)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_mode)
+
+    logits = (x @ w.t() + b).float()
+    if extra_features:
+        logits = 5.0 * torch.tanh(logits / 5.0)
+    valid = target != -100
+    count = valid.sum()
+    ce = torch.nn.functional.cross_entropy(logits, target, reduction="none", label_smoothing=kwargs["label_smoothing"])
+    z_ref = (kwargs["lse_square_scale"] * logits.logsumexp(-1).square()).masked_fill(~valid, 0)
+    loss_ref = (ce + z_ref).sum() / count.clamp_min(1)
+    grads_ref = torch.autograd.grad(loss_ref, (x, w, b))
+    atol, rtol = (1e-5, 1e-4) if dtype == torch.float32 else (2e-3, 5e-2)
+    torch.testing.assert_close(loss, loss_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(z_loss, z_ref.sum().to(dtype) / count.clamp_min(1), atol=atol, rtol=rtol)
+    for actual, expected in zip((dx, dw, db), grads_ref):
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    torch.testing.assert_close(accuracy, ((logits.argmax(-1) == target) & valid).float().sum() / count, equal_nan=True)
+    torch.testing.assert_close(predicted, logits.argmax(-1).masked_fill(~valid, -1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
+@pytest.mark.parametrize("ce_impl", [None, "nvidia-triton"])
+def test_mean_normalization_cuda_graph_uses_current_targets(ce_impl):
+    x = torch.randn(41, 32, device="cuda", requires_grad=True)
+    w = torch.randn(127, 32, device="cuda", requires_grad=True)
+    target = torch.zeros(41, device="cuda", dtype=torch.long)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), torch.no_grad():
+        for _ in range(3):
+            fused_linear_cross_entropy_forward(x, w, target, ce_impl=ce_impl)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph), torch.no_grad():
+        captured = fused_linear_cross_entropy_forward(x, w, target, ce_impl=ce_impl)
+    for stride in (2, 3, 1):
+        target.fill_(1)
+        target[::stride] = -100
+        graph.replay()
+        with torch.no_grad():
+            expected = fused_linear_cross_entropy_forward(x, w, target, ce_impl=ce_impl)
+        for index in (0, 4, 5):
+            torch.testing.assert_close(captured[index], expected[index])

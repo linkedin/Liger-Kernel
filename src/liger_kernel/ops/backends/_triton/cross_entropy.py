@@ -116,8 +116,8 @@ def cross_entropy_loss_and_grad_triton(
     label_smoothing: float,
     reduction: str,
     softcap: Optional[float],
-    n_non_ignore: int,
-    sum_non_ignore_weight: float,
+    n_non_ignore: int | torch.Tensor,
+    sum_non_ignore_weight: float | torch.Tensor,
     weight_sum: float,
     return_z_loss: bool,
     return_token_accuracy: bool,
@@ -131,6 +131,7 @@ def cross_entropy_loss_and_grad_triton(
     Triton path: writes the gradient **in-place into** ``logits_chunk``
     (matching the existing fused_linear_cross_entropy behaviour — no extra
     allocation). Caller is responsible for accumulating the per-row loss.
+    ``n_non_ignore`` may be a device scalar for asynchronous mean normalization.
 
     Returns:
         ``(loss_1d, z_loss_1d, token_accuracy_1d, predicted_tokens_1d, grad_logits)``
@@ -179,6 +180,7 @@ def cross_entropy_loss_and_grad_triton(
         HAS_WEIGHT=ce_weight is not None,
         HAS_SOFTCAPPING=softcap is not None,
         HAS_GRADIENTS=has_gradients,
+        N_NON_IGNORE_IS_PTR=isinstance(n_non_ignore, torch.Tensor),
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=32 if not is_hip() else 16,
     )
