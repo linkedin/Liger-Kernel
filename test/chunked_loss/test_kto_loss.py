@@ -503,24 +503,28 @@ def test_kto_rewards_sum_with_chunk_size(chunk_size):
 
 
 @pytest.mark.parametrize(
-    "kl_kind, chunk_size",
+    "kl_kind, chunk_size, dtype, average_log_prob, train_weight",
     [
-        ("per_example", 1),
-        ("per_example", 2),
-        ("per_example", 5),
-        ("scalar", 2),
-        ("singleton", 2),
-        ("none", 2),
+        ("per_example", 1, torch.float32, False, True),
+        ("per_example", 2, torch.float32, False, True),
+        ("per_example", 5, torch.float32, False, True),
+        ("per_example", 2, torch.bfloat16, False, True),
+        ("per_example", 2, torch.float32, True, True),
+        ("per_example", 2, torch.float32, False, False),
+        ("scalar", 2, torch.float32, False, True),
+        ("singleton", 2, torch.float32, False, True),
+        ("python_scalar", 2, torch.float32, False, True),
+        ("none", 2, torch.float32, False, True),
     ],
 )
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.parametrize("use_ref_model", [False, True], ids=["policy_only", "reference"])
-def test_kto_kl_chunking(kl_kind, chunk_size, compiled, use_ref_model):
+def test_kto_kl_chunking(kl_kind, chunk_size, dtype, average_log_prob, train_weight, compiled, use_ref_model):
     B, T, H, V = 5, 7, 8, 13
     beta = 0.2
-    x = torch.randn(B, T, H, device=device, requires_grad=True)
-    weight = torch.randn(V, H, device=device, requires_grad=True)
-    bias = torch.randn(V, device=device, requires_grad=True)
+    x = torch.randn(B, T, H, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(V, H, device=device, dtype=dtype, requires_grad=train_weight)
+    bias = torch.randn(V, device=device, dtype=dtype, requires_grad=train_weight)
     target = torch.randint(V, (B, T), device=device)
     target[0, 0] = -100
     target[3, :2] = -100
@@ -533,18 +537,20 @@ def test_kto_kl_chunking(kl_kind, chunk_size, compiled, use_ref_model):
         "per_example": torch.linspace(0.1, 0.9, B, device=device),
         "scalar": torch.tensor(0.3, device=device),
         "singleton": torch.tensor([0.3], device=device),
+        "python_scalar": 0.3,
         "none": None,
     }[kl_kind]
     x_ref = x.detach().clone().requires_grad_(True)
-    weight_ref = weight.detach().clone().requires_grad_(True)
-    bias_ref = bias.detach().clone().requires_grad_(True)
+    weight_ref = weight.detach().clone().requires_grad_(train_weight)
+    bias_ref = bias.detach().clone().requires_grad_(train_weight)
 
     def sequence_logps(input_, weight_, bias_):
         logits = input_ @ weight_.t() + bias_
         logps = F.log_softmax(logits.float(), dim=-1)
         mask = target != -100
         labels = target.masked_fill(~mask, 0)
-        return (logps.gather(-1, labels.unsqueeze(-1)).squeeze(-1) * mask).sum(-1)
+        summed_logps = (logps.gather(-1, labels.unsqueeze(-1)).squeeze(-1) * mask).sum(-1)
+        return summed_logps / mask.sum(-1) if average_log_prob else summed_logps
 
     logratios = sequence_logps(x_ref, weight_ref, bias_ref)
     if use_ref_model:
@@ -556,7 +562,11 @@ def test_kto_kl_chunking(kl_kind, chunk_size, compiled, use_ref_model):
     loss_ref.backward()
 
     loss, aux = LigerFusedLinearKTOLoss(
-        beta=beta, compiled=compiled, use_ref_model=use_ref_model, chunk_size=chunk_size
+        beta=beta,
+        compiled=compiled,
+        use_ref_model=use_ref_model,
+        average_log_prob=average_log_prob,
+        chunk_size=chunk_size,
     )(
         x,
         weight,
@@ -571,8 +581,15 @@ def test_kto_kl_chunking(kl_kind, chunk_size, compiled, use_ref_model):
     loss.backward()
 
     torch.testing.assert_close(loss, loss_ref, atol=1e-6, rtol=1e-5)
-    for actual, expected in [(x.grad, x_ref.grad), (weight.grad, weight_ref.grad), (bias.grad, bias_ref.grad)]:
-        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-4)
+    grads = [(x.grad, x_ref.grad)]
+    if train_weight:
+        grads.extend([(weight.grad, weight_ref.grad), (bias.grad, bias_ref.grad)])
+    else:
+        assert weight.grad is None
+        assert bias.grad is None
+    for actual, expected in grads:
+        atol, rtol = (1e-3, 5e-2) if dtype == torch.bfloat16 else (1e-6, 1e-4)
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
     torch.testing.assert_close(aux[4], rewards_ref[preference_labels].sum(), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(aux[5], rewards_ref[~preference_labels].sum(), atol=1e-5, rtol=1e-5)
 

@@ -35,7 +35,7 @@ class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
         - β: Temperature parameter controlling the strength of the preference signal
         - π(x): Policy (current model)
         - π₀(x): Reference policy (reference model)
-        - KL(π||π₀)_y: KL divergence estimated using the rejected response y
+        - KL(π||π₀)_y: Caller-supplied KL baseline, shared across examples or provided per example
 
         The loss encourages the model to:
         1. Assign higher probability to chosen responses
