@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from transformers import PretrainedConfig
+from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 from transformers.modeling_outputs import MoeModelOutputWithPast
@@ -129,7 +130,10 @@ def test_muse_glimmer_forward_builds_output_across_contracts(multimodal, return_
     from liger_kernel.transformers.model.output_classes import LigerMuseGlimmerCausalLMOutputWithPast
 
     hidden_states = torch.randn(1, 2, 4)
-    sentinel = SimpleNamespace(pooler_output=torch.randn(1, 4)) if multimodal else None
+    # image_outputs is a transformers ModelOutput; newer output classes call `.to_tuple()` on it
+    # when converting to a tuple (return_dict=False), so it must be a real ModelOutput, not a
+    # bare namespace.
+    sentinel = BaseModelOutputWithPooling(pooler_output=torch.randn(1, 4)) if multimodal else None
     outputs = SimpleNamespace(
         last_hidden_state=hidden_states,
         past_key_values=None,
