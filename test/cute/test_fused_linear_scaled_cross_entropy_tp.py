@@ -168,6 +168,8 @@ def _worker(
     tokens=_TOKENS,
     backward_only=False,
     local_vocab: int = _LOCAL_VOCAB,
+    return_entropy: bool = True,
+    capture_forward: bool = False,
 ):
     if implementation == "fallback":
         import liger_kernel.ops.fused_linear_scaled_cross_entropy as frontend
@@ -247,6 +249,8 @@ def _worker(
         target[::19] = _IGNORE_INDEX
         grad_nll = torch.linspace(0.25, 1.0, tokens, device="cuda", dtype=torch.float32)
         grad_entropy = torch.linspace(-0.2, 0.3, tokens, device="cuda", dtype=torch.float32)
+        if not return_entropy:
+            grad_entropy.zero_()
 
         expected_nll, expected_entropy, expected_dx, dz, lse = _reference(
             x.detach(),
@@ -280,12 +284,17 @@ def _worker(
             assert actual_dw.dtype == accum_dtype
             actual_dw = actual_dw.to(weight.dtype)
         else:
-            actual_nll, actual_entropy = LigerFusedLinearScaledCrossEntropyTPFunction.apply(
-                x, weight, target, tp_group, _TEMPERATURE, _IGNORE_INDEX, 1, True, accum_dtype
+            actual = LigerFusedLinearScaledCrossEntropyTPFunction.apply(
+                x, weight, target, tp_group, _TEMPERATURE, _IGNORE_INDEX, 1, return_entropy, accum_dtype
             )
-            torch.autograd.backward((actual_nll, actual_entropy), (grad_nll, grad_entropy))
+            if return_entropy:
+                actual_nll, actual_entropy = actual
+                torch.autograd.backward(actual, (grad_nll, grad_entropy))
+                torch.testing.assert_close(actual_entropy, expected_entropy, atol=3e-4, rtol=3e-4)
+            else:
+                actual_nll = actual
+                actual_nll.backward(grad_nll)
             torch.testing.assert_close(actual_nll, expected_nll, atol=3e-4, rtol=3e-4)
-            torch.testing.assert_close(actual_entropy, expected_entropy, atol=3e-4, rtol=3e-4)
             actual_dx, actual_dw = x.grad, weight.grad
         torch.cuda.synchronize()
 
@@ -301,6 +310,29 @@ def _worker(
         if accum_dtype == torch.float32 and implementation == "native":
             relative_error = (actual_dw.float() - expected_dw).norm() / expected_dw.norm().clamp_min(1e-12)
             assert relative_error.item() < 0.003
+
+        if capture_forward:
+            from liger_cute_kernels import tvm_ffi
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured_nll, captured_lse, captured_entropy = tvm_ffi.fused_linear_scaled_cross_entropy_forward(
+                    x,
+                    weight,
+                    target,
+                    local_start,
+                    _IGNORE_INDEX,
+                    1.0 / _TEMPERATURE,
+                    team_handle,
+                    return_entropy,
+                )
+            for _ in range(2):
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(captured_nll, expected_nll, atol=3e-4, rtol=3e-4)
+                torch.testing.assert_close(captured_lse, lse, atol=3e-4, rtol=3e-4)
+                if return_entropy:
+                    torch.testing.assert_close(captured_entropy, expected_entropy, atol=3e-4, rtol=3e-4)
 
         if implementation == "native":
             with pytest.raises(ValueError, match="exceeds configured capacity"):
@@ -345,6 +377,8 @@ def _run(
     tokens=_TOKENS,
     backward_only=False,
     local_vocab: int = _LOCAL_VOCAB,
+    return_entropy: bool = True,
+    capture_forward: bool = False,
 ):
     rendezvous = tempfile.mkdtemp(prefix=f"liger_fslce_tp_{layout}_")
     init_file = os.path.join(rendezvous, "store")
@@ -369,6 +403,8 @@ def _run(
                 tokens,
                 backward_only,
                 local_vocab,
+                return_entropy,
+                capture_forward,
             ),
             nprocs=world_size,
             join=True,
@@ -658,13 +694,45 @@ def test_tp_frontend_direct_peer_fallback():
     _run(2, "world", "native", disable_nvls=True)
 
 
+@pytest.mark.parametrize(
+    ("tokens", "return_entropy", "disable_nvls"),
+    [
+        pytest.param(-1, True, False, id="below-resident-grid"),
+        pytest.param(0, True, False, id="full-resident-grid"),
+        pytest.param(1, True, False, id="one-token-tail"),
+        pytest.param(32768, False, False, id="32k-nll"),
+        pytest.param(65537, True, False, id="64k-entropy"),
+        pytest.param(65537, False, True, id="64k-nll-direct-peer"),
+        pytest.param(65537, True, True, id="64k-entropy-direct-peer"),
+    ],
+)
+def test_tp_frontend_large_token_batches(tokens, return_entropy, disable_nvls):
+    if not _NATIVE_AVAILABLE:
+        pytest.skip("requires a matching liger_cute_kernels build")
+    if _NDEV < 2:
+        pytest.skip("requires at least two CUDA devices")
+    if tokens <= 1:
+        # Two 128-row CTAs per cluster, at most one CTA resident per SM.
+        tokens += (torch.cuda.get_device_properties(0).multi_processor_count // 2) * 256
+    _run(
+        2,
+        "world",
+        "native",
+        tokens=tokens,
+        accum_dtype=torch.float32,
+        return_entropy=return_entropy,
+        disable_nvls=disable_nvls,
+        capture_forward=True,
+    )
+
+
 @pytest.mark.parametrize("implementation,disable_nvls", [("native", False), ("native", True), ("fallback", False)])
 def test_tp_fp32_accumulation_many_waves(implementation, disable_nvls):
     if implementation == "native" and not _NATIVE_AVAILABLE:
         pytest.skip("requires a matching liger_cute_kernels build")
     if torch is None or _NDEV < 2:
         pytest.skip("requires at least two CUDA devices")
-    # Isolate native backward from the forward grid's small-shard residency limit.
+    # Keep a backward-only check independent of forward's saved statistics.
     _run(
         2,
         "world",

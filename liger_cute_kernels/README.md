@@ -100,6 +100,13 @@ raise before kernel launch. FLSCE hidden capacity includes the frontend's
 alignment padding. MoE token, hidden, expert-count, and top-k requests may be
 smaller than the reserved limits.
 
+FLSCE forward calls larger than one resident cluster grid are processed in
+token chunks on the same CUDA stream. Chunk sizes come from the selected
+kernel's cluster occupancy, not a fixed GPU-model limit. Each chunk writes
+its NLL, LSE, and optional entropy into the full output tensors; backward
+still processes the full input. Set `max_tokens` to the largest full call,
+including calls with 32K or 64K tokens, rather than limiting it to one grid.
+
 FLSCE capacities remain process-wide, while native execution contexts are cached
 by NVSHMEM team handle. Each context has its own local/remote teams, peer mappings,
 signals, and launch epochs. Bulk scratch is shared through the existing buffer
