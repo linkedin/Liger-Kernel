@@ -14,7 +14,8 @@ Note on ``in_place=True``: the backward reuses the upstream dY storage for dX
 design. Tests therefore pass a fresh clone of the shared grads to every
 backward call.
 
-All shapes below must run natively: strict dispatch rejects fallback. The suite
+Native cases use strict dispatch to reject fallback. Three unsupported-shape
+tests explicitly allow and check the intended Triton fallback. The suite
 requires CUDA, ``nvidia-cutlass-dsl``, and the advertised sm_90+ capability;
 passing collection alone does not establish correctness on Hopper or Blackwell.
 """

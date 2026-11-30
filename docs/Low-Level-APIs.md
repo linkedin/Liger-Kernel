@@ -46,8 +46,10 @@ with torch.no_grad():
 
 The same flag is available on `LigerFusedAddRMSNorm` and
 `liger_fused_add_rms_norm`. The default still returns `(y, summed_residual)`
-and supports training. The output-only path uses Triton. A CuTe DSL call falls
-back to Triton with a warning.
+and supports training. The public functional API also supports native CuTe DSL:
+pass `impl="nvidia-cutedsl"` to `fused_add_rms_norm`. Unsupported CuTe shapes
+fall back to Triton with a warning. The module and legacy
+`liger_fused_add_rms_norm` API keep their Triton route.
 
 Use `torch.no_grad()` or `torch.inference_mode()` if an input or the norm weight
 requires gradients. Otherwise the call raises `ValueError`. Frozen inputs can

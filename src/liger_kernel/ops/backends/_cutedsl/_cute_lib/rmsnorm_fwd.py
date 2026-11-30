@@ -427,9 +427,12 @@ def _run_fwd(
     is_layernorm: bool,
     weight_offset: float = 0.0,
 ) -> None:
-    """Run the compiled kernel. Mirrors ``quack.rmsnorm._rmsnorm_fwd`` but
-    drops the ``torch.library.custom_op`` registration — we are always
-    invoked from inside an ``autograd.Function``, never traced by Dynamo.
+    """Run the compiled kernel for training or output-only inference.
+
+    Mirrors ``quack.rmsnorm._rmsnorm_fwd`` without its
+    ``torch.library.custom_op`` registration. Training callers use an
+    ``autograd.Function``; inference callers can also launch directly.
+    ``torch.compile`` may use graph breaks; fullgraph support is not promised.
     """
     supported_types = {torch.float16, torch.bfloat16, torch.float32}
     assert x.dtype in supported_types, "Unsupported dtype"
