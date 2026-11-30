@@ -173,7 +173,6 @@ def kldiv_backward_triton(target, grad_output, new_grads, log_target):
 
     grid = (BT,)
 
-    # We store the gradients in-place in the input tensor
     _kldiv_kernel_backward[grid](
         target,
         target.stride(0),
@@ -185,11 +184,7 @@ def kldiv_backward_triton(target, grad_output, new_grads, log_target):
         log_target=log_target,
     )
 
-    # If cross entropy is the last layer, grad_output is 1.0. Skip the mul then.
-    if torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
-        return new_grads
-
-    return new_grads * grad_output
+    return new_grads.mul_(grad_output)
 
 
 class LigerKLDivLossFunction(torch.autograd.Function):

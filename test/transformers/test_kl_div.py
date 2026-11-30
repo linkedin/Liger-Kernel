@@ -89,9 +89,7 @@ def _test_correctness_once(
     output2 = target_kldiv(x2, target)
     assert torch.allclose(output, output2, atol=atol, rtol=rtol)
 
-    if (
-        not is_last_layer
-    ):  # if the loss is the last layer, grad_output is 1.0 and mul op is skipped, testing for that reason
+    if not is_last_layer:
         output = output * 2.0
         output2 = output2 * 2.0
 
@@ -142,7 +140,7 @@ def test_torch_compile_matches_eager(log_target, reduction):
     torch._dynamo.reset()
     torch.manual_seed(0)
     liger_kldiv = LigerKLDIVLoss(reduction=reduction, log_target=log_target)
-    compiled = torch.compile(liger_kldiv)
+    compiled = torch.compile(liger_kldiv, fullgraph=True)
     input = torch.randn(64, 1271, device=device, dtype=torch.float32).log_softmax(dim=-1)
     with torch.no_grad():
         target = torch.randn(64, 1271, device=device).softmax(dim=-1)
@@ -154,8 +152,9 @@ def test_torch_compile_matches_eager(log_target, reduction):
     out2 = compiled(x2, target)
     if reduction == "none":
         assert torch.equal(out1, out2)
-        return
-    torch.testing.assert_close(out2, out1)
-    out1.backward()
-    out2.backward()
+    else:
+        torch.testing.assert_close(out2, out1)
+    upstream = torch.randn_like(out1)
+    out1.backward(upstream)
+    out2.backward(upstream)
     torch.testing.assert_close(x2.grad, x1.grad)
