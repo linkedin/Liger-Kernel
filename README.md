@@ -285,7 +285,27 @@ nll, entropy, selected_log_probs = LigerFusedLinearScaledCrossEntropyFunction.ap
 )  # [M], [M], [M, 2]
 ```
 
-`selected_token_ids[K]` is optional, must be on the weight's device, and preserves the requested order and duplicates.
+Only the non-TP cuTile implementation also accepts per-token IDs of shape `[M, K]`.
+Row `i` queries the IDs for flattened input token `i`, with the same number of queries `K` in every row.
+For example, run the following with `LIGER_KERNEL_IMPL=cutile` set before importing Liger:
+
+```python
+import torch
+from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
+
+x = torch.randn(3, 16, device="cuda", dtype=torch.bfloat16)
+weight = torch.randn(32, 16, device=x.device, dtype=x.dtype)
+target = torch.tensor([4, -100, 9], device=x.device)
+ids = torch.tensor([[4, 7], [2, 6], [9, 9]], device=x.device)  # [M=3, K=2]
+
+nll, selected_log_probs = LigerFusedLinearScaledCrossEntropyFunction.apply(
+    x, weight, target, selected_token_ids=ids
+)
+valid_log_probs = selected_log_probs[target != -100]  # mask ignored rows before computing a loss
+```
+
+For either ID shape, `selected_token_ids` is optional and must be an int64 tensor on the weight's device.
+The output preserves the requested order and duplicates. Backward sums the gradient contributions from repeated IDs within a row.
 The additional output is FP32 and uses the same full-vocabulary normalizer and temperature as NLL.
 Targets need not be in the selected set. Ignored rows return zeros and contribute no gradients; consumers must mask these rows before applying their own loss.
 With entropy disabled, the return is `(nll, selected_log_probs)`; omitting the IDs preserves the original return type.
