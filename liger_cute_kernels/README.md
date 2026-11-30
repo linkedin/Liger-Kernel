@@ -734,11 +734,16 @@ both cores with CUDA Toolkit **12.9.1** in a digest-pinned
 `nvidia/cuda:12.9.1-devel-ubuntu22.04` container.
 The Linux x86-64/glibc 2.35 wheel baseline and GPU targets are unchanged.
 
-Release-wheel consumers need a CUDA 12-compatible runtime and NVIDIA driver. Do not mix
-CUDA 12 cores with the CUDA 13 NVSHMEM package or vice versa; both distributions install
+The cores statically link the CUDA runtime: consumers do not need a separate
+`libcudart.so` matching the build toolkit or a manual `LD_LIBRARY_PATH` adjustment
+for it. A compatible NVIDIA driver and matching NVSHMEM package are still required.
+Do not mix CUDA 12 cores with the CUDA 13 NVSHMEM package or vice versa; both distributions install
 into `nvidia/nvshmem`, so use a clean environment rather than installing
 `nvidia-nvshmem-cu12` and `nvidia-nvshmem-cu13` together. Previously published
 CUDA 12.9 wheels are not changed by this build update.
+
+The embedded CUDA runtime remains subject to the
+[NVIDIA CUDA Toolkit EULA](https://docs.nvidia.com/cuda/eula/index.html).
 
 Choose the NVSHMEM dependency explicitly when installing a built wheel:
 
@@ -883,7 +888,7 @@ is configurable with `-DLIGER_CUTE_CUDA_ARCH=100f` for B200 and B300.
 ```bash
 SO=build/core/csrc/core/libliger_cute_kernels.so
 nm -D --defined-only "$SO" | grep ' T '      # exports: only liger_cute_*
-readelf -d "$SO" | grep NEEDED               # no libtorch, no direct libstdc++
+readelf -d "$SO" | grep NEEDED               # no libcudart, libtorch, or direct libstdc++
 ```
 
 The core should export only `liger_cute_*` symbols and have no direct
