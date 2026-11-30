@@ -48,7 +48,7 @@ class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
             full_target: Non chunked full target tensor
             ref_log_prob_chunk: Reference log probs for the chunk (batch_size,)
             beta: Weight for the KTO loss
-            kl: KL divergence between the policy model and the reference model for the chosen responses. Shape: (batch_size,)
+            kl: KL divergence baseline, either a scalar or a tensor of shape (batch_size,) for this chunk.
         Returns:
             - loss: The KTO loss value
         """
@@ -99,7 +99,8 @@ class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
             ref_input (torch.Tensor, optional): Reference model input tensor. Shape: (batch_size * seq_len, hidden_size)
             ref_weight (torch.Tensor, optional): Reference model weight tensor. Shape: (vocab_size, hidden_size)
             ref_bias (torch.Tensor, optional): Reference model bias tensor. Shape: (vocab_size,)
-            kl (torch.Tensor, optional): KL divergence tensor. Shape: (batch_size,)
+            kl (torch.Tensor, optional): KL divergence baseline. A scalar or shape (1,) is shared across examples;
+                shape (batch_size,) supplies one value per example and is chunked with the input.
             ignore_index (int): Index to ignore in loss computation
             beta (float): Temperature parameter for the KTO loss
             compiled (bool): Whether to use torch compile
@@ -109,6 +110,9 @@ class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
         Returns:
             torch.Tensor: Computed loss
         """
+        if isinstance(kl, torch.Tensor) and kl.ndim != 0 and kl.shape not in ((1,), (_input.shape[0],)):
+            raise ValueError(f"kl must be a scalar or have shape (1,) or ({_input.shape[0]},), got {tuple(kl.shape)}")
+
         return super().forward(
             cls=cls,
             ctx=ctx,
