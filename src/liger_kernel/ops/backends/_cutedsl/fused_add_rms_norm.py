@@ -119,12 +119,14 @@ def _fused_add_rms_norm_cutedsl_forward(
     eps: float,
     offset: float,
     casting_mode: int,
-) -> Tuple[Tensor, Tensor, Optional[Tensor], Tensor]:
+    *,
+    return_residual: bool = True,
+) -> Tuple[Tensor, Optional[Tensor], Tensor, Optional[Tensor]]:
     """Forward via the inlined ``_cute_lib.rmsnorm_fwd`` with ``residual=R``.
 
     Returns ``(Y, S, W_kernel, RSTD)`` where ``S = X + R`` is the summed residual
     (saved for the backward), ``W_kernel`` is the kernel weight (raw for Gemma), and ``RSTD``
-    is fp32.
+    is fp32. Output-only calls skip ``S`` and ``RSTD``.
     """
     shape = X.shape
     N = shape[-1]
@@ -182,8 +184,9 @@ def _fused_add_rms_norm_cutedsl_forward(
         weight=w_kernel,
         residual=R_flat,
         eps=eps,
-        store_rstd=True,
+        store_rstd=return_residual,
         weight_offset=weight_offset,
+        store_residual=return_residual,
     )
 
     # Back-cast if the promote route above widened the output (it is the
@@ -194,10 +197,10 @@ def _fused_add_rms_norm_cutedsl_forward(
     # S should match the original input dtype (the residual output is written
     # at the kernel's input dtype, which for gemma is fp32). Cast back so the
     # backward signature is consistent.
-    if S.dtype != X.dtype:
+    if S is not None and S.dtype != X.dtype:
         S = S.to(X.dtype)
 
-    return out.view(shape), S.view(shape), w_kernel, rstd
+    return out.view(shape), S.view(shape) if S is not None else None, w_kernel, rstd
 
 
 def _fused_add_rms_norm_cutedsl_backward(
@@ -423,6 +426,8 @@ def fused_add_rms_norm_cutedsl(
     """
     if mode not in (None, "default"):
         raise ValueError(f"CuTe DSL fused_add_rms_norm has only mode='default'; got mode={mode!r}.")
+    if not return_residual and torch.is_grad_enabled() and any(t.requires_grad for t in (X, R, W)):
+        raise ValueError("return_residual=False requires torch.no_grad() or inputs that do not require gradients.")
     vector_width = 16 // X.element_size()
     fallback_reason = None
     if _max_capability() > 100:
@@ -433,19 +438,18 @@ def fused_add_rms_norm_cutedsl(
         _xmax = _AUTORANK_MAX_HIDDEN
         _xmax_2b = _AUTORANK_MAX_HIDDEN_2B
         _xupper = _AUTORANK_UPPER_MIN_HIDDEN
-    if not return_residual:
-        fallback_reason = "output-only inference is supported by Triton"
-    elif X.shape[-1] % vector_width:
+    if X.shape[-1] % vector_width:
         fallback_reason = f"hidden size {X.shape[-1]} is not divisible by vector width {vector_width}"
     elif _farn_fwd_stages_fp32_pair(X, R, W, casting_mode) and X.shape[-1] > _FWD_SMEM_CAP_TILE_FP32_PAIR:
         fallback_reason = (
             f"hidden size {X.shape[-1]} with an all-fp32 staged X+R pair exceeds"
             f" the sm_100 fwd smem cap tile {_FWD_SMEM_CAP_TILE_FP32_PAIR}"
         )
-    elif _farn_fwd_no_grad_ok(X, R, W, in_place):
-        # Inference-only wide band: serve the raw fused forward directly
-        # (identical code to _LigerFusedAddRMSNormCuTeDSLFunction.forward,
-        # minus the autograd saves). Mirrors layer_norm a0bb846.
+    elif not return_residual and X.shape[-1] > _BWD_MAX_TILE_CUTEDSL:
+        fallback_reason = f"hidden size {X.shape[-1]} exceeds CuTe DSL limit {_BWD_MAX_TILE_CUTEDSL}"
+    elif not return_residual or _farn_fwd_no_grad_ok(X, R, W, in_place):
+        # Output-only calls and the inference-only wide band use the raw
+        # forward without autograd saves. Only output-only skips the buffers.
         X_l = _to_local_if_dtensor(X).contiguous()
         R_l = _to_local_if_dtensor(R).contiguous()
         W_l = _to_local_if_dtensor(W).contiguous()
@@ -455,8 +459,10 @@ def fused_add_rms_norm_cutedsl(
             casting_mode_int = _str_to_casting_mode[casting_mode]
         else:
             casting_mode_int = casting_mode
-        Y, S, _, _ = _fused_add_rms_norm_cutedsl_forward(X_l, R_l, W_l, eps, offset, casting_mode_int)
-        return Y, S
+        Y, S, _, _ = _fused_add_rms_norm_cutedsl_forward(
+            X_l, R_l, W_l, eps, offset, casting_mode_int, return_residual=return_residual
+        )
+        return (Y, S) if return_residual else Y
     elif X.shape[-1] > (_xmax_2b if X.element_size() == 2 else _xmax) and not (
         # Upper-band window: post-fold the wide-hidden deficit re-inverts from
         # 24576 up for every dtype (bf16/fp16 1.39-1.63x, fp32 1.53x @24576).

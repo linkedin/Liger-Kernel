@@ -535,8 +535,9 @@ def fused_add_rms_norm(
         mode: implementation-specific kernel-variant selection.
         return_residual: if False, return only ``Y`` and skip the residual and
             backward statistics buffers. Use ``torch.no_grad()`` when any input
-            requires gradients. This path uses Triton; CuTe DSL falls back with
-            a warning. The default still returns ``(Y, S)``.
+            requires gradients. Triton and CuTe DSL support this path.
+            Unsupported CuTe shapes fall back with a warning.
+            The default still returns ``(Y, S)``.
     """
     if impl is None and backend is not None:
         impl = backend

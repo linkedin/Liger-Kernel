@@ -1,6 +1,7 @@
 """Compare repeated add and RMSNorm calls without a backward pass."""
 
 import argparse
+import os
 
 import torch
 
@@ -9,6 +10,7 @@ from utils import build_memory_bench_fn
 from utils import build_speed_bench_fn
 from utils import run_benchmarks
 
+from liger_kernel.functional import fused_add_rms_norm
 from liger_kernel.transformers.functional import liger_fused_add_rms_norm
 from liger_kernel.utils import infer_device
 
@@ -23,8 +25,9 @@ def torch_add_rms_norm(x, residual, weight):
 def setup_inference(input: SingleBenchmarkRunInput):
     cfg = input.extra_benchmark_config
     device = infer_device()
-    x = torch.randn(cfg["tokens"], cfg["hidden_size"], dtype=cfg["dtype"], device=device)
-    residual = torch.randn_like(x)
+    generator = torch.Generator(device=device).manual_seed(42)
+    x = torch.randn(cfg["tokens"], cfg["hidden_size"], dtype=cfg["dtype"], device=device, generator=generator)
+    residual = torch.randn(x.shape, dtype=x.dtype, device=device, generator=generator)
     weight = torch.ones(cfg["hidden_size"], dtype=x.dtype, device=device)
     steps = input.x
 
@@ -40,6 +43,14 @@ def setup_inference(input: SingleBenchmarkRunInput):
         def call(x, residual, weight):
             return liger_fused_add_rms_norm(x, residual, weight, 1e-6, return_residual=False)
 
+    elif input.kernel_provider in ("cutedsl", "cutedsl_output_only"):
+
+        def call(x, residual, weight):
+            output = fused_add_rms_norm(
+                x, residual, weight, impl="nvidia-cutedsl", return_residual=input.kernel_provider == "cutedsl"
+            )
+            return output[0] if input.kernel_provider == "cutedsl" else output
+
     else:
         raise ValueError(f"Unknown provider: {input.kernel_provider}")
 
@@ -54,9 +65,15 @@ def setup_inference(input: SingleBenchmarkRunInput):
     with torch.no_grad():
         expected = x
         for _ in range(steps):
-            expected = torch_add_rms_norm(expected, residual, weight)
+            if input.kernel_provider in ("cutedsl", "cutedsl_output_only"):
+                expected = fused_add_rms_norm(expected, residual, weight, impl="nvidia-cutedsl")[0]
+            else:
+                expected = torch_add_rms_norm(expected, residual, weight)
         actual = forward(x)
-        atol, rtol = (1e-4, 1e-5) if x.dtype == torch.float32 else (2e-2, 2e-2)
+        if input.kernel_provider in ("cutedsl", "cutedsl_output_only"):
+            atol, rtol = 0, 0
+        else:
+            atol, rtol = (1e-4, 1e-5) if x.dtype == torch.float32 else (2e-2, 2e-2)
         torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
     return x, forward
 
@@ -67,17 +84,24 @@ if __name__ == "__main__":
     parser.add_argument("--hidden-size", type=int, default=5280)
     parser.add_argument("--steps", type=int, nargs="+", default=[1, 8, 32])
     parser.add_argument("--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16")
+    parser.add_argument("--impl", choices=["nvidia-triton", "nvidia-cutedsl"], default="nvidia-triton")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
     if args.tokens < 1 or args.hidden_size < 1 or any(steps < 1 for steps in args.steps):
         parser.error("tokens, hidden-size, and steps must be positive")
+    if args.impl == "nvidia-cutedsl":
+        os.environ["LIGER_KERNEL_STRICT"] = "1"
 
     common = {
         "kernel_name": "fused_add_rms_norm_inference",
         "x_name": "steps",
         "x_label": "shared norm steps",
         "x_values": args.steps,
-        "kernel_providers": ["torch", "torch_compile", "liger", "liger_output_only"],
+        "kernel_providers": (
+            ["cutedsl", "cutedsl_output_only"]
+            if args.impl == "nvidia-cutedsl"
+            else ["torch", "torch_compile", "liger", "liger_output_only"]
+        ),
         "kernel_operation_modes": ["no-grad-forward"],
         "extra_benchmark_configs": [
             {"tokens": args.tokens, "hidden_size": args.hidden_size, "dtype": getattr(torch, args.dtype)}

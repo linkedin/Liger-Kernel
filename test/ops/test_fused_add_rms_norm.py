@@ -158,16 +158,8 @@ def test_output_only_dispatch(backend, monkeypatch):
     w = torch.ones(256, device="cuda", dtype=x.dtype)
     with torch.no_grad():
         if backend in ("cutedsl", "nvidia-cutedsl"):
-            import importlib
-
-            from liger_kernel.backends.dispatch import LigerImplFallbackWarning
-
-            dispatch_module = importlib.import_module("liger_kernel.backends.dispatch")
-            monkeypatch.setattr(dispatch_module, "_FALLBACK_NOTIFIED", set())
-            with pytest.warns(LigerImplFallbackWarning, match="output-only inference"):
-                y = liger_kernel.functional.fused_add_rms_norm(x, r, w, impl=backend, return_residual=False)
-        else:
-            y = liger_kernel.functional.fused_add_rms_norm(x, r, w, impl=backend, return_residual=False)
+            monkeypatch.setenv("LIGER_KERNEL_STRICT", "1")
+        y = liger_kernel.functional.fused_add_rms_norm(x, r, w, impl=backend, return_residual=False)
         expected, _ = _fused_add_rms_norm_ref(x, r, w, 1e-6)
     assert isinstance(y, torch.Tensor)
     torch.testing.assert_close(y, expected, atol=2e-2, rtol=2e-2)

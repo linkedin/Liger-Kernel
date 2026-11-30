@@ -472,25 +472,27 @@ def rmsnorm_fwd(
     eps: float = 1e-6,
     store_rstd: bool = False,
     weight_offset: float = 0.0,
-) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
+    *,
+    store_residual: bool = True,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
     """RMSNorm forward. Drop-in replacement for ``quack.rmsnorm.rmsnorm_fwd``.
 
     Returns ``(out, residual_out, rstd)``. ``residual_out`` aliases ``x``
     when there is no residual addition and no dtype change — matches the
-    upstream contract.
+    upstream contract. Set ``store_residual=False`` to skip this output.
     """
     out_dtype = x.dtype if out_dtype is None else out_dtype
     out = torch.empty_like(x, dtype=out_dtype)
     rstd = torch.empty(*x.shape[:-1], device=x.device, dtype=torch.float32) if store_rstd else None
     if residual is not None:
         residual_dtype = residual.dtype
-    if residual is not None or (residual_dtype is not None and residual_dtype != x.dtype):
+    if store_residual and (residual is not None or (residual_dtype is not None and residual_dtype != x.dtype)):
         residual_out = torch.empty_like(x, dtype=residual_dtype if residual_dtype is not None else x.dtype)
     else:
         residual_out = None
     _run_fwd(x, weight, out, bias, rstd, None, residual, residual_out, eps, False, weight_offset)
     # residual_out is None if residual is None and residual_dtype == input_dtype
-    if residual_out is None:
+    if store_residual and residual_out is None:
         residual_out = x
     return out, residual_out, rstd
 
