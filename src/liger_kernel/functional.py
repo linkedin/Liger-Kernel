@@ -104,13 +104,14 @@ declare_op_locations(
     ),
 )
 
-# CrossEntropy: NVIDIA Triton fallback + Ascend Triton on NPU.
+# CrossEntropy: NVIDIA Triton fallback + Ascend Triton on NPU + TileLang on NPU.
 declare_op_locations(
     "cross_entropy",
     (
         "liger_kernel.ops.backends._triton.cross_entropy",
         "liger_kernel.ops.backends._cutedsl.cross_entropy",
         "liger_kernel.ops.backends._ascend.cross_entropy",
+        "liger_kernel.ops.tilelang.ascend.cross_entropy",
     ),
 )
 
