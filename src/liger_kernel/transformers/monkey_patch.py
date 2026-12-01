@@ -11,7 +11,6 @@ import transformers
 from packaging import version
 from transformers import PreTrainedModel
 
-from liger_kernel.transformers.cross_entropy import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_cross_entropy
 from liger_kernel.transformers.geglu import LigerGEGLUMLP
 from liger_kernel.transformers.geglu import LigerGEGLUMLPForGemma4
@@ -510,7 +509,9 @@ def apply_liger_kernel_to_llama4(
         modeling_llama4.Llama4TextMLP = LigerSwiGLUMLP
 
     if cross_entropy:
-        modeling_llama4.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
 
     if fused_linear_cross_entropy:
         modeling_llama4.Llama4ForCausalLM.forward = llama4_lce_forward
@@ -689,7 +690,9 @@ def apply_liger_kernel_to_ministral(
     if rms_norm:
         modeling_ministral.MinistralRMSNorm = LigerRMSNorm
     if cross_entropy:
-        modeling_ministral.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
     if fused_linear_cross_entropy:
         if model is not None:
             model.forward = MethodType(ministral_lce_forward, model)
@@ -752,7 +755,9 @@ def apply_liger_kernel_to_mistral(
     if rms_norm:
         modeling_mistral.MistralRMSNorm = LigerRMSNorm
     if cross_entropy:
-        modeling_mistral.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
     if fused_linear_cross_entropy:
         if model is not None:
             model.forward = MethodType(mistral_lce_forward, model)
@@ -814,7 +819,9 @@ def apply_liger_kernel_to_nemotron(
         modeling_nemotron.ACT2FN["relu2"] = LigerReLUSquared
 
     if cross_entropy:
-        modeling_nemotron.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
     if fused_linear_cross_entropy:
         if model is not None:
             model.forward = MethodType(nemotron_lce_forward, model)
@@ -1338,7 +1345,9 @@ def apply_liger_kernel_to_gemma3(
     )
 
     if cross_entropy:
-        modeling_gemma3.nn.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
 
     if fused_linear_cross_entropy:
         if model is not None:
@@ -1684,7 +1693,9 @@ def apply_liger_kernel_to_paligemma(
     )
     # Handle loss function
     if cross_entropy:
-        modeling_paligemma.nn.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
     if fused_linear_cross_entropy:
         if model is not None:
             model.forward = MethodType(lce_forward, model)
@@ -2035,7 +2046,9 @@ def apply_liger_kernel_to_qwen2_vl(
     if layer_norm and model is None:
         modeling_qwen2_vl.LayerNorm = LigerLayerNorm
     if cross_entropy:
-        modeling_qwen2_vl.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
     if fused_linear_cross_entropy:
         if model is not None:
             model.forward = MethodType(qwen2_vl_lce_forward, model)
@@ -2122,7 +2135,9 @@ def apply_liger_kernel_to_qwen2_5_vl(
         modeling_qwen2_5_vl.Qwen2RMSNorm = LigerRMSNorm
         modeling_qwen2_5_vl.Qwen2_5_VLRMSNorm = LigerRMSNorm
     if cross_entropy:
-        modeling_qwen2_5_vl.CrossEntropyLoss = LigerCrossEntropyLoss
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
     if fused_linear_cross_entropy:
         if model is not None:
             model.forward = MethodType(qwen2_5_vl_lce_forward, model)
