@@ -369,6 +369,9 @@ class LigerPolyNormFunction(torch.autograd.Function):
         ctx.BLOCK_SIZE = BLOCK_SIZE
         ctx.num_warps = num_warps
         ctx.in_place = in_place
+        # Any single-element bias is accepted (e.g. shape () or (1,)); its gradient
+        # must come back in the same shape.
+        ctx.bias_shape = B.shape
         ctx.save_for_backward(X, W, RSTD)
         return Y
 
@@ -384,4 +387,4 @@ class LigerPolyNormFunction(torch.autograd.Function):
         """
         X, W, RSTD = ctx.saved_tensors
         dX, dW, dB = poly_norm_backward(grad_output, X, W, RSTD, ctx.BLOCK_SIZE, ctx.num_warps, ctx.in_place)
-        return dX, dW, dB, None, None
+        return dX, dW, dB.reshape(ctx.bias_shape), None, None

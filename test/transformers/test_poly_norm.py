@@ -312,3 +312,18 @@ def test_multidimensional_input(shape):
 
     assert x.grad is not None, "Gradient should be computed for input"
     assert x.grad.shape == shape, f"Gradient shape {x.grad.shape} != input shape {shape}"
+
+
+@pytest.mark.parametrize("bias_shape", [(), (1,)])
+def test_bias_gradient_keeps_bias_shape(bias_shape):
+    """Any single-element bias is accepted, so its gradient must come back in the same shape."""
+    set_seed(42)
+    x = torch.randn(4, 64, device=device, dtype=torch.float32, requires_grad=True)
+    w = torch.tensor([0.3, 0.3, 0.4], device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.full(bias_shape, 0.1, device=device, dtype=torch.float32, requires_grad=True)
+    grad_output = torch.randn(4, 64, device=device, dtype=torch.float32)
+
+    LigerPolyNormFunction.apply(x, w, b, 1e-6, False).backward(grad_output)
+
+    assert b.grad is not None and b.grad.shape == b.shape
+    assert_verbose_allclose(b.grad.sum(), grad_output.sum(), atol=1e-4, rtol=1e-5)
