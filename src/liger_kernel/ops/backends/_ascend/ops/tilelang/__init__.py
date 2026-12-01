@@ -5,6 +5,9 @@ from liger_kernel.ops.backends._ascend.dispatch_common import is_ascend_950_avai
 if not is_ascend_950_available():
     raise RuntimeError("Ascend TileLang requires an available NPU")
 
+from liger_kernel.ops.backends._ascend.ops.tilelang.cross_entropy import LigerCrossEntropyFunction
+from liger_kernel.ops.backends._ascend.ops.tilelang.cross_entropy import cross_entropy_backward
+from liger_kernel.ops.backends._ascend.ops.tilelang.cross_entropy import cross_entropy_forward
 from liger_kernel.ops.backends._ascend.ops.tilelang.fused_moe import LigerFusedMoEFunction
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import LigerRMSNormFunction
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import rms_norm_backward
@@ -17,10 +20,13 @@ from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import swiglu_backwar
 from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import swiglu_forward
 
 __all__ = [
+    "LigerCrossEntropyFunction",
     "LigerFusedMoEFunction",
     "LigerRMSNormFunction",
     "LigerRopeFunction",
     "LigerSiLUMulFunction",
+    "cross_entropy_backward",
+    "cross_entropy_forward",
     "rms_norm_backward",
     "rms_norm_forward",
     "rope_backward",
