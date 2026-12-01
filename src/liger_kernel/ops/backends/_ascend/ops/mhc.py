@@ -58,10 +58,13 @@ def _is_a5() -> bool:
 
 
 _DIRECT_LAUNCH_OK = _GET_RAW_STREAM is not None
+_IS_CAPTURING = getattr(torch.npu, "is_current_stream_capturing", None)
 _PRE_FWD_CACHE: dict = {}
 _PRE_BWD_CACHE: dict = {}
 _POST_RES_FWD_CACHE: dict = {}
 _POST_RES_BWD_CACHE: dict = {}
+_PRE_FWD_FAST: dict = {}
+_PRE_BWD_FAST: dict = {}
 
 
 def _disable_direct_launch() -> None:
@@ -69,9 +72,14 @@ def _disable_direct_launch() -> None:
     _DIRECT_LAUNCH_OK = False
 
 
-def _get_launcher_and_pm(ck: Any) -> Tuple[Any, Any, dict]:
+def _get_launcher_and_pm(ck: Any) -> Tuple[Any, Any, dict, Optional[Tuple[int, ...]]]:
     pm = ck.metadata._asdict() if hasattr(ck.metadata, "_asdict") else dict(ck.metadata)
-    return ck.run.launch, ck.function, pm
+    src = ck.run.src
+    arg_names = list(src.fn.arg_names)
+    sig_indices = tuple(arg_names.index(k) if isinstance(k, str) else k for k in src.signature.keys())
+    if sig_indices == tuple(range(len(arg_names))):
+        sig_indices = None
+    return ck.run.launch, ck.function, pm, sig_indices
 
 
 def _raw_stream(device_idx: int) -> int:
@@ -79,14 +87,7 @@ def _raw_stream(device_idx: int) -> int:
 
 
 def _can_direct() -> bool:
-    if not _DIRECT_LAUNCH_OK:
-        return False
-    try:
-        if hasattr(torch.npu, "is_current_stream_capturing") and torch.npu.is_current_stream_capturing():
-            return False
-    except Exception:
-        pass
-    return True
+    return _DIRECT_LAUNCH_OK and (_IS_CAPTURING is None or not _IS_CAPTURING())
 
 
 # ---------------------------------------------------------------------------
@@ -948,6 +949,60 @@ def _mhc_pre_fwd_contig(
     HC: int,
     C: int,
 ) -> torch.Tensor:
+    dev_idx = x.device.index
+    can_dir = _DIRECT_LAUNCH_OK and (_IS_CAPTURING is None or not _IS_CAPTURING())
+    if can_dir:
+        fast_key = (dev_idx, x.dtype, h_pre.dtype, out.dtype, N, HC, C)
+        fast = _PRE_FWD_FAST.get(fast_key)
+        if fast is not None:
+            grid_x, launcher, fn, pm, sig_idx, s_xn, s_xh, s_hn, block_n, block_c = fast
+            try:
+                if sig_idx is None:
+                    launcher(
+                        grid_x,
+                        1,
+                        1,
+                        int(_GET_RAW_STREAM(dev_idx)),
+                        fn,
+                        pm,
+                        None,
+                        None,
+                        None,
+                        x,
+                        h_pre,
+                        out,
+                        N,
+                        HC,
+                        C,
+                        s_xn,
+                        s_xh,
+                        1,
+                        s_hn,
+                        1,
+                        C,
+                        1,
+                        block_n,
+                        block_c,
+                    )
+                else:
+                    all_args = (x, h_pre, out, N, HC, C, s_xn, s_xh, 1, s_hn, 1, C, 1, block_n, block_c)
+                    launcher(
+                        grid_x,
+                        1,
+                        1,
+                        int(_GET_RAW_STREAM(dev_idx)),
+                        fn,
+                        pm,
+                        None,
+                        None,
+                        None,
+                        *(all_args[i] for i in sig_idx),
+                    )
+                return out
+            except TypeError:
+                _disable_direct_launch()
+                can_dir = False
+
     cores = _get_cores()
     block_c = min(2048, max(64, triton.next_power_of_2(C)))
     c_tiles = triton.cdiv(C, block_c)
@@ -957,7 +1012,8 @@ def _mhc_pre_fwd_contig(
             block_n = bn
             break
     total_tiles = triton.cdiv(N, block_n) * c_tiles
-    grid = (min(total_tiles, cores),)
+    grid_x = min(total_tiles, cores)
+    grid = (grid_x,)
 
     s_xn = HC * C
     s_xh = C
@@ -967,34 +1023,27 @@ def _mhc_pre_fwd_contig(
     s_on = C
     s_oc = 1
 
-    if _can_direct():
-        ck_key = (x.device.index, x.dtype, h_pre.dtype, out.dtype, HC, block_n, block_c, N == 1, C == 1)
+    if can_dir:
+        ck_key = (dev_idx, x.dtype, h_pre.dtype, out.dtype, HC, block_n, block_c, N == 1, C == 1)
         entry = _PRE_FWD_CACHE.get(ck_key)
         if entry is not None:
-            launcher, fn, pm = entry
+            launcher, fn, pm, sig_idx = entry
+            if len(_PRE_FWD_FAST) < 1024:
+                _PRE_FWD_FAST[fast_key] = (grid_x, launcher, fn, pm, sig_idx, s_xn, s_xh, s_hn, block_n, block_c)
+            all_args = (x, h_pre, out, N, HC, C, s_xn, s_xh, s_xc, s_hn, s_hh, s_on, s_oc, block_n, block_c)
+            args = all_args if sig_idx is None else tuple(all_args[i] for i in sig_idx)
             try:
                 launcher(
-                    grid[0],
+                    grid_x,
                     1,
                     1,
-                    _raw_stream(x.device.index),
+                    int(_GET_RAW_STREAM(dev_idx)),
                     fn,
                     pm,
                     None,
                     None,
                     None,
-                    x,
-                    h_pre,
-                    out,
-                    N,
-                    C,
-                    s_xn,
-                    s_xh,
-                    s_xc,
-                    s_hn,
-                    s_hh,
-                    s_on,
-                    s_oc,
+                    *args,
                 )
                 return out
             except TypeError:
@@ -1019,7 +1068,11 @@ def _mhc_pre_fwd_contig(
     )
     if _can_direct():
         try:
-            _PRE_FWD_CACHE[ck_key] = _get_launcher_and_pm(ck)
+            entry = _get_launcher_and_pm(ck)
+            _PRE_FWD_CACHE[ck_key] = entry
+            if len(_PRE_FWD_FAST) < 1024:
+                launcher, fn, pm, sig_idx = entry
+                _PRE_FWD_FAST[fast_key] = (grid_x, launcher, fn, pm, sig_idx, s_xn, s_xh, s_hn, block_n, block_c)
         except Exception:
             _disable_direct_launch()
     return out
@@ -1050,9 +1103,104 @@ def _mhc_pre_bwd_contig(
     HC: int,
     C: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    dev_idx = x.device.index
+    can_dir = _DIRECT_LAUNCH_OK and (_IS_CAPTURING is None or not _IS_CAPTURING())
+    if can_dir:
+        fast_key = (
+            dev_idx,
+            x.dtype,
+            h_pre.dtype,
+            grad_out.dtype,
+            out_grad_x.dtype,
+            out_grad_h.dtype,
+            N,
+            HC,
+            C,
+        )
+        fast = _PRE_BWD_FAST.get(fast_key)
+        if fast is not None:
+            grid_x, launcher, fn, pm, sig_idx, s_xn, s_xh, s_hn, block_hc, block_c = fast
+            try:
+                if sig_idx is None:
+                    launcher(
+                        grid_x,
+                        1,
+                        1,
+                        int(_GET_RAW_STREAM(dev_idx)),
+                        fn,
+                        pm,
+                        None,
+                        None,
+                        None,
+                        x,
+                        h_pre,
+                        grad_out,
+                        out_grad_x,
+                        out_grad_h,
+                        N,
+                        HC,
+                        C,
+                        s_xn,
+                        s_xh,
+                        1,
+                        s_hn,
+                        1,
+                        C,
+                        1,
+                        s_xn,
+                        s_xh,
+                        1,
+                        s_hn,
+                        1,
+                        block_hc,
+                        block_c,
+                    )
+                else:
+                    all_args = (
+                        x,
+                        h_pre,
+                        grad_out,
+                        out_grad_x,
+                        out_grad_h,
+                        N,
+                        HC,
+                        C,
+                        s_xn,
+                        s_xh,
+                        1,
+                        s_hn,
+                        1,
+                        C,
+                        1,
+                        s_xn,
+                        s_xh,
+                        1,
+                        s_hn,
+                        1,
+                        block_hc,
+                        block_c,
+                    )
+                    launcher(
+                        grid_x,
+                        1,
+                        1,
+                        int(_GET_RAW_STREAM(dev_idx)),
+                        fn,
+                        pm,
+                        None,
+                        None,
+                        None,
+                        *(all_args[i] for i in sig_idx),
+                    )
+                return out_grad_x, out_grad_h
+            except TypeError:
+                _disable_direct_launch()
+                can_dir = False
+
     block_hc = max(2, triton.next_power_of_2(HC))
     block_c = min(4096, max(64, triton.next_power_of_2(C)))
-    grid = (min(N, _get_cores()),)
+    grid_x = min(N, _get_cores())
+    grid = (grid_x,)
 
     s_xn = HC * C
     s_xh = C
@@ -1067,9 +1215,9 @@ def _mhc_pre_bwd_contig(
     s_ghn = HC
     s_ghh = 1
 
-    if _can_direct():
+    if can_dir:
         ck_key = (
-            x.device.index,
+            dev_idx,
             x.dtype,
             h_pre.dtype,
             grad_out.dtype,
@@ -1083,37 +1231,46 @@ def _mhc_pre_bwd_contig(
         )
         entry = _PRE_BWD_CACHE.get(ck_key)
         if entry is not None:
-            launcher, fn, pm = entry
+            launcher, fn, pm, sig_idx = entry
+            if len(_PRE_BWD_FAST) < 1024:
+                _PRE_BWD_FAST[fast_key] = (grid_x, launcher, fn, pm, sig_idx, s_xn, s_xh, s_hn, block_hc, block_c)
+            all_args = (
+                x,
+                h_pre,
+                grad_out,
+                out_grad_x,
+                out_grad_h,
+                N,
+                HC,
+                C,
+                s_xn,
+                s_xh,
+                s_xc,
+                s_hn,
+                s_hh,
+                s_gon,
+                s_goc,
+                s_gxn,
+                s_gxh,
+                s_gxc,
+                s_ghn,
+                s_ghh,
+                block_hc,
+                block_c,
+            )
+            args = all_args if sig_idx is None else tuple(all_args[i] for i in sig_idx)
             try:
                 launcher(
-                    grid[0],
+                    grid_x,
                     1,
                     1,
-                    _raw_stream(x.device.index),
+                    int(_GET_RAW_STREAM(dev_idx)),
                     fn,
                     pm,
                     None,
                     None,
                     None,
-                    x,
-                    h_pre,
-                    grad_out,
-                    out_grad_x,
-                    out_grad_h,
-                    N,
-                    C,
-                    s_xn,
-                    s_xh,
-                    s_xc,
-                    s_hn,
-                    s_hh,
-                    s_gon,
-                    s_goc,
-                    s_gxn,
-                    s_gxh,
-                    s_gxc,
-                    s_ghn,
-                    s_ghh,
+                    *args,
                 )
                 return out_grad_x, out_grad_h
             except TypeError:
@@ -1145,7 +1302,11 @@ def _mhc_pre_bwd_contig(
     )
     if _can_direct():
         try:
-            _PRE_BWD_CACHE[ck_key] = _get_launcher_and_pm(ck)
+            entry = _get_launcher_and_pm(ck)
+            _PRE_BWD_CACHE[ck_key] = entry
+            if len(_PRE_BWD_FAST) < 1024:
+                launcher, fn, pm, sig_idx = entry
+                _PRE_BWD_FAST[fast_key] = (grid_x, launcher, fn, pm, sig_idx, s_xn, s_xh, s_hn, block_hc, block_c)
         except Exception:
             _disable_direct_launch()
     return out_grad_x, out_grad_h
@@ -1382,7 +1543,33 @@ def mhc_post_res_fwd(
         )
         entry = _POST_RES_FWD_CACHE.get(ck_key)
         if entry is not None:
-            launcher, fn, pm = entry
+            launcher, fn, pm, sig_idx = entry
+            all_args = (
+                x,
+                f_out,
+                h_post,
+                h_res,
+                out,
+                N,
+                HC,
+                C,
+                s_xn,
+                s_xh,
+                s_xc,
+                s_fn,
+                s_fc,
+                s_hpn,
+                s_hph,
+                s_hrn,
+                s_hrh1,
+                s_hrh2,
+                s_on,
+                s_oh,
+                s_oc,
+                block_hc,
+                block_c,
+            )
+            args = all_args if sig_idx is None else tuple(all_args[i] for i in sig_idx)
             try:
                 launcher(
                     grid[0],
@@ -1394,26 +1581,7 @@ def mhc_post_res_fwd(
                     None,
                     None,
                     None,
-                    x,
-                    f_out,
-                    h_post,
-                    h_res,
-                    out,
-                    N,
-                    C,
-                    s_xn,
-                    s_xh,
-                    s_xc,
-                    s_fn,
-                    s_fc,
-                    s_hpn,
-                    s_hph,
-                    s_hrn,
-                    s_hrh1,
-                    s_hrh2,
-                    s_on,
-                    s_oh,
-                    s_oc,
+                    *args,
                 )
                 return out
             except TypeError:
@@ -1516,7 +1684,47 @@ def mhc_post_res_bwd(
         )
         entry = _POST_RES_BWD_CACHE.get(ck_key)
         if entry is not None:
-            launcher, fn, pm = entry
+            launcher, fn, pm, sig_idx = entry
+            all_args = (
+                x,
+                f_out,
+                h_post,
+                h_res,
+                grad_out,
+                out_grad_x,
+                out_grad_f,
+                out_grad_hpost,
+                out_grad_hres,
+                N,
+                HC,
+                C,
+                s_xn,
+                s_xh,
+                s_xc,
+                s_fn,
+                s_fc,
+                s_hpn,
+                s_hph,
+                s_hrn,
+                s_hrh1,
+                s_hrh2,
+                s_gon,
+                s_goh,
+                s_goc,
+                s_gxn,
+                s_gxh,
+                s_gxc,
+                s_gfn,
+                s_gfc,
+                s_ghpn,
+                s_ghph,
+                s_ghrn,
+                s_ghrh1,
+                s_ghrh2,
+                block_hc,
+                block_c,
+            )
+            args = all_args if sig_idx is None else tuple(all_args[i] for i in sig_idx)
             try:
                 launcher(
                     grid[0],
@@ -1528,40 +1736,7 @@ def mhc_post_res_bwd(
                     None,
                     None,
                     None,
-                    x,
-                    f_out,
-                    h_post,
-                    h_res,
-                    grad_out,
-                    out_grad_x,
-                    out_grad_f,
-                    out_grad_hpost,
-                    out_grad_hres,
-                    N,
-                    C,
-                    s_xn,
-                    s_xh,
-                    s_xc,
-                    s_fn,
-                    s_fc,
-                    s_hpn,
-                    s_hph,
-                    s_hrn,
-                    s_hrh1,
-                    s_hrh2,
-                    s_gon,
-                    s_goh,
-                    s_goc,
-                    s_gxn,
-                    s_gxh,
-                    s_gxc,
-                    s_gfn,
-                    s_gfc,
-                    s_ghpn,
-                    s_ghph,
-                    s_ghrn,
-                    s_ghrh1,
-                    s_ghrh2,
+                    *args,
                 )
                 return out_grad_x, out_grad_f, out_grad_hpost, out_grad_hres
             except TypeError:
@@ -1979,7 +2154,30 @@ class LigerMHCCoeffsFunction(torch.autograd.Function):
         )
 
 
-class LigerMHCPreFunction(torch.autograd.Function):
+def _mhc_pre_fwd_fast(x: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not h_pre.is_contiguous():
+        h_pre = h_pre.contiguous()
+    if h_pre.dtype != torch.float32:
+        h_pre = h_pre.to(torch.float32)
+    ndim = x.ndim
+    if ndim == 4:
+        B, T, HC, C = x.shape
+        N = B * T
+        out = torch.empty((B, T, C), device=x.device, dtype=x.dtype)
+    elif ndim == 3:
+        N, HC, C = x.shape
+        out = torch.empty((N, C), device=x.device, dtype=x.dtype)
+    else:
+        outer = x.shape[:-2]
+        HC, C = x.shape[-2], x.shape[-1]
+        N = math.prod(outer)
+        out = torch.empty((*outer, C), device=x.device, dtype=x.dtype)
+    return _mhc_pre_fwd_contig(x, h_pre, out, N, HC, C)
+
+
+class _LigerMHCPreAutograd(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
         if not x.is_contiguous():
@@ -1988,10 +2186,19 @@ class LigerMHCPreFunction(torch.autograd.Function):
             h_pre = h_pre.contiguous()
         if h_pre.dtype != torch.float32:
             h_pre = h_pre.to(torch.float32)
-        outer = x.shape[:-2]
-        HC, C = x.shape[-2], x.shape[-1]
-        N = math.prod(outer)
-        out = torch.empty((*outer, C), device=x.device, dtype=x.dtype)
+        ndim = x.ndim
+        if ndim == 4:
+            B, T, HC, C = x.shape
+            N = B * T
+            out = torch.empty((B, T, C), device=x.device, dtype=x.dtype)
+        elif ndim == 3:
+            N, HC, C = x.shape
+            out = torch.empty((N, C), device=x.device, dtype=x.dtype)
+        else:
+            outer = x.shape[:-2]
+            HC, C = x.shape[-2], x.shape[-1]
+            N = math.prod(outer)
+            out = torch.empty((*outer, C), device=x.device, dtype=x.dtype)
         _mhc_pre_fwd_contig(x, h_pre, out, N, HC, C)
         ctx.save_for_backward(x, h_pre)
         ctx.hc_c = (N, HC, C)
@@ -2009,7 +2216,40 @@ class LigerMHCPreFunction(torch.autograd.Function):
         return grad_x, grad_h
 
 
-class LigerMHCPostResFunction(torch.autograd.Function):
+class LigerMHCPreFunction(_LigerMHCPreAutograd):
+    @staticmethod
+    def apply(x: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
+        if not torch.is_grad_enabled() or not (x.requires_grad or h_pre.requires_grad):
+            return _mhc_pre_fwd_fast(x, h_pre)
+        return _LigerMHCPreAutograd.apply(x, h_pre)
+
+
+def _mhc_post_res_fwd_fast(
+    x: torch.Tensor, f_out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor
+) -> torch.Tensor:
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not f_out.is_contiguous():
+        f_out = f_out.contiguous()
+    if not h_post.is_contiguous():
+        h_post = h_post.contiguous()
+    if not h_res.is_contiguous():
+        h_res = h_res.contiguous()
+    x_shape = x.shape
+    x_flat, _ = _flatten_tokens(x)
+    _, HC, C = x_flat.shape
+    f_flat = f_out.view(-1, C)
+    h_post_flat = h_post.view(-1, HC)
+    if h_post_flat.dtype != torch.float32:
+        h_post_flat = h_post_flat.to(torch.float32)
+    h_res_flat = h_res.view(-1, HC, HC)
+    if h_res_flat.dtype != torch.float32:
+        h_res_flat = h_res_flat.to(torch.float32)
+    out = mhc_post_res_fwd(x_flat, f_flat, h_post_flat, h_res_flat)
+    return out.view(*x_shape)
+
+
+class _LigerMHCPostResAutograd(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx: Any, x: torch.Tensor, f_out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor
@@ -2055,3 +2295,13 @@ class LigerMHCPostResFunction(torch.autograd.Function):
             grad_hpost.view(*outer, HC),
             grad_hres.view(*outer, HC, HC),
         )
+
+
+class LigerMHCPostResFunction(_LigerMHCPostResAutograd):
+    @staticmethod
+    def apply(x: torch.Tensor, f_out: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
+        if not torch.is_grad_enabled() or not (
+            x.requires_grad or f_out.requires_grad or h_post.requires_grad or h_res.requires_grad
+        ):
+            return _mhc_post_res_fwd_fast(x, f_out, h_post, h_res)
+        return _LigerMHCPostResAutograd.apply(x, f_out, h_post, h_res)
