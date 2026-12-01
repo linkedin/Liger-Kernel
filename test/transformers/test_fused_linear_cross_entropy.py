@@ -1108,3 +1108,40 @@ def test_correctness_reduction_none_per_token_grad_output(B, T, H, V, bias, dtyp
     assert_verbose_allclose(lig_gw, ref_gw, atol=atol, rtol=rtol)
     if bias:
         assert_verbose_allclose(lig_gb, ref_gb, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("bias_requires_grad", [True, False])
+def test_correctness_frozen_input(reduction, bias, bias_requires_grad):
+    """A frozen input (linear probing) must still produce weight and bias gradients."""
+    set_seed(42)
+    BT, H, V = 16, 32, 64
+    _input = torch.randn(BT, H, device=device, dtype=torch.float32)  # requires_grad=False
+    weight = torch.randn(V, H, device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.randn(V, device=device, dtype=torch.float32, requires_grad=bias_requires_grad) if bias else None
+    target = torch.randint(0, V, (BT,), device=device)
+    target[::5] = -100
+
+    weight_ref = weight.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(bias_requires_grad) if bias else None
+
+    loss, _, _, _ = LigerFusedLinearCrossEntropyFunction.apply(
+        _input, weight, target, b, None, -100, 0.0, 0.0, reduction
+    )
+    loss_ref = torch.nn.functional.cross_entropy(
+        torch.nn.functional.linear(_input, weight_ref, b_ref), target, ignore_index=-100, reduction=reduction
+    )
+    assert_verbose_allclose(loss, loss_ref, atol=1e-5, rtol=1e-5)
+
+    upstream = torch.rand_like(loss) + 0.5  # non-uniform for reduction="none", != 1.0 otherwise
+    loss.backward(upstream)
+    loss_ref.backward(upstream)
+
+    assert weight.grad is not None
+    assert_verbose_allclose(weight.grad, weight_ref.grad, atol=1e-5, rtol=1e-4)
+    if bias and bias_requires_grad:
+        assert b.grad is not None
+        assert_verbose_allclose(b.grad, b_ref.grad, atol=1e-5, rtol=1e-4)
+    elif bias:
+        assert b.grad is None
