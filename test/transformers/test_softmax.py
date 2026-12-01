@@ -108,6 +108,41 @@ def test_liger_softmax_functional(shape, dtype, atol, rtol):
     assert_verbose_allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("n_cols", [65537, 128256])
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            5e-2,
+            5e-2,
+            marks=pytest.mark.skipif(
+                not supports_bfloat16(),
+                reason="bfloat16 not supported on this device",
+            ),
+        ),
+    ],
+)
+def test_liger_softmax_large_vocab(n_cols, dtype, atol, rtol):
+    """Vocabularies wider than the fused block cap stream through the multi-block kernel."""
+    torch.manual_seed(0)
+    x = torch.randn(2, n_cols, dtype=dtype, device=device)
+    x1 = x.clone().requires_grad_(True)
+    x2 = x.clone().requires_grad_(True)
+
+    ref_out = torch.nn.functional.softmax(x1, dim=-1)
+    liger_out = liger_softmax(x2)
+
+    assert_verbose_allclose(ref_out, liger_out, atol=atol, rtol=rtol)
+
+    grad_output = torch.randn_like(ref_out)
+    ref_out.backward(grad_output)
+    liger_out.backward(grad_output)
+
+    assert_verbose_allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
+
+
 def test_softmax_int32_row_offset_wraps():
     """The first overflowing row offset wraps in int32."""
     row_id = torch.tensor(2**16, dtype=torch.int32)
