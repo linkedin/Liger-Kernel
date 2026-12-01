@@ -413,6 +413,11 @@ def cross_entropy_forward(
         if weight.stride(-1) != 1:
             weight = weight.contiguous()
 
+    # Capture this before the copy below: inside autograd.Function.forward grad mode is
+    # off, so the contiguous copy of a tensor that requires grad does not itself require
+    # grad, and checking the copy would make the kernel skip writing the gradient.
+    has_gradients = _input.requires_grad
+
     # ensure _input and target are contiguous in the last dimension
     if _input.stride(-1) != 1:
         _input = _input.contiguous()
@@ -465,7 +470,7 @@ def cross_entropy_forward(
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_WEIGHT=True if weight is not None else False,
         HAS_SOFTCAPPING=True if softcap is not None else False,
-        HAS_GRADIENTS=_input.requires_grad,
+        HAS_GRADIENTS=has_gradients,
         num_warps=ce_num_warps,
     )
 

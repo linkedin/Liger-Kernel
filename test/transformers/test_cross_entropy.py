@@ -1656,3 +1656,32 @@ def test_none_reduction_loss_dtype_float32_backward_keeps_input_dtype(in_place):
         logits.clone().requires_grad_(True), target, None, -100, 0.0, 0.0, "none", None, False
     )[4]
     assert torch.equal(grad, (unscaled.float() * g_seen.float().unsqueeze(1)).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize("ignore_index", [-100, 2])
+def test_correctness_non_contiguous_last_dim(reduction, ignore_index):
+    # Regression test for #1642: when logits.stride(-1) != 1 the forward copies them with
+    # .contiguous(). That copy is made with grad mode off, so it does not require grad, and
+    # the kernel used to skip writing the gradient; backward then returned the logits.
+    set_seed(42)
+    V, BT = 37, 16
+    base = torch.randn(V, BT, device=device, dtype=torch.float32, requires_grad=True)
+    base_ref = base.detach().clone().requires_grad_(True)
+    target = torch.randint(0, V, (BT,), device=device, dtype=torch.long)
+    target[::4] = ignore_index if ignore_index < 0 else target[::4]
+
+    _input = base.t()  # (BT, V) view with stride(-1) == BT
+    assert _input.stride(-1) != 1
+
+    liger_ce = LigerCrossEntropyLoss(ignore_index=ignore_index, reduction=reduction)
+    torch_ce = CrossEntropyLoss(ignore_index=ignore_index, reduction=reduction)
+
+    output = liger_ce(_input, target)
+    output_ref = torch_ce(base_ref.t(), target)
+    assert_verbose_allclose(output, output_ref, atol=1e-5, rtol=1e-5)
+
+    grad_output = torch.randn_like(output_ref) if reduction == "none" else None
+    output.backward(grad_output)
+    output_ref.backward(grad_output)
+    assert_verbose_allclose(base.grad, base_ref.grad, atol=1e-5, rtol=1e-5)
