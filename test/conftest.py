@@ -7,7 +7,7 @@ from test.utils import set_seed
 
 @pytest.fixture
 def qwen4_exp_globals():
-    """Restore class swaps, class attributes, and the native-forward registry together."""
+    """Restore Qwen4Exp global patches and the native-forward registry."""
     from transformers.models.qwen4_exp import modeling_qwen4_exp
 
     from liger_kernel.transformers import monkey_patch
@@ -21,6 +21,7 @@ def qwen4_exp_globals():
         "Qwen4ExpTextDecoderLayer",
         "Qwen4ExpForCausalLM",
     )
+    native_rope = modeling_qwen4_exp.apply_rotary_pos_emb
     classes = {name: getattr(modeling_qwen4_exp, name) for name in names}
     attributes = {cls: dict(vars(cls)) for cls in classes.values()}
     native_classes = monkey_patch._QWEN4_EXP_NATIVE_RMS_NORM_CLASSES
@@ -28,6 +29,7 @@ def qwen4_exp_globals():
     try:
         yield modeling_qwen4_exp
     finally:
+        modeling_qwen4_exp.apply_rotary_pos_emb = native_rope
         for name, cls in classes.items():
             setattr(modeling_qwen4_exp, name, cls)
             saved = attributes[cls]

@@ -2,6 +2,7 @@ import copy
 import inspect
 import runpy
 
+from contextlib import ExitStack
 from functools import wraps
 from types import MethodType
 
@@ -9,11 +10,14 @@ import pytest
 import torch
 
 from test.utils import assert_verbose_allclose
+from test.utils import get_qwen4_exp_mini_config
 from test.utils import supports_bfloat16
 from transformers.cache_utils import DynamicCache
+from transformers.cache_utils import StaticCache
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
 try:
+    from transformers.models.qwen4_exp import modeling_qwen4_exp
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
 except ModuleNotFoundError as exc:
@@ -23,6 +27,7 @@ except ModuleNotFoundError as exc:
 
 from liger_kernel.ops.qwen4_exp import LigerGroupRMSNormFusedFunction
 from liger_kernel.ops.qwen4_exp import LigerGroupRMSNormWrite4Function
+from liger_kernel.transformers import qwen4_exp as integration
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from liger_kernel.transformers.model.qwen4_exp import _can_use_fused_lce_lm_head
 from liger_kernel.transformers.model.qwen4_exp import lce_forward
@@ -155,6 +160,7 @@ def test_qwen4_exp_auto_liger_loads_composite_config_text_model(monkeypatch, tmp
     from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
     from liger_kernel.transformers.rms_norm import LigerRMSNormForQwen4Exp
 
+    native_rope = modeling_qwen4_exp.apply_rotary_pos_emb
     config = Qwen4ExpConfig(text_config=_tiny_config().to_dict())
     native = AutoModelForCausalLM.from_config(config)
     assert isinstance(native, Qwen4ExpForCausalLM)
@@ -169,6 +175,7 @@ def test_qwen4_exp_auto_liger_loads_composite_config_text_model(monkeypatch, tmp
     assert isinstance(model, Qwen4ExpForCausalLM)
     assert model.config.model_type == "qwen4_exp_text"
     assert model.forward.__func__ is lce_forward
+    assert modeling_qwen4_exp.apply_rotary_pos_emb.__wrapped__ is native_rope
     assert isinstance(model.model.layers[0].attn_hyper_connection.hc_norm, LigerRMSNormForQwen4Exp)
     # Causal-LM config resolution must not advertise support for multimodal instances.
     assert "qwen4_exp" not in MODEL_TYPE_TO_APPLY_LIGER_FN
@@ -1047,3 +1054,162 @@ def test_qwen4_exp_fused_lce_declines_global_module_hooks(hook_type, monkeypatch
             monkeypatch.setattr(torch.nn.Linear, "forward", original)
 
     assert _can_use_fused_lce_lm_head(candidate.lm_head, hidden_states)
+
+
+@requires_nvidia
+@pytest.mark.parametrize(
+    "cache_type,instance,dtype,attention_impl",
+    [
+        ("dynamic", False, torch.float32, "eager"),
+        ("static", True, torch.float32, "sdpa"),
+        ("dynamic", True, torch.bfloat16, "sdpa"),
+        ("static", False, torch.bfloat16, "eager"),
+        ("dynamic", True, torch.float16, "eager"),
+        ("static", False, torch.float16, "sdpa"),
+    ],
+)
+def test_qwen4_exp_rope_prefill_decode(cache_type, instance, dtype, attention_impl, monkeypatch):
+    paired_lengths = []
+    shared_rope = integration.liger_rotary_pos_emb
+
+    def record(q, k, cos, sin):
+        paired_lengths.append(q.shape[2])
+        return shared_rope(q, k, cos, sin)
+
+    monkeypatch.setattr(integration, "liger_rotary_pos_emb", record)
+
+    config = get_qwen4_exp_mini_config(
+        vocab_size=32,
+        num_hidden_layers=2,
+        layer_types=["qwen_sparse_attention", "qwen_sparse_attention"],
+        hidden_size=32,
+        head_dim=16,
+        indexer_head_dim=16,
+        indexer_budget=4,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+        attn_implementation=attention_impl,
+    )
+    model = Qwen4ExpForCausalLM(config).cuda().to(dtype).eval()
+    candidate = copy.deepcopy(model)
+    ids = torch.randint(3, 32, (2, 9), device="cuda")
+
+    @torch.no_grad()
+    def run(m):
+        masks = []
+        cache = DynamicCache(config=config) if cache_type == "dynamic" else StaticCache(config=config, max_cache_len=10)
+        with ExitStack() as stack:
+            for layer in m.model.layers:
+                stack.enter_context(
+                    layer.self_attn.indexer.register_forward_hook(
+                        lambda module, args, output: masks.append(output.clone())
+                    )
+                )
+            logits = [m(input_ids=chunk, past_key_values=cache, use_cache=True).logits for chunk in ids.split(8, dim=1)]
+        assert all(cache.get_seq_length(i) == ids.shape[1] for i in range(len(cache.layers)))
+        cached = [tensor for layer in cache.layers for tensor in (layer.keys, layer.values, layer.indexer_keys)]
+        return logits, masks, cached
+
+    ref = run(model)
+    apply_liger_kernel_to_qwen4_exp(
+        model=candidate if instance else None,
+        rms_norm=False,
+        swiglu=False,
+        engram=False,
+        hyper_connection=False,
+        fused_linear_cross_entropy=False,
+    )
+    got = run(candidate)
+    assert paired_lengths == [8, 8, 1, 1]
+    assert len(ref[1]) == len(got[1]) == 4
+    assert len(got[2]) == len(ref[2]) == 6
+    atol, rel_tol = {torch.float32: (1e-6, 1e-5), torch.float16: (1e-3, 2e-3), torch.bfloat16: (1e-2, 1e-2)}[dtype]
+    for i, (a, b) in enumerate(zip((*got[0], *got[2]), (*ref[0], *ref[2]), strict=True)):
+        # Cached keys may have larger magnitudes than logits.
+        rtol = 1e-5 if i < 2 else max(1e-5, torch.finfo(dtype).eps)
+        torch.testing.assert_close(a, b, rtol=rtol, atol=atol)
+        assert (a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12) < rel_tol
+    torch.testing.assert_close(got[1], ref[1], atol=0, rtol=0)
+    torch.testing.assert_close(got[2][2], ref[2][2], atol=0, rtol=0)  # First indexer's unrotated key cache.
+
+
+def test_qwen4_exp_rope_flag_lifecycle(monkeypatch, qwen4_exp_globals):
+    native = qwen4_exp_globals.apply_rotary_pos_emb
+
+    def unexpected_dispatch(*args):
+        pytest.fail("CPU RoPE entered GPU dispatch")
+
+    monkeypatch.setattr(integration, "liger_rotary_pos_emb", unexpected_dispatch)
+    flags = dict(rms_norm=False, swiglu=False, engram=False, hyper_connection=False, fused_linear_cross_entropy=False)
+    apply_liger_kernel_to_qwen4_exp(rope=False, **flags)
+    assert qwen4_exp_globals.apply_rotary_pos_emb is native
+    apply_liger_kernel_to_qwen4_exp(**flags)
+    patched = qwen4_exp_globals.apply_rotary_pos_emb
+    assert patched.__wrapped__ is native
+    apply_liger_kernel_to_qwen4_exp(**flags)
+    assert qwen4_exp_globals.apply_rotary_pos_emb is patched
+    apply_liger_kernel_to_qwen4_exp(rope=False, **flags)
+    assert qwen4_exp_globals.apply_rotary_pos_emb is patched
+
+    q, k = torch.randn(2, 4, 3, 16), torch.randn(2, 2, 3, 16)
+    cos, sin = (t.repeat(1, 1, 2) for t in (torch.randn(2, 3, 4), torch.randn(2, 3, 4)))
+    torch.testing.assert_close(patched(q, k, cos, sin), native(q, k, cos, sin), atol=0, rtol=0)
+
+
+@requires_nvidia
+@pytest.mark.parametrize("fallback", ["mixed", "frozen-query", "frozen-key", "broadcast"])
+def test_qwen4_exp_rope_preserves_native_fallbacks(fallback, monkeypatch, qwen4_exp_globals):
+    native = qwen4_exp_globals.apply_rotary_pos_emb
+
+    def unexpected_dispatch(*args):
+        pytest.fail(f"{fallback} RoPE entered GPU dispatch")
+
+    monkeypatch.setattr(integration, "liger_rotary_pos_emb", unexpected_dispatch)
+    integration.patch_qwen4_exp_rope(qwen4_exp_globals)
+    q, k = (torch.randn(2, 3, h, 16, device="cuda").transpose(1, 2) for h in (4, 2))
+    q.requires_grad_(fallback != "frozen-query")
+    k.requires_grad_(fallback != "frozen-key")
+    phase = torch.randn(2, 1 if fallback == "broadcast" else 3, 4, device="cuda")
+    if fallback == "mixed":
+        phase = phase.double()
+    cos, sin = (t.repeat(1, 1, 2) for t in (phase.cos(), phase.sin()))
+    expected = native(q, k, cos, sin)
+    actual = qwen4_exp_globals.apply_rotary_pos_emb(q, k, cos, sin)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert [t.requires_grad for t in actual] == [t.requires_grad for t in expected]
+    inputs = tuple(t for t in (q, k) if t.requires_grad)
+    gradients = [torch.autograd.grad(sum(y.square().sum() for y in pair), inputs) for pair in (actual, expected)]
+    torch.testing.assert_close(*gradients, atol=0, rtol=0)
+
+
+@requires_nvidia
+def test_qwen4_exp_rope_singleton_frequency_stride(qwen4_exp_globals):
+    native = qwen4_exp_globals.apply_rotary_pos_emb
+    integration.patch_qwen4_exp_rope(qwen4_exp_globals)
+    q, k = (torch.randn(2, 1, h, 16, device="cuda").transpose(1, 2).requires_grad_() for h in (4, 2))
+    phase = torch.randn(2, 4, 1, device="cuda")
+    cos, sin = (t.repeat(1, 2, 1).transpose(1, 2) for t in (phase.cos(), phase.sin()))
+    assert cos.is_contiguous() and cos.stride(1) != cos.shape[-1]
+    expected = native(q, k, cos, sin)
+    actual = qwen4_exp_globals.apply_rotary_pos_emb(q, k, cos, sin)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    assert actual[0].data_ptr() == q.data_ptr()
+    expected_grads = torch.autograd.grad(sum(y.sum() for y in expected), (q, k))
+    actual_grads = torch.autograd.grad(sum(y.sum() for y in actual), (q, k))
+    torch.testing.assert_close(actual_grads, expected_grads, atol=1e-5, rtol=1e-5)
+
+
+@requires_nvidia
+def test_qwen4_exp_rope_fullgraph(qwen4_exp_globals):
+    native = qwen4_exp_globals.apply_rotary_pos_emb
+    integration.patch_qwen4_exp_rope(qwen4_exp_globals)
+    q, k = (torch.randn(2, 3, h, 16, device="cuda").transpose(1, 2).requires_grad_() for h in (4, 2))
+    phase = torch.randn(2, 3, 4, device="cuda")
+    cos, sin = (t.repeat(1, 1, 2) for t in (phase.cos(), phase.sin()))
+    compiled = torch.compile(qwen4_exp_globals.apply_rotary_pos_emb, backend="eager", fullgraph=True)
+    expected = native(q, k, cos, sin)
+    actual = compiled(q, k, cos, sin)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    upstream = tuple(torch.randn_like(t) for t in expected)
+    expected_grads = torch.autograd.grad(expected, (q, k), upstream)
+    actual_grads = torch.autograd.grad(actual, (q, k), upstream)
+    torch.testing.assert_close(actual_grads, expected_grads, atol=0, rtol=0)

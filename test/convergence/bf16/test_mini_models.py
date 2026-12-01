@@ -1952,7 +1952,6 @@ def run_mini_model(
             "glm4" in model_name
             or "qwen3_next" in model_name
             or "qwen3_5" in model_name
-            or "qwen4_exp" in model_name
             or "deepseek_v3" in model_name
             or "deepseek_v4" in model_name
         ):

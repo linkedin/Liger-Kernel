@@ -3185,7 +3185,7 @@ def apply_liger_kernel_to_qwen3_next(
 
 
 def apply_liger_kernel_to_qwen4_exp(
-    rope: bool = False,
+    rope: bool = True,
     cross_entropy: bool = False,
     fused_linear_cross_entropy: bool = True,
     rms_norm: bool = True,
@@ -3218,12 +3218,13 @@ def apply_liger_kernel_to_qwen4_exp(
         mHC kernels. Unsupported backends and non-CUDA runtime placements retain the native Hugging Face
         hyper-connection and decoder forwards.
       - Loss: fused linear cross entropy avoids materializing logits over the 248k vocab.
-      - Attention internals (Gated DeltaNet, Qwen Sparse Attention + indexer) and RoPE are intentionally
-        untouched. Those paths already dispatch to their native attention/linear-attention kernels.
+      - RoPE: paired text attention Q/K rotation uses shared Liger RoPE on eligible CUDA tensors.
+        The shared kernel can overwrite normalized Q/K and their incoming gradients in place and supports first-order gradients only.
+        Frequency generation and single-tensor indexer rotation use the native implementation.
 
     Args:
-        rope (bool): Whether to apply Liger's rotary position embedding. Not supported for Qwen4Exp
-            due to the hybrid attention (Gated DeltaNet + QSA) with interleaved mrope.
+        rope (bool): Enable paired text RoPE in eager execution. Default is True. This replaces the
+            module-level helper even with a model instance. False skips patching on this call.
         cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
         fused_linear_cross_entropy (bool):
             Whether to apply Liger's fused linear cross entropy loss. Default is True.
@@ -3265,6 +3266,7 @@ def apply_liger_kernel_to_qwen4_exp(
 
     from liger_kernel.ops.utils import is_hip
     from liger_kernel.transformers.model.qwen4_exp import lce_forward as qwen4_exp_lce_forward
+    from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_rope
     from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_text_hyper_connection_classes
     from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_text_module_for_hyper_connection
     from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_text_module_for_ngram
@@ -3306,7 +3308,7 @@ def apply_liger_kernel_to_qwen4_exp(
     native_qwen4_exp_rms_norm_forward = _QWEN4_EXP_NATIVE_RMS_NORM_FORWARD
 
     if rope:
-        raise NotImplementedError("liger_rotary_pos_emb is not available for Qwen4Exp models.")
+        patch_qwen4_exp_rope(modeling_qwen4_exp)
 
     if cross_entropy:
         from transformers.loss.loss_utils import nn

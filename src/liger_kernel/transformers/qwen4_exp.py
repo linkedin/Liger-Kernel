@@ -1,3 +1,4 @@
+from functools import wraps
 from types import MethodType
 
 import torch
@@ -10,6 +11,7 @@ from liger_kernel.ops.qwen4_exp import LigerGroupRMSNormWrite4Function
 from liger_kernel.ops.qwen4_exp import qwen4_exp_ngram_hash
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.transformers.rms_norm import LigerRMSNorm
+from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from liger_kernel.transformers.swiglu import LigerExperts
 from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
 
@@ -432,3 +434,46 @@ def patch_qwen4_exp_text_module_for_hyper_connection(module, gated_residual_clas
         return
 
     _patch_module_forward(module, native_attribute, liger_forward)
+
+
+def patch_qwen4_exp_rope(modeling):
+    native = modeling.apply_rotary_pos_emb
+    if getattr(native, "_liger_qwen4_exp_rope", False):
+        return
+
+    @wraps(native)
+    def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
+        # The shared op rotates paired attention activations in place.
+        if (
+            k is None
+            or unsqueeze_dim != 1
+            or not q.is_cuda
+            or torch.compiler.is_compiling()
+            or cos is None
+            or sin is None
+            or q.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+            or any(t.device != q.device or t.dtype != q.dtype for t in (k, cos, sin))
+            or (torch.is_grad_enabled() and q.requires_grad != k.requires_grad)
+            or q.ndim != 4
+            or k.ndim != 4
+            or q.shape[0] != k.shape[0]
+            or q.shape[2:] != k.shape[2:]
+            or not q.numel()
+            or not k.numel()
+            or cos.ndim != 3
+            or cos.shape != sin.shape
+            or cos.shape[0] not in (1, q.shape[0])
+            or cos.shape[1] != q.shape[2]
+            or not 0 < cos.shape[-1] <= q.shape[-1]
+            or cos.shape[-1] % 2
+            or q.shape[-1] % 2
+        ):
+            return native(q, k, cos, sin, unsqueeze_dim)
+        # A contiguous singleton token axis can still carry a non-canonical stride.
+        if cos.shape[1] == 1:
+            cos, sin = (t.squeeze(1).unsqueeze(1) for t in (cos, sin))
+        with torch.cuda.device(q.device):
+            return liger_rotary_pos_emb(q, k, cos, sin)
+
+    apply_rotary_pos_emb._liger_qwen4_exp_rope = True
+    modeling.apply_rotary_pos_emb = apply_rotary_pos_emb
