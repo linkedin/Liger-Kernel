@@ -4352,14 +4352,31 @@ def test_qwen4_exp_grouped_rms_norm_falls_back_for_historical_backend_abi(monkey
 
 
 @pytest.mark.skipif(not is_qwen4_exp_available(), reason="qwen4_exp module not available")
-@pytest.mark.parametrize("patch_before_construction", [False, True], ids=["instance", "global"])
 @pytest.mark.parametrize(
-    "hidden_act, experts_implementation, expect_liger_mlp, expect_liger_experts",
+    "patch_before_construction,hidden_act,experts_implementation,expect_liger_mlp,expect_liger_experts,expert_dtypes,amp_dtype",
     [
-        pytest.param("silu", "eager", True, True, id="silu-eager"),
-        pytest.param("gelu", "eager", False, False, id="gelu-eager"),
-        pytest.param("silu", "batched_mm", True, False, id="silu-batched-mm"),
-        pytest.param("gelu", "batched_mm", False, False, id="gelu-batched-mm"),
+        (global_patch, act, backend, mlp, experts, None, None)
+        for global_patch in (False, True)
+        for act, backend, mlp, experts in (
+            ("silu", "eager", True, True),
+            ("gelu", "eager", False, False),
+            ("silu", "batched_mm", True, False),
+            ("gelu", "batched_mm", False, False),
+        )
+    ]
+    + [
+        (False, "silu", backend, True, fused, dtypes, amp)
+        for backend, fused, dtypes, amp in (
+            ("eager", False, (torch.float32,) * 3, torch.bfloat16),
+            ("eager", False, (torch.bfloat16, torch.float32, torch.bfloat16), torch.bfloat16),
+            ("eager", False, (torch.float16, torch.float16, torch.float32), torch.float16),
+            ("eager", False, (torch.bfloat16,) * 3, torch.float16),
+            ("eager", True, (torch.bfloat16,) * 3, torch.bfloat16),
+            ("eager", True, (torch.float16,) * 3, torch.float16),
+            ("eager", True, (torch.bfloat16,) * 3, None),
+            ("batched_mm", False, (torch.bfloat16,) * 3, None),
+            ("grouped_mm", False, (torch.float16,) * 3, None),
+        )
     ],
 )
 @pytest.mark.usefixtures("qwen4_exp_globals")
@@ -4370,7 +4387,10 @@ def test_qwen4_exp_swiglu_and_experts_dispatch_matrix(
     experts_implementation,
     expect_liger_mlp,
     expect_liger_experts,
+    expert_dtypes,
+    amp_dtype,
 ):
+    from test.utils import supports_bfloat16
     from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
     from transformers.models.qwen4_exp import modeling_qwen4_exp
 
@@ -4386,6 +4406,12 @@ def test_qwen4_exp_swiglu_and_experts_dispatch_matrix(
     test_device = infer_device()
     if test_device == "cpu" and (expect_liger_mlp or expect_liger_experts):
         pytest.skip("Liger SwiGLU execution requires an available accelerator backend")
+    if expert_dtypes and (
+        test_device != "cuda"
+        or torch.version.hip is not None
+        or (torch.bfloat16 in (*expert_dtypes, amp_dtype) and not supports_bfloat16())
+    ):
+        pytest.skip("low-precision expert regression requires supported NVIDIA CUDA")
     torch.manual_seed(11)
     reference = modeling_qwen4_exp.Qwen4ExpTextModel(config).to(test_device)
     hidden_states = torch.randn(5, config.hidden_size, device=test_device)
@@ -4393,8 +4419,27 @@ def test_qwen4_exp_swiglu_and_experts_dispatch_matrix(
     top_k_weights = torch.ones(5, 1, device=test_device)
     reference_sparse_moe = reference.layers[0].mlp
     expected_mlp = reference_sparse_moe.shared_expert(hidden_states)
-    expected_experts = reference_sparse_moe.experts(hidden_states, top_k_index, top_k_weights)
     reference_state = {name: tensor.clone() for name, tensor in reference.state_dict().items()}
+
+    if expert_dtypes:
+        routing_data = torch.rand(5, 2, device=test_device, dtype=amp_dtype or expert_dtypes[0])
+        expert_grad = torch.randn_like(hidden_states).to(expert_dtypes[0])
+
+    def run_experts(experts):
+        if expert_dtypes:
+            x_dtype, gate_dtype, down_dtype = expert_dtypes
+            experts.gate_up_proj = torch.nn.Parameter(experts.gate_up_proj.to(gate_dtype))
+            experts.down_proj = torch.nn.Parameter(experts.down_proj.to(down_dtype))
+            x = hidden_states.to(x_dtype).detach().requires_grad_()
+            indices = torch.cat((top_k_index, (top_k_index + 1) % config.num_experts), dim=-1)
+            routing = routing_data.detach().clone().requires_grad_()
+            with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+                out = experts(x, indices, routing)
+            # Same upstream tensors and gradient for both calls.
+            return out, *torch.autograd.grad(out, (x, routing, *experts.parameters()), expert_grad)
+        return (experts(hidden_states, top_k_index, top_k_weights),)
+
+    expected_experts = run_experts(reference_sparse_moe.experts)
 
     calls = {"liger_mlp": 0, "liger_experts": 0, "batched_mm": 0}
     original_liger_mlp_forward = LigerQwen3MoeSwiGLUMLP.forward
@@ -4406,6 +4451,7 @@ def test_qwen4_exp_swiglu_and_experts_dispatch_matrix(
         return original_liger_mlp_forward(self, *args, **kwargs)
 
     def spy_liger_experts_forward(self, *args, **kwargs):
+        assert expect_liger_experts, "Ineligible expert configuration entered the fused kernel"
         calls["liger_experts"] += 1
         return original_liger_experts_forward(self, *args, **kwargs)
 
@@ -4440,10 +4486,11 @@ def test_qwen4_exp_swiglu_and_experts_dispatch_matrix(
     assert candidate.state_dict().keys() == reference_state.keys()
     candidate_sparse_moe = candidate.layers[0].mlp
     actual_mlp = candidate_sparse_moe.shared_expert(hidden_states)
-    actual_experts = candidate_sparse_moe.experts(hidden_states, top_k_index, top_k_weights)
+    actual_experts = run_experts(candidate_sparse_moe.experts)
 
     torch.testing.assert_close(actual_mlp, expected_mlp)
-    torch.testing.assert_close(actual_experts, expected_experts, atol=2e-5, rtol=2e-5)
+    atol, rtol = ((3e-3, 1e-2) if expect_liger_experts else (0, 0)) if expert_dtypes else (2e-5, 2e-5)
+    torch.testing.assert_close(actual_experts, expected_experts, atol=atol, rtol=rtol)
     assert calls["liger_mlp"] == int(expect_liger_mlp)
     assert calls["liger_experts"] == int(expect_liger_experts)
     assert calls["batched_mm"] == int(experts_implementation == "batched_mm")

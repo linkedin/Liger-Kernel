@@ -387,20 +387,25 @@ def test_qwen4_exp_group_rms_norm_write4_benchmark_reference_parity(rows):
 
 
 @pytest.mark.parametrize(
-    "used_consumers",
+    "used_consumers,activation_dtype,amp_dtype",
     [
-        pytest.param((0,), id="only-down"),
-        pytest.param((1,), id="only-pre"),
-        pytest.param((2,), id="only-write"),
-        pytest.param((0, 1), id="missing-write"),
-        pytest.param((0, 2), id="missing-pre"),
-        pytest.param((1, 2), id="missing-down"),
+        pytest.param((0,), torch.bfloat16, None, id="only-down"),
+        pytest.param((1,), torch.bfloat16, None, id="only-pre"),
+        pytest.param((2,), torch.bfloat16, None, id="only-write"),
+        pytest.param((0, 1), torch.bfloat16, None, id="missing-write"),
+        pytest.param((0, 2), torch.bfloat16, None, id="missing-pre"),
+        pytest.param((1, 2), torch.bfloat16, None, id="missing-down"),
+        ((0, 1, 2), torch.bfloat16, torch.bfloat16),
+        ((0, 1, 2), torch.bfloat16, torch.float16),
+        ((2,), torch.float32, torch.bfloat16),
+        ((2,), torch.float32, torch.float16),
     ],
 )
-def test_qwen4_exp_group_rms_norm_write4_sparse_consumers(monkeypatch, used_consumers):
+def test_qwen4_exp_group_rms_norm_write4_sparse_consumers(monkeypatch, used_consumers, activation_dtype, amp_dtype):
     if not supports_bfloat16():
         pytest.skip("bfloat16 not supported on this GPU")
     import liger_kernel.ops.qwen4_exp as qwen4_exp_ops
+    import liger_kernel.ops.rms_norm as rms_norm_ops
 
     fused_calls = 0
     original_fused_backward = qwen4_exp_ops._qwen4_exp_group_rms_norm_backward_write4
@@ -408,45 +413,69 @@ def test_qwen4_exp_group_rms_norm_write4_sparse_consumers(monkeypatch, used_cons
     def record_fused_backward(*args, **kwargs):
         nonlocal fused_calls
         fused_calls += 1
+        assert args[0].dtype == args[2].dtype == args[3].dtype
         return original_fused_backward(*args, **kwargs)
 
     monkeypatch.setattr(qwen4_exp_ops, "_qwen4_exp_group_rms_norm_backward_write4", record_fused_backward)
+    write_contributions = []
+    original_add3 = rms_norm_ops.rms_group_norm_backward_add3
+
+    def record_add3(grad0, grad1, grad2, *args, **kwargs):
+        if amp_dtype is not None:
+            assert grad0.dtype == grad1.dtype == grad2.dtype
+            write_contributions.append(grad1)
+        return original_add3(grad0, grad1, grad2, *args, **kwargs)
+
+    monkeypatch.setattr(rms_norm_ops, "rms_group_norm_backward_add3", record_add3)
     set_seed(42)
     rows, n_groups, group_size = 32, 4, 64
     dim = n_groups * group_size
+    weight_dtype = torch.float32 if amp_dtype else torch.bfloat16
     inputs = [
-        torch.randn((rows, dim), device=device, dtype=torch.bfloat16, requires_grad=True),
-        (torch.randn(dim, device=device, dtype=torch.bfloat16) * 0.02).requires_grad_(True),
-        (torch.randn((n_groups, dim), device=device, dtype=torch.bfloat16) * 0.02).requires_grad_(True),
+        torch.randn((rows, dim), device=device, dtype=activation_dtype, requires_grad=True),
+        (torch.randn(dim, device=device, dtype=weight_dtype) * 0.02).requires_grad_(True),
+        (torch.randn((n_groups, dim), device=device, dtype=weight_dtype) * 0.02).requires_grad_(True),
     ]
     grads = [
         torch.randn_like(inputs[0]),
         torch.randn_like(inputs[0]),
-        torch.randn((rows, n_groups), device=device, dtype=torch.bfloat16),
+        torch.randn((rows, n_groups), device=device, dtype=amp_dtype or activation_dtype),
     ]
-    outputs = LigerGroupRMSNormWrite4Function.apply(*inputs, 1e-6, 1.0, "gemma", n_groups)
-    torch.autograd.backward(
-        tuple(outputs[index] for index in used_consumers),
-        tuple(grads[index] for index in used_consumers),
-    )
+    with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+        outputs = LigerGroupRMSNormWrite4Function.apply(*inputs, 1e-6, 1.0, "gemma", n_groups)
+    backward_amp = amp_dtype is not None and len(used_consumers) == 3
+    with torch.autocast(
+        "cuda", dtype=torch.float16 if amp_dtype == torch.bfloat16 else torch.bfloat16, enabled=backward_amp
+    ):
+        torch.autograd.backward(tuple(outputs[i] for i in used_consumers), tuple(grads[i] for i in used_consumers))
     actual = [None if tensor.grad is None else tensor.grad.detach().clone() for tensor in inputs]
-    assert fused_calls == 0
+    assert fused_calls == int(len(used_consumers) == 3 and activation_dtype == amp_dtype)
 
     reference_inputs = [tensor.detach().clone().requires_grad_(True) for tensor in inputs]
     ref_down, ref_write, ref_pre = LigerGroupRMSNormFusedFunction.apply(
         reference_inputs[0], reference_inputs[1], 1e-6, 1.0, "gemma", n_groups
     )
-    ref_write_logits = torch.mm(ref_write, reference_inputs[2].transpose(0, 1)) / n_groups
+    with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+        ref_write_logits = torch.mm(ref_write, reference_inputs[2].transpose(0, 1)) / n_groups
+    if amp_dtype:
+        torch.testing.assert_close(outputs[2], ref_write_logits, atol=0.02, rtol=0.01)
     reference_outputs = (ref_down, ref_pre, ref_write_logits)
     torch.autograd.backward(
         tuple(reference_outputs[index] for index in used_consumers),
         tuple(grads[index] for index in used_consumers),
     )
+    if backward_amp and activation_dtype != amp_dtype:
+        # The same vendor GEMM must use the forward AMP dtype, even under opposite backward autocast.
+        assert len(write_contributions) == 2
+        torch.testing.assert_close(*write_contributions, atol=0, rtol=0)
     for value, expected in zip(actual, reference_inputs):
         if expected.grad is None:
             assert value is None
         else:
-            assert_verbose_allclose(value, expected.grad, atol=4e-3, rtol=0.0)
+            atol, rtol = (0.04, 0.02) if amp_dtype else (4e-3, 0.0)
+            if amp_dtype and expected is reference_inputs[2]:
+                atol = rtol = 0.002
+            torch.testing.assert_close(value, expected.grad, atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize(
@@ -807,26 +836,29 @@ def test_qwen4_exp_rms_norm_shape_api_native_liger_forward_backward(shape, group
 
 
 @requires_qwen4_exp
-@pytest.mark.parametrize("use_combine", [True, False], ids=["decoder-combine", "final-mixer"])
 @pytest.mark.parametrize(
-    "dtype, atol",
+    "use_combine,dtype,atol,group_size,amp_dtype",
     [
-        (torch.float32, 2e-6),
-        pytest.param(
-            torch.bfloat16,
-            8e-3,
-            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
-        ),
-    ],
+        (combine, dtype, atol, 32, None)
+        for combine in (True, False)
+        for dtype, atol in ((torch.float32, 2e-6), (torch.bfloat16, 8e-3))
+    ]
+    + [(True, torch.float32, 2e-6, groups, None) for groups in (None, 64)]
+    + [(True, torch.bfloat16, 0.04, 32, amp) for amp in (torch.bfloat16, torch.float16)],
 )
-def test_qwen4_exp_gated_residual_native_liger_forward_backward(use_combine, dtype, atol):
+def test_qwen4_exp_gated_residual_native_liger_forward_backward(use_combine, dtype, atol, group_size, amp_dtype):
     """Compare genuine native HF GatedResidual against the instance-patched Liger path."""
+    if dtype == torch.bfloat16 and not supports_bfloat16():
+        pytest.skip("bfloat16 not supported on this GPU")
     from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
 
     set_seed(42)
     config = Qwen4ExpTextConfig(hidden_size=32, hc_count=4, hc_lowrank=8, rms_norm_eps=1e-5)
-    reference_module = Qwen4ExpTextGatedResidual(config, use_combine=use_combine).to(device, dtype)
+    reference_module = Qwen4ExpTextGatedResidual(config, use_combine=use_combine).to(
+        device, torch.float32 if amp_dtype else dtype
+    )
+    reference_module.hc_norm.group_size = group_size
     liger_module = copy.deepcopy(reference_module)
     _patch_rms_norm_module(liger_module.hc_norm, offset=1.0, casting_mode="gemma", in_place=False)
     liger_module.forward = MethodType(liger_qwen4_exp_gated_residual_forward, liger_module)
@@ -842,8 +874,9 @@ def test_qwen4_exp_gated_residual_native_liger_forward_backward(use_combine, dty
         requires_grad=True,
     )
     liger_input = reference_input.detach().clone().requires_grad_(True)
-    reference = reference_module(reference_input)
-    output = liger_module(liger_input, return_write_logits=use_combine)
+    with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+        reference = reference_module(reference_input)
+        output = liger_module(liger_input, return_write_logits=use_combine)
 
     if use_combine:
         reference_mixed, _, reference_injection = reference
@@ -871,6 +904,12 @@ def test_qwen4_exp_gated_residual_native_liger_forward_backward(use_combine, dty
         for name, parameter in liger_module.named_parameters()
     )
     for name, actual, expected in compared:
+        if amp_dtype:
+            tol = (8e-3, 2e-3) if name in ("mixed", "injection") else (0.04, 0.02)
+            if name == "block_inject_weight.weight.grad":
+                tol = (0.02, 0.01)
+            torch.testing.assert_close(actual, expected, atol=tol[0], rtol=tol[1], msg=name)
+            continue
         max_abs = (actual.float() - expected.float()).abs().max().item()
         cosine = torch.nn.functional.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0)
         print(f"{name}: max_abs={max_abs:.8g}, cosine={cosine.item():.8g}")
@@ -1530,6 +1569,14 @@ def test_qwen4_exp_ngram_hash(shape, ngram_size, heads_per_ngram):
     )
     assert output.dtype == torch.long
     assert torch.equal(output, reference)
+    if ngram_size == 2:
+        for tokens in (input_ids, input_ids[:, :0]):
+            metadata = (multipliers, vocab_sizes, offsets)
+            for i, tensor in enumerate(metadata):
+                with pytest.raises(ValueError, match="one-dimensional"):
+                    liger_qwen4_exp_ngram_hash(
+                        previous_context, tokens, *metadata[:i], tensor[:, None], *metadata[i + 1 :], eos_token_id
+                    )
 
 
 def test_qwen4_exp_ngram_hash_rejects_rocm_explicitly(monkeypatch):
@@ -2351,42 +2398,65 @@ def test_qwen4_exp_output_contract_native_liger_values_and_hidden_state_immutabi
 
 @requires_qwen4_exp
 @pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
-def test_qwen4_exp_gradient_checkpointing_native_liger_forward_backward():
+@pytest.mark.parametrize("amp_dtype", [None, torch.bfloat16, torch.float16], ids=["checkpoint", "bf16-amp", "fp16-amp"])
+def test_qwen4_exp_gradient_checkpointing_native_liger_forward_backward(amp_dtype):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextExperts
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
 
     set_seed(42)
     config = _qwen4_exp_hybrid_config()
     config.num_hidden_layers = 1
     config.layer_types = ["linear_attention"]
-    config.ple_layer_ids = [1]
-    native_model = Qwen4ExpForCausalLM(config).to(device, torch.bfloat16).train()
+    config.ple_layer_ids = [1] if amp_dtype is None else []
+    if amp_dtype:
+        config._experts_implementation = "eager"
+    native_model = Qwen4ExpForCausalLM(config).to(device, torch.float32 if amp_dtype else torch.bfloat16).train()
     with torch.no_grad():
         for module in native_model.modules():
             if isinstance(module, Qwen4ExpTextPLELayer):
                 module.conv1d.weight.normal_(mean=0.0, std=0.05)
     liger_model = copy.deepcopy(native_model)
     _patch_qwen4_exp_candidate(liger_model)
-    native_model.gradient_checkpointing_enable()
-    liger_model.gradient_checkpointing_enable()
-    assert native_model.model.gradient_checkpointing
-    assert liger_model.model.gradient_checkpointing
     input_ids = torch.tensor([[11, 12, 2, 21]], device=device)
-    native = native_model(input_ids=input_ids, labels=input_ids, use_cache=False)
-    output = liger_model(input_ids=input_ids, labels=input_ids, use_cache=False)
+    native_inputs = liger_inputs = {"input_ids": input_ids}
+    if amp_dtype is None:
+        native_model.gradient_checkpointing_enable()
+        liger_model.gradient_checkpointing_enable()
+        assert native_model.model.gradient_checkpointing
+        assert liger_model.model.gradient_checkpointing
+    else:
+        x = native_model.get_input_embeddings()(input_ids).detach().to(amp_dtype).requires_grad_()
+        xx = x.detach().clone().requires_grad_()
+        native_inputs, liger_inputs = {"inputs_embeds": x}, {"inputs_embeds": xx}
+        seen = []
+        expert = next(m for m in liger_model.modules() if isinstance(m, Qwen4ExpTextExperts))
+        handle = expert.register_forward_pre_hook(
+            lambda module, args: seen.append((args[0].dtype, module.gate_up_proj.dtype))
+        )
+    with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+        native = native_model(**native_inputs, labels=input_ids, use_cache=False)
+        output = liger_model(**liger_inputs, labels=input_ids, use_cache=False)
+    if amp_dtype:
+        handle.remove()
+        assert seen == [(amp_dtype, torch.float32)]
     native.loss.backward()
     output.loss.backward()
     assert torch.isfinite(native.loss)
     assert torch.isfinite(output.loss)
     assert_verbose_allclose(output.loss, native.loss, atol=2e-2, rtol=2e-3)
     assert_verbose_allclose(output.logits, native.logits, atol=2e-2, rtol=2e-3)
+    if amp_dtype:
+        torch.testing.assert_close(xx.grad, x.grad, atol=2e-3, rtol=2e-2)
     native_parameters = dict(native_model.named_parameters())
+    assert native_parameters.keys() == dict(liger_model.named_parameters()).keys()
     for name, parameter in liger_model.named_parameters():
         if native_parameters[name].grad is None:
             assert parameter.grad is None
             continue
         assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
-        assert_verbose_allclose(parameter.grad, native_parameters[name].grad, atol=2e-2, rtol=2e-3)
+        atol, rtol = (2e-3, 2e-2) if amp_dtype else (2e-2, 2e-3)
+        assert_verbose_allclose(parameter.grad, native_parameters[name].grad, atol=atol, rtol=rtol)
 
 
 def test_qwen4_exp_lce_skip_logits_requires_labels():
@@ -2484,8 +2554,24 @@ def test_qwen4_exp_lce_router_aux_loss_native_liger_training_parity():
 
 
 @requires_qwen4_exp
-@pytest.mark.parametrize("tie_word_embeddings", [False, True])
-def test_qwen4_exp_lce_shift_labels_and_embedding_tying_native_liger(tie_word_embeddings):
+@pytest.mark.parametrize(
+    "tie_word_embeddings,mode,keep,skip_logits",
+    [
+        (False, "train", 0, True),
+        (True, "train", 0, True),
+        (False, "head-only", 0, True),
+        (False, "frozen-head", 2, True),
+        (False, "no-grad", 2, True),
+        (False, "train", 2, True),
+        (False, "train", 2, False),
+        (False, "train", [1, 3], True),
+        (False, "train", [1, 3], False),
+        (False, "train", [], True),
+    ],
+)
+def test_qwen4_exp_lce_shift_labels_and_embedding_tying_native_liger(
+    tie_word_embeddings, mode, keep, skip_logits, monkeypatch
+):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
 
     from liger_kernel.transformers.model.qwen4_exp import lce_forward
@@ -2497,128 +2583,239 @@ def test_qwen4_exp_lce_shift_labels_and_embedding_tying_native_liger(tie_word_em
     config.ple_layer_ids = []
     config.tie_word_embeddings = tie_word_embeddings
     native_model = Qwen4ExpForCausalLM(config).to(device).train()
+    if mode == "head-only":
+        native_model.model.requires_grad_(False)
+    elif mode == "frozen-head":
+        native_model.lm_head.requires_grad_(False)
     liger_model = copy.deepcopy(native_model)
-    _patch_qwen4_exp_candidate(liger_model)
+    if mode == "train" and keep == 0:
+        _patch_qwen4_exp_candidate(liger_model)
     liger_model.forward = MethodType(lce_forward, liger_model)
 
     assert (native_model.model.embed_tokens.weight is native_model.lm_head.weight) is tie_word_embeddings
     assert (liger_model.model.embed_tokens.weight is liger_model.lm_head.weight) is tie_word_embeddings
     assert native_model.state_dict().keys() == liger_model.state_dict().keys()
 
-    input_ids = torch.tensor([[11, 12, 13, 14]], device=device)
+    input_ids = torch.tensor([[11, 12, 13, 14], [21, 22, 23, 24]], device=device)
     labels = torch.zeros_like(input_ids)
-    shift_labels = torch.tensor([[12, 13, 14, -100]], device=device)
-    native_output = native_model(
-        input_ids=input_ids,
-        labels=labels,
-        shift_labels=shift_labels,
-        use_cache=False,
-    )
+    shift_labels = torch.tensor([[12, 13, 14, -100], [22, 23, 24, -100]], device=device)
+    if mode == "train" and keep == 0:
+        input_ids, labels, shift_labels = input_ids[:1], labels[:1], shift_labels[:1]
+    if mode == "head-only":
+        labels = input_ids
+    empty = keep == []
+    if keep != 0:
+        shift_labels = shift_labels[:, :0] if empty else shift_labels[:, -2:]
+    keep = input_ids.new_tensor(keep) if isinstance(keep, list) else keep
+    kwargs = dict(input_ids=input_ids, labels=labels, logits_to_keep=keep, use_cache=False)
+    if not empty and (not isinstance(keep, int) or keep != 0):
+        assert not shift_labels.is_contiguous()
+    native_shift = {} if mode == "head-only" else {"shift_labels": shift_labels.contiguous()}
+    liger_shift = {} if mode == "head-only" else {"shift_labels": shift_labels}
+    with torch.set_grad_enabled(mode != "no-grad"):
+        native_output = native_model(**kwargs, **native_shift)
+        liger_output = liger_model(**kwargs, **liger_shift, skip_logits=None if mode == "head-only" else skip_logits)
+    fused = skip_logits and not empty and mode != "head-only"
+    assert (liger_output.logits is None) == fused
+    if not fused:
+        torch.testing.assert_close(liger_output.logits, native_output.logits, atol=0, rtol=0)
     expected_shift_loss = torch.nn.functional.cross_entropy(
-        native_output.logits.float().view(-1, config.vocab_size),
-        shift_labels.view(-1),
-        ignore_index=-100,
+        native_output.logits.float().view(-1, config.vocab_size), shift_labels.reshape(-1), ignore_index=-100
     )
-    assert_verbose_allclose(native_output.loss, expected_shift_loss, atol=2e-6, rtol=2e-6)
-    liger_output = liger_model(
-        input_ids=input_ids,
-        labels=labels,
-        shift_labels=shift_labels,
-        skip_logits=True,
-        use_cache=False,
-    )
-    assert liger_output.logits is None
-    assert_verbose_allclose(liger_output.loss, native_output.loss, atol=2e-4, rtol=2e-4)
+    torch.testing.assert_close(native_output.loss, expected_shift_loss, atol=2e-6, rtol=2e-6, equal_nan=empty)
+    torch.testing.assert_close(liger_output.loss, native_output.loss, atol=2e-4, rtol=2e-4, equal_nan=empty)
+    if mode == "no-grad":
+        assert not liger_output.loss.requires_grad
+        return
 
     native_output.loss.backward()
     liger_output.loss.backward()
-    assert_verbose_allclose(
-        liger_model.model.embed_tokens.weight.grad,
-        native_model.model.embed_tokens.weight.grad,
-        atol=2e-4,
-        rtol=2e-4,
-    )
-    assert_verbose_allclose(
-        liger_model.lm_head.weight.grad,
-        native_model.lm_head.weight.grad,
-        atol=2e-4,
-        rtol=2e-4,
-    )
+    if mode == "head-only":
+        assert torch.count_nonzero(liger_model.lm_head.weight.grad)
+    tol = 0 if empty else 2e-4
+    reference_params = dict(native_model.named_parameters())
+    assert reference_params.keys() == dict(liger_model.named_parameters()).keys()
+    for name, param in liger_model.named_parameters():
+        if (
+            mode == "train"
+            and isinstance(keep, int)
+            and keep == 0
+            and name not in ("model.embed_tokens.weight", "lm_head.weight")
+        ):
+            continue  # Preserve the original full-kernel test's gradient scope.
+        torch.testing.assert_close(param.grad, reference_params[name].grad, atol=tol, rtol=tol, msg=name)
+    if fused and mode == "train" and isinstance(keep, int) and keep == 2:
+        # Invalid target counts must be rejected before reaching the shared kernel.
+        from liger_kernel.transformers.model import qwen4_exp
+
+        monkeypatch.setattr(qwen4_exp, "LigerForCausalLMLoss", lambda **kw: pytest.fail("invalid targets reached FLCE"))
+        with pytest.raises(ValueError, match="number of loss targets"):
+            liger_model(**kwargs, shift_labels=input_ids, skip_logits=True)
 
 
-@pytest.mark.parametrize("shape, n_groups", [((2, 13, 256), 4), ((3, 5, 154), 2)])
 @pytest.mark.parametrize(
-    "dtype",
+    "shape,n_groups,dtypes,case",
     [
-        pytest.param(
-            torch.bfloat16,
-            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
-        ),
-        torch.float32,
+        (shape, groups, (dtype, dtype), "random")
+        for shape, groups in [((2, 13, 256), 4), ((3, 5, 154), 2)]
+        for dtype in (torch.float32, torch.bfloat16)
+    ]
+    + [
+        ((1, 1, 16), 4, (torch.bfloat16, torch.bfloat16), "saturation"),
+        ((1, 1, 3), 3, (torch.bfloat16, torch.bfloat16), "rounding"),
+        ((0, 64), 4, (torch.float16, torch.float16), "empty"),
+        ((2, 0, 64), 4, (torch.bfloat16, torch.bfloat16), "empty"),
+        ((2, 7, 64), 4, (torch.bfloat16, torch.float32), "mixed"),
+        ((2, 7, 64), 4, (torch.float32, torch.bfloat16), "mixed"),
     ],
 )
-def test_qwen4_exp_hyper_connection_pre_forward_backward(shape, n_groups, dtype):
+def test_qwen4_exp_hyper_connection_pre_forward_backward(shape, n_groups, dtypes, case):
+    if torch.bfloat16 in dtypes and not supports_bfloat16():
+        pytest.skip("bfloat16 not supported on this GPU")
     set_seed(42)
-    mix_logits = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-    normalized_input = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-    grad_output = torch.randn((*shape[:-1], shape[-1] // n_groups), device=device, dtype=dtype)
-
-    output = liger_qwen4_exp_hyper_connection_pre(mix_logits, normalized_input, n_groups)
-    output.backward(grad_output)
-    actual_grads = [tensor.grad.detach().float().clone() for tensor in (mix_logits, normalized_input)]
-
-    ref_inputs = [tensor.detach().clone().requires_grad_(True) for tensor in (mix_logits, normalized_input)]
-    reference = qwen4_exp_hyper_connection_pre_ref(*ref_inputs, n_groups)
-    reference.backward(grad_output)
-    reference_grads = [tensor.grad.detach().float() for tensor in ref_inputs]
-
-    tolerance = (8e-3, 2e-3) if dtype == torch.bfloat16 else (2e-5, 2e-5)
-    assert_verbose_allclose(output.float(), reference.float(), atol=tolerance[0], rtol=tolerance[1])
-    for actual, expected in zip(actual_grads, reference_grads):
-        assert_verbose_allclose(actual, expected, atol=tolerance[0], rtol=tolerance[1])
+    mix_logits, normalized_input = [torch.randn(shape, device=device, dtype=d) for d in dtypes]
+    if case == "saturation":
+        mix_logits.copy_(mix_logits.new_tensor([6, 7, 8, 12]).repeat(4).reshape(shape))
+        normalized_input.fill_(1)
+    elif case == "rounding":
+        # Non-power-of-two mean; each of the five materialization casts is observable.
+        mix_logits.copy_(mix_logits.new_tensor([-0.10302734375, 1.6796875, -0.271484375]))
+        normalized_input.copy_(normalized_input.new_tensor([-0.3671875, 1.5234375, -1.1484375]))
+    args = (mix_logits.requires_grad_(), normalized_input.requires_grad_())
+    reference = qwen4_exp_hyper_connection_pre_ref(*args, n_groups)
+    output = liger_qwen4_exp_hyper_connection_pre(*args, n_groups)
+    grad = torch.ones_like(reference) if case == "saturation" else torch.randn_like(reference)
+    if case == "rounding":
+        grad.fill_(-0.10595703125)
+    atol, rtol = ((8e-3, 2e-3) if dtypes[0] == torch.bfloat16 else (2e-5, 2e-5)) if case == "random" else (0, 0)
+    expected = (reference, *torch.autograd.grad(reference, args, grad))
+    if case == "mixed" and dtypes[0] == torch.float32:
+        compiled = torch.compile(liger_qwen4_exp_hyper_connection_pre, backend="eager", fullgraph=True)
+        compiled_output = compiled(*args, n_groups)
+        torch.testing.assert_close(
+            (compiled_output, *torch.autograd.grad(compiled_output, args, grad)), expected, atol=atol, rtol=rtol
+        )
+    torch.testing.assert_close((output, *torch.autograd.grad(output, args, grad)), expected, atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize(
-    "shape, n_groups",
+    "shape,n_groups,dtypes,case",
     [
-        ((2, 13, 64), 4),
-        ((3, 5, 77), 2),
-        ((2, 11, 65), 3),
-        ((2, 7, 63), 8),
-        pytest.param((1, 2048, 2048), 4, id="production-shape"),
+        (shape, groups, (dtype,) * 3, "random")
+        for shape, groups in [
+            ((2, 13, 64), 4),
+            ((3, 5, 77), 2),
+            ((2, 11, 65), 3),
+            ((2, 7, 63), 8),
+            ((1, 2048, 2048), 4),
+        ]
+        for dtype in (torch.bfloat16, torch.float32)
+    ]
+    + [((1, 1, 8), 4, (torch.float16,) * 3, "subnormal")]
+    + [
+        ((2, 3, 16), 4, dtypes, "mixed")
+        for dtypes in [
+            (torch.bfloat16, torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.bfloat16, torch.float32),
+            (torch.float32, torch.bfloat16, torch.float32),
+            (torch.float32, torch.bfloat16, torch.bfloat16),
+        ]
     ],
 )
-@pytest.mark.parametrize(
-    "dtype",
-    [
-        pytest.param(
-            torch.bfloat16,
-            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
-        ),
-        torch.float32,
-    ],
-)
-def test_qwen4_exp_gr_write_forward_backward(shape, n_groups, dtype):
+def test_qwen4_exp_gr_write_forward_backward(shape, n_groups, dtypes, case):
+    if torch.bfloat16 in dtypes and not supports_bfloat16():
+        pytest.skip("bfloat16 not supported on this GPU")
     set_seed(42)
-    block_output = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-    residual = torch.randn(*shape[:-1], n_groups * shape[-1], device=device, dtype=dtype, requires_grad=True)
-    write_logits = torch.randn(*shape[:-1], n_groups, device=device, dtype=dtype, requires_grad=True)
-    grad_output = torch.randn_like(residual)
-
-    output = liger_qwen4_exp_gr_write(block_output, residual, write_logits)
-    output.backward(grad_output)
-    actual_grads = [tensor.grad.detach().float().clone() for tensor in (block_output, residual, write_logits)]
-
-    ref_inputs = [tensor.detach().clone().requires_grad_(True) for tensor in (block_output, residual, write_logits)]
-    reference = qwen4_exp_gr_write_ref(*ref_inputs)
-    reference.backward(grad_output)
-    reference_grads = [tensor.grad.detach().float() for tensor in ref_inputs]
-
-    if dtype == torch.bfloat16:
+    block, residual, logits = [
+        torch.randn(*shape[:-1], width, device=device, dtype=dtype)
+        for width, dtype in zip((shape[-1], n_groups * shape[-1], n_groups), dtypes)
+    ]
+    if case == "subnormal":
+        block.fill_(2048)
+        residual.zero_()
+        logits.copy_(logits.new_tensor([[[-16.0, -17.0, -18.0, -20.0]]]))
+    args = tuple(x.requires_grad_() for x in (block, residual, logits))
+    reference = qwen4_exp_gr_write_ref(*args)
+    output = liger_qwen4_exp_gr_write(*args)
+    grad = torch.ones_like(reference) if case == "subnormal" else torch.randn_like(reference)
+    if case != "random":
+        tolerances = ((0, 0),) * 4
+    elif dtypes[0] == torch.bfloat16:
         tolerances = ((2e-2, 2e-2), (1e-3, 1e-3), (0.0, 0.0), (2e-2, 2e-2))
     else:
         tolerances = ((2e-5, 2e-5),) * 4
-    for actual, expected, (atol, rtol) in zip(
-        (output.float(), *actual_grads), (reference.float(), *reference_grads), tolerances
-    ):
-        assert_verbose_allclose(actual, expected, atol=atol, rtol=rtol)
+    expected = (reference, *torch.autograd.grad(reference, args, grad))
+    if case == "mixed" and dtypes == (torch.float32, torch.bfloat16, torch.float32):
+        compiled = torch.compile(liger_qwen4_exp_gr_write, backend="eager", fullgraph=True)
+        compiled_output = compiled(*args)
+        torch.testing.assert_close(
+            (compiled_output, *torch.autograd.grad(compiled_output, args, grad)), expected, atol=0, rtol=0
+        )
+    for actual, ref, (atol, rtol) in zip((output, *torch.autograd.grad(output, args, grad)), expected, tolerances):
+        torch.testing.assert_close(actual, ref, atol=atol, rtol=rtol)
+
+
+def test_qwen4_exp_hyper_connection_invalid_shapes():
+    values = torch.ones(2, 3, 16, device=device)
+    for invalid in (values.new_empty(()), values[..., :0]):
+        with pytest.raises(ValueError):
+            liger_qwen4_exp_hyper_connection_pre(invalid, invalid, 4)
+    for dtype in (torch.float32, torch.float16):
+        residual = torch.ones(2, 3, 64, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="shapes are incompatible"):
+            liger_qwen4_exp_gr_write(values, residual, values[:1, :, :4])
+        with pytest.raises(ValueError):
+            liger_qwen4_exp_gr_write(values, residual, values.new_empty(()))
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
+def test_qwen4_exp_mixed_dtype_compiled_and_cuda_graph():
+    """Exercise both native fallbacks in one small graph with FP16/BF16 promotion."""
+    set_seed(42)
+
+    def reference(logits, values, residual, write):
+        block = qwen4_exp_hyper_connection_pre_ref(logits, values, 4)
+        return qwen4_exp_gr_write_ref(block, residual, write)
+
+    def candidate(logits, values, residual, write):
+        block = liger_qwen4_exp_hyper_connection_pre(logits, values, 4)
+        return liger_qwen4_exp_gr_write(block, residual, write)
+
+    args = tuple(
+        torch.randn(2, 3, width, device=device, dtype=dtype, requires_grad=True)
+        for width, dtype in ((64, torch.float16), (64, torch.bfloat16), (64, torch.bfloat16), (4, torch.float16))
+    )
+    grad = torch.randn(2, 3, 64, device=device)
+
+    def forward_backward(fn, inputs):
+        output = fn(*inputs)
+        return output.detach(), *torch.autograd.grad(output, inputs, grad)
+
+    # Inductor may fuse the low-precision operations differently from eager;
+    # compare against the independently compiled native expression.
+    torch.compiler.reset()
+    compiled_ref = forward_backward(torch.compile(reference, fullgraph=True), args)
+    compiled_actual = forward_backward(torch.compile(candidate, fullgraph=True), args)
+    for actual, expected in zip(compiled_actual, compiled_ref):
+        torch.testing.assert_close(actual, expected)
+    torch.compiler.reset()
+
+    static = tuple(x.detach().clone().requires_grad_() for x in args)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        forward_backward(candidate, static)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = forward_backward(candidate, static)
+
+    replay = tuple(torch.randn_like(x).requires_grad_() for x in args)
+    expected = forward_backward(reference, replay)
+    with torch.no_grad():
+        for dst, src in zip(static, replay):
+            dst.copy_(src)
+    graph.replay()
+    torch.cuda.synchronize()
+    for actual, expected_value in zip(captured, expected):
+        torch.testing.assert_close(actual, expected_value, atol=0, rtol=0)

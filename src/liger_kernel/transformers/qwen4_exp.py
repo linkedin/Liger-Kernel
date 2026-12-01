@@ -13,6 +13,8 @@ from liger_kernel.transformers.rms_norm import LigerRMSNorm
 from liger_kernel.transformers.swiglu import LigerExperts
 from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
 
+_TORCH_LINEAR_FORWARD = torch.nn.Linear.forward
+
 _NATIVE_NGRAM_FORWARD_ATTR = "_liger_qwen4_exp_native_ngram_forward"
 _NATIVE_GATED_RESIDUAL_FORWARD_ATTR = "_liger_qwen4_exp_native_gated_residual_forward"
 _NATIVE_DECODER_FORWARD_ATTR = "_liger_qwen4_exp_native_decoder_forward"
@@ -52,8 +54,15 @@ def liger_qwen4_exp_mlp_forward(self, hidden_states):
 
 
 def liger_qwen4_exp_experts_forward(self, hidden_states, top_k_index, top_k_weights):
-    """Preserve HF ExpertsInterface dispatch for every explicitly selected non-eager backend."""
-    if not _can_use_liger_experts(self.config):
+    """Use fused experts only when they preserve native dtype and backend semantics."""
+    dtype = hidden_states.dtype
+    device_type = hidden_states.device.type
+    # Fused MoE requires matching GEMM operand dtypes and does not autocast its weights.
+    if (
+        not _can_use_liger_experts(self.config)
+        or not dtype == self.gate_up_proj.dtype == self.down_proj.dtype
+        or (torch.is_autocast_enabled(device_type) and dtype != torch.get_autocast_dtype(device_type))
+    ):
         return _call_saved_native_forward(
             self,
             _NATIVE_EXPERTS_FORWARD_ATTR,
@@ -94,10 +103,19 @@ def _has_module_hooks(module):
     )
 
 
-def _can_use_write4_linear(module):
+def _can_read_linear_weight(module):
     if type(module) is not torch.nn.Linear or module.bias is not None:
         return False
-    if "forward" in module.__dict__:
+    forward = type(module).forward
+    # Identity detects replacements after import; metadata also rejects ordinary
+    # replacements and functools.wraps wrappers installed before import.
+    if (
+        "forward" in module.__dict__
+        or forward is not _TORCH_LINEAR_FORWARD
+        or getattr(forward, "__module__", None) != torch.nn.Linear.__module__
+        or getattr(forward, "__qualname__", None) != "Linear.forward"
+        or hasattr(forward, "__wrapped__")
+    ):
         return False
     if hasattr(module, "_hf_hook") or hasattr(module, "_old_forward"):
         return False
@@ -106,9 +124,17 @@ def _can_use_write4_linear(module):
     return type(module.weight) is torch.nn.Parameter and module.weight.layout == torch.strided
 
 
-def _can_fuse_qwen4_exp_rms_norm(module):
+def _can_fuse_qwen4_exp_rms_norm(module, hidden_size):
     """Direct-read only an unwrapped Liger norm whose module call has no hooks."""
-    if not getattr(module, "_liger_rms_norm_patched", False):
+    if (
+        not getattr(module, "_liger_rms_norm_patched", False)
+        or not getattr(module, "_liger_rms_norm_supports_grouped", False)
+        or getattr(module, "group_size", None) != hidden_size
+        or getattr(module, "offset", None) != 1.0
+        or getattr(module, "casting_mode", None) != "gemma"
+        or getattr(module, "in_place", None) is not False
+        or getattr(module, "row_mode", None) is not None
+    ):
         return False
     if getattr(module.forward, "__func__", module.forward) is not LigerRMSNorm.forward:
         return False
@@ -119,7 +145,7 @@ def _can_fuse_qwen4_exp_rms_norm(module):
     if _has_module_hooks(module):
         return False
     weight = getattr(module, "weight", None)
-    return type(weight) is torch.nn.Parameter and weight.layout == torch.strided
+    return type(weight) is torch.nn.Parameter and weight.layout == torch.strided and weight.shape == (4 * hidden_size,)
 
 
 def liger_qwen4_exp_ngram_embedding_forward(self, input_ids, past_key_values):
@@ -212,7 +238,7 @@ def liger_qwen4_exp_gated_residual_forward(self, hyper_input, *, return_write_lo
             return mixed_input, hyper_input, write_logits
         return mixed_input, hyper_input, 2 * torch.sigmoid(write_logits)
 
-    if not _can_fuse_qwen4_exp_rms_norm(self.hc_norm):
+    if not _can_fuse_qwen4_exp_rms_norm(self.hc_norm, self.hidden_size):
         hyper_input_normed = self.hc_norm(hyper_input)
         norm_for_down = norm_for_write = norm_for_pre = hyper_input_normed
     else:
@@ -225,7 +251,8 @@ def liger_qwen4_exp_gated_residual_forward(self, hyper_input, *, return_write_lo
         if (
             return_write_logits
             and hyper_input.dtype == torch.bfloat16
-            and _can_use_write4_linear(self.block_inject_weight)
+            and _can_read_linear_weight(self.block_inject_weight)
+            and (torch.is_autocast_enabled() or self.block_inject_weight.weight.dtype == hyper_input.dtype)
         ):
             norm_for_down, norm_for_pre, write_logits, hyper_input = LigerGroupRMSNormWrite4Function.apply(
                 hyper_input,

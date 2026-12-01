@@ -1,6 +1,8 @@
 import copy
 import inspect
+import runpy
 
+from functools import wraps
 from types import MethodType
 
 import pytest
@@ -387,11 +389,13 @@ def test_qwen4_exp_lce_preserves_fused_token_metrics(return_dict):
     model.lm_head = torch.nn.Linear(config.hidden_size, config.vocab_size, bias=False, device="cuda")
     model.train()
     model.forward = MethodType(lce_forward, model)
-    input_ids = torch.tensor([[1, 2, 3, 4]], device="cuda")
+    # The recording model has no parameters. Supply differentiable hidden
+    # states so this test exercises the fused loss, not the head-only fallback.
+    inputs_embeds = torch.zeros(1, 4, config.hidden_size, device="cuda", requires_grad=True)
     labels = torch.tensor([[2, 3, 4, 5]], device="cuda")
 
     output = model(
-        input_ids,
+        inputs_embeds=inputs_embeds,
         labels=labels,
         skip_logits=True,
         return_token_accuracy=True,
@@ -606,7 +610,7 @@ def test_qwen4_exp_fused_lce_falls_back_for_accelerate_offloaded_lm_head():
         assert {parameter.device.type for parameter in candidate.lm_head.parameters()} == {"meta"}
 
 
-def test_qwen4_exp_fused_lce_lm_head_eligibility_is_conservative():
+def test_qwen4_exp_fused_lce_lm_head_eligibility_is_conservative(monkeypatch):
     class LinearSubclass(torch.nn.Linear):
         pass
 
@@ -639,10 +643,35 @@ def test_qwen4_exp_fused_lce_lm_head_eligibility_is_conservative():
     assert not _can_use_fused_lce_lm_head(biased, hidden_states)
     hook.remove()
 
+    from liger_kernel.transformers import qwen4_exp
+
+    original = torch.nn.Linear.forward
+    for replacement in ("plain", "wrapped", "same_module", "same_qualname"):
+
+        def scaled(self, x):
+            return original(self, x) * 2
+
+        if replacement == "wrapped":
+            scaled = wraps(original)(scaled)
+        elif replacement == "same_module":
+            scaled.__module__ = original.__module__
+        elif replacement == "same_qualname":
+            scaled.__qualname__ = original.__qualname__
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.nn.Linear, "forward", scaled)
+            assert not _can_use_fused_lce_lm_head(plain, hidden_states)
+            guard = runpy.run_path(qwen4_exp.__file__)["_can_read_linear_weight"]
+            assert not guard(plain)
+    # A post-import replacement can retain both metadata fields without __wrapped__.
+    scaled.__module__, scaled.__qualname__ = original.__module__, original.__qualname__
+    monkeypatch.setattr(torch.nn.Linear, "forward", scaled)
+    assert not _can_use_fused_lce_lm_head(plain, hidden_states)
+
 
 @requires_nvidia
 @pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
-def test_qwen4_exp_write4_rejects_custom_linear_semantics(monkeypatch):
+@pytest.mark.parametrize("replacement", ["subclass", "dtype"])
+def test_qwen4_exp_write4_rejects_custom_linear_semantics(monkeypatch, replacement):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
 
     class OffsetLinear(torch.nn.Linear):
@@ -659,7 +688,7 @@ def test_qwen4_exp_write4_rejects_custom_linear_semantics(monkeypatch):
         dtype=torch.bfloat16,
     )
     custom.load_state_dict(reference.block_inject_weight.state_dict())
-    reference.block_inject_weight = custom
+    reference.block_inject_weight = custom if replacement == "subclass" else reference.block_inject_weight.float()
     candidate = copy.deepcopy(reference)
     _patch_rms_norm_module(candidate.hc_norm, offset=1.0, casting_mode="gemma", in_place=False)
     candidate.forward = MethodType(liger_qwen4_exp_gated_residual_forward, candidate)
@@ -669,6 +698,11 @@ def test_qwen4_exp_write4_rejects_custom_linear_semantics(monkeypatch):
         lambda *args, **kwargs: pytest.fail("Write4 direct-weight path ran for a custom Linear subclass"),
     )
     hyper_input = torch.randn(2, 3, config.hc_count * config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    if replacement == "dtype":
+        for module, kwargs in ((reference, {}), (candidate, {"return_write_logits": True})):
+            with pytest.raises(RuntimeError, match="same dtype"):
+                module(hyper_input, **kwargs)
+        return
     expected_mixed, expected_residual, expected_injection = reference(hyper_input)
     actual_mixed, actual_residual, actual_write_logits = candidate(hyper_input, return_write_logits=True)
     assert_verbose_allclose(actual_mixed, expected_mixed, atol=8e-3, rtol=2e-3)
@@ -763,6 +797,22 @@ def test_qwen4_exp_global_and_instance_rms_norm_lifecycle_is_idempotent(monkeypa
             assert all(module.forward.__func__ is LigerRMSNorm.forward for module in grouped)
         else:
             assert all(not getattr(module, "_liger_rms_norm_patched", False) for module in grouped)
+    if supports_grouped:
+        from liger_kernel.transformers.qwen4_exp import _can_fuse_qwen4_exp_rms_norm
+
+        norm = instance_then_global.model.layers[0].attn_hyper_connection.hc_norm
+        assert _can_fuse_qwen4_exp_rms_norm(norm, config.hidden_size)
+        for name, value in (
+            ("_liger_rms_norm_supports_grouped", False),
+            ("offset", 0.0),
+            ("casting_mode", "llama"),
+            ("in_place", True),
+            ("row_mode", "block"),
+            ("weight", torch.nn.Parameter(norm.weight[:-1])),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(norm, name, value)
+                assert not _can_fuse_qwen4_exp_rms_norm(norm, config.hidden_size)
 
 
 @requires_nvidia
@@ -892,7 +942,7 @@ def test_qwen4_exp_write4_declines_global_module_hooks(monkeypatch, hook_type):
     """Global hooks must disable the Write4 direct-weight path and run through the module call."""
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
 
-    from liger_kernel.transformers.qwen4_exp import _can_use_write4_linear
+    from liger_kernel.transformers.qwen4_exp import _can_read_linear_weight
 
     torch.manual_seed(73)
     config = _tiny_config()
@@ -915,11 +965,11 @@ def test_qwen4_exp_write4_declines_global_module_hooks(monkeypatch, hook_type):
         pytest.fail("Write4 direct-weight path ran despite a global module hook")
 
     monkeypatch.setattr(LigerGroupRMSNormWrite4Function, "apply", reject_write4)
-    assert _can_use_write4_linear(candidate.block_inject_weight)
+    assert _can_read_linear_weight(candidate.block_inject_weight)
     handle = getattr(torch.nn.modules.module, f"register_module_{hook_type}_hook")(hook)
     try:
-        assert not _can_use_write4_linear(candidate.block_inject_weight)
-        assert not _can_use_write4_linear(native.block_inject_weight)
+        assert not _can_read_linear_weight(candidate.block_inject_weight)
+        assert not _can_read_linear_weight(native.block_inject_weight)
         x = torch.randn(2, 3, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
         candidate_x = x.detach().clone().requires_grad_(True)
         expected = native(x)
@@ -938,11 +988,11 @@ def test_qwen4_exp_write4_declines_global_module_hooks(monkeypatch, hook_type):
     finally:
         handle.remove()
 
-    assert _can_use_write4_linear(candidate.block_inject_weight)
+    assert _can_read_linear_weight(candidate.block_inject_weight)
 
 
-@pytest.mark.parametrize("hook_type", ["forward_pre", "forward", "full_backward_pre", "full_backward"])
-def test_qwen4_exp_fused_lce_declines_global_module_hooks(hook_type):
+@pytest.mark.parametrize("hook_type", ["forward_pre", "forward", "full_backward_pre", "full_backward", "class-forward"])
+def test_qwen4_exp_fused_lce_declines_global_module_hooks(hook_type, monkeypatch):
     """Global hooks must disable the fused-LCE direct-weight path and run through lm_head."""
     targets = []
     calls = []
@@ -967,7 +1017,12 @@ def test_qwen4_exp_fused_lce_declines_global_module_hooks(hook_type):
     hidden_states = torch.randn(2, 3, config.hidden_size)
     assert _can_use_fused_lce_lm_head(candidate.lm_head, hidden_states)
 
-    handle = getattr(torch.nn.modules.module, f"register_module_{hook_type}_hook")(hook)
+    handle = None
+    original = torch.nn.Linear.forward
+    if hook_type == "class-forward":
+        monkeypatch.setattr(torch.nn.Linear, "forward", lambda self, x: original(self, x) * 2)
+    else:
+        handle = getattr(torch.nn.modules.module, f"register_module_{hook_type}_hook")(hook)
     try:
         assert not _can_use_fused_lce_lm_head(candidate.lm_head, hidden_states)
         assert not _can_use_fused_lce_lm_head(reference.lm_head, hidden_states)
@@ -983,8 +1038,12 @@ def test_qwen4_exp_fused_lce_declines_global_module_hooks(hook_type):
         actual.loss.backward()
         torch.testing.assert_close(candidate_input.grad, reference_input.grad, atol=0.0, rtol=0.0)
         torch.testing.assert_close(candidate.lm_head.weight.grad, reference.lm_head.weight.grad, atol=0.0, rtol=0.0)
-        assert calls == [1, 1]
+        if handle is not None:
+            assert calls == [1, 1]
     finally:
-        handle.remove()
+        if handle is not None:
+            handle.remove()
+        else:
+            monkeypatch.setattr(torch.nn.Linear, "forward", original)
 
     assert _can_use_fused_lce_lm_head(candidate.lm_head, hidden_states)

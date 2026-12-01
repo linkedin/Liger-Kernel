@@ -9,25 +9,15 @@ from transformers.utils.generic import can_return_tuple
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
-from liger_kernel.transformers.qwen4_exp import _has_module_hooks
+from liger_kernel.transformers.qwen4_exp import _can_read_linear_weight
 
 
 def _can_use_fused_lce_lm_head(lm_head, hidden_states):
     """Only direct-read the weight of a plain, resident, semantically unwrapped Linear."""
-    if type(lm_head) is not torch.nn.Linear or lm_head.bias is not None:
-        return False
-    if "forward" in lm_head.__dict__:
-        return False
-    if hasattr(lm_head, "_hf_hook") or hasattr(lm_head, "_old_forward"):
-        return False
-    if _has_module_hooks(lm_head):
-        return False
-    weight = lm_head.weight
     return (
-        type(weight) is torch.nn.Parameter
-        and weight.layout == torch.strided
-        and weight.device.type != "meta"
-        and weight.device == hidden_states.device
+        _can_read_linear_weight(lm_head)
+        and lm_head.weight.device.type != "meta"
+        and lm_head.weight.device == hidden_states.device
     )
 
 
@@ -62,6 +52,8 @@ def lce_forward(
         This is useful when using packed tensor format (single dimension for batch and sequence length).
     """
     shift_labels = kwargs.pop("shift_labels", None)
+    if shift_labels is not None:
+        shift_labels = shift_labels.contiguous()
     if skip_logits and labels is None and shift_labels is None:
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
 
@@ -95,9 +87,19 @@ def lce_forward(
     if skip_logits is None:
         skip_logits = self.training and (labels is not None or shift_labels is not None)
 
-    if skip_logits and _can_use_fused_lce_lm_head(self.lm_head, kept_hidden_states):
+    # Shared FLCE currently skips dWeight when its input does not require gradients.
+    # Preserve head-only fine-tuning by using the native loss in that case.
+    if (
+        skip_logits
+        and kept_hidden_states.numel()
+        and _can_use_fused_lce_lm_head(self.lm_head, kept_hidden_states)
+        and not (torch.is_grad_enabled() and self.lm_head.weight.requires_grad and not kept_hidden_states.requires_grad)
+    ):
+        targets = labels if shift_labels is None else shift_labels
+        if targets.numel() != kept_hidden_states.numel() // kept_hidden_states.shape[-1]:
+            raise ValueError("The number of loss targets must match the selected logits")
         result = LigerForCausalLMLoss(
-            hidden_states=kept_hidden_states,
+            hidden_states=kept_hidden_states.contiguous(),
             lm_head_weight=self.lm_head.weight,
             labels=labels,
             shift_labels=shift_labels,

@@ -107,6 +107,8 @@ def qwen4_exp_ngram_hash(previous_context, input_ids, multipliers, vocab_sizes, 
     if eos_token_id is None:
         raise ValueError("eos_token_id must be set when Qwen4Exp PLE is enabled")
     tensors = (previous_context, input_ids, multipliers, vocab_sizes, offsets)
+    if any(tensor.ndim != 1 for tensor in (multipliers, vocab_sizes, offsets)):
+        raise ValueError("Qwen4Exp n-gram metadata tensors must be one-dimensional")
     if any(tensor.dtype != torch.long for tensor in tensors):
         raise TypeError("Qwen4Exp n-gram token and metadata tensors must use torch.long")
     ngram_size = previous_context.shape[-1] + 1
@@ -183,7 +185,8 @@ def _qwen4_exp_hyper_connection_pre_forward_kernel(
             tl.float32
         )
         values = tl.load(normalized_input + row_idx * normalized_input_row_stride + group_offsets, mask=mask, other=0.0)
-        mixed += tl.sigmoid(logits) * values
+        sigmoid = tl.sigmoid(logits).to(mix_logits.dtype.element_ty).to(tl.float32)
+        mixed += (sigmoid * values).to(values.dtype).to(tl.float32)
     tl.store(output + row_idx * output_row_stride + offsets, mixed / n_groups, mask=mask)
 
 
@@ -207,6 +210,8 @@ def _qwen4_exp_hyper_connection_pre_backward_kernel(
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < hidden_size
     dy = tl.load(grad_output + row_idx * grad_output_row_stride + offsets, mask=mask, other=0.0).to(tl.float32)
+    dt: tl.constexpr = normalized_input.dtype.element_ty
+    scaled_dy = (dy / n_groups).to(dt).to(tl.float32)
     for group_idx in tl.static_range(n_groups):
         group_offsets = group_idx * hidden_size + offsets
         logits = tl.load(mix_logits + row_idx * mix_logits_row_stride + group_offsets, mask=mask, other=0.0).to(
@@ -215,11 +220,11 @@ def _qwen4_exp_hyper_connection_pre_backward_kernel(
         values = tl.load(
             normalized_input + row_idx * normalized_input_row_stride + group_offsets, mask=mask, other=0.0
         ).to(tl.float32)
-        sigmoid = tl.sigmoid(logits)
-        scaled_dy = dy / n_groups
+        sigmoid = tl.sigmoid(logits).to(mix_logits.dtype.element_ty).to(tl.float32)
+        grad_sigmoid = (scaled_dy * values).to(dt).to(tl.float32)
         tl.store(
             grad_mix_logits + row_idx * grad_mix_logits_row_stride + group_offsets,
-            scaled_dy * values * sigmoid * (1.0 - sigmoid),
+            grad_sigmoid * sigmoid * (1.0 - sigmoid),
             mask=mask,
         )
         tl.store(
@@ -237,13 +242,23 @@ class LigerQwen4ExpHyperConnectionPreFunction(torch.autograd.Function):
             raise ValueError("mix_logits and normalized_input must have identical shapes")
         if n_groups <= 0:
             raise ValueError(f"n_groups must be positive, got {n_groups}")
-        if mix_logits.shape[-1] % n_groups != 0:
-            raise ValueError(f"last dimension {mix_logits.shape[-1]} must be divisible by n_groups={n_groups}")
+        if mix_logits.ndim == 0 or mix_logits.shape[-1] == 0 or mix_logits.shape[-1] % n_groups:
+            raise ValueError("last dimension must be positive and divisible by n_groups")
         hidden_size = mix_logits.shape[-1] // n_groups
+        ctx.mixed_dtype = mix_logits.dtype != normalized_input.dtype
+        if ctx.mixed_dtype:
+            # Keep native dtype promotion and sigmoid rounding. Dispatch in forward
+            # rather than overriding apply, which Dynamo may bypass.
+            mix = mix_logits.sigmoid().unflatten(-1, (n_groups, hidden_size))
+            values = normalized_input.unflatten(-1, (n_groups, hidden_size))
+            ctx.save_for_backward(mix, values)
+            ctx.n_groups = n_groups
+            return (mix * values).mean(-2)
+
         original_shape = mix_logits.shape
         rows = mix_logits.numel() // mix_logits.shape[-1]
-        mix_logits_2d = mix_logits.view(rows, -1)
-        normalized_input_2d = normalized_input.view(rows, -1)
+        mix_logits_2d = mix_logits.view(rows, original_shape[-1])
+        normalized_input_2d = normalized_input.view(rows, original_shape[-1])
         output = torch.empty((rows, hidden_size), device=mix_logits.device, dtype=normalized_input.dtype)
         block_size, num_warps = calculate_settings(hidden_size)
         with device_context(mix_logits.device):
@@ -269,6 +284,12 @@ class LigerQwen4ExpHyperConnectionPreFunction(torch.autograd.Function):
     @ensure_contiguous
     def backward(ctx, grad_output):
         mix_logits, normalized_input = ctx.saved_tensors
+        if ctx.mixed_dtype:
+            grad = grad_output.unsqueeze(-2) / ctx.n_groups
+            grad_mix = (grad * normalized_input).to(mix_logits.dtype)
+            grad_logits = torch.ops.aten.sigmoid_backward(grad_mix, mix_logits)
+            grad_values = (grad * mix_logits).to(normalized_input.dtype)
+            return grad_logits.flatten(-2), grad_values.flatten(-2), None
         grad_output = grad_output.view(-1, ctx.hidden_size)
         grad_mix_logits = torch.empty_like(mix_logits)
         grad_normalized_input = torch.empty_like(normalized_input)
@@ -540,6 +561,7 @@ class LigerGroupRMSNormWrite4Function(torch.autograd.Function):
         Y_2d = Y.view(-1, Y.shape[-1])
         write_logits = torch.mm(Y_2d, write_weight.transpose(0, 1)) / n_groups
         ctx.save_for_backward(X, rms_weight, RSTD, Y_2d, write_weight)
+        ctx.gemm_dtype = write_logits.dtype
         ctx.offset = offset
         ctx.casting_mode = casting_mode_ret
         ctx.BLOCK_SIZE = BLOCK_SIZE
@@ -563,14 +585,25 @@ class LigerGroupRMSNormWrite4Function(torch.autograd.Function):
             # A residual-only consumer does not use any of the normalization/write parameters.
             return (grad_residual, None, None, None, None, None, None, None)[: len(ctx.needs_input_grad)]
         grad_write = None if grad_write_logits is None else grad_write_logits.view(-1, ctx.n_groups) / ctx.n_groups
-        d_write_weight = None if grad_write is None else torch.mm(grad_write.transpose(0, 1), normalized_input)
+        effective_weight = None if grad_write is None else write_weight.to(ctx.gemm_dtype)
+        with torch.autocast("cuda", enabled=False):
+            d_write_weight = (
+                None
+                if grad_write is None
+                else torch.mm(grad_write.transpose(0, 1), normalized_input.to(ctx.gemm_dtype)).to(write_weight.dtype)
+            )
 
-        if grad0 is not None and grad2 is not None and grad_write is not None:
+        if (
+            grad0 is not None
+            and grad2 is not None
+            and grad_write is not None
+            and normalized_input.dtype == ctx.gemm_dtype
+        ):
             dX, d_rms_weight = _qwen4_exp_group_rms_norm_backward_write4(
                 grad0,
                 grad2,
                 grad_write,
-                write_weight,
+                effective_weight,
                 X,
                 rms_weight,
                 RSTD,
@@ -589,9 +622,12 @@ class LigerGroupRMSNormWrite4Function(torch.autograd.Function):
             grad0 = torch.zeros_like(normalized_input).view(*ctx.hyper_input_shape)
         if grad2 is None:
             grad2 = torch.zeros_like(grad0)
-        d_norm_write = (
-            torch.zeros_like(grad0) if grad_write is None else torch.mm(grad_write, write_weight).view_as(grad0)
-        )
+        with torch.autocast("cuda", enabled=False):
+            d_norm_write = (
+                torch.zeros_like(grad0)
+                if grad_write is None
+                else torch.mm(grad_write, effective_weight).to(normalized_input.dtype).view_as(grad0)
+            )
         dX, d_rms_weight = rms_group_norm_backward_add3(
             grad0,
             d_norm_write,
@@ -633,7 +669,8 @@ def _qwen4_exp_gr_write_forward_kernel(
         group_offsets = group_idx * hidden_size + offsets
         residual_values = tl.load(residual + row_idx * residual_row_stride + group_offsets, mask=mask, other=0.0)
         write_logit = tl.load(write_logits + row_idx * write_logits_row_stride + group_idx).to(tl.float32)
-        write_scale = (2.0 * tl.sigmoid(write_logit)).to(block.dtype)
+        sigmoid = tl.sigmoid(write_logit).to(block.dtype)
+        write_scale = (2.0 * sigmoid).to(block.dtype)
         # Match HF's materialized low-precision multiplication before the residual add.
         injected = (write_scale * block).to(block.dtype)
         tl.store(output + row_idx * output_row_stride + group_offsets, residual_values + injected, mask=mask)
@@ -687,6 +724,8 @@ class LigerQwen4ExpGRWriteFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def forward(ctx, block_output, residual, write_logits):
+        if min(block_output.ndim, residual.ndim, write_logits.ndim) == 0:
+            raise ValueError("residual, block_output, and write_logits must have a feature dimension")
         n_groups = write_logits.shape[-1]
         hidden_size = block_output.shape[-1]
         if n_groups <= 0 or hidden_size <= 0:
@@ -697,6 +736,14 @@ class LigerQwen4ExpGRWriteFunction(torch.autograd.Function):
             or residual.shape[-1] != n_groups * hidden_size
         ):
             raise ValueError("residual, block_output, and write_logits shapes are incompatible")
+        ctx.mixed_dtype = not (block_output.dtype == residual.dtype == write_logits.dtype)
+        if ctx.mixed_dtype:
+            sigmoid = write_logits.sigmoid()
+            injection = block_output.unsqueeze(-2) * (2 * sigmoid).unsqueeze(-1)
+            ctx.save_for_backward(block_output, sigmoid)
+            ctx.injection_dtype = injection.dtype
+            ctx.residual_dtype = residual.dtype
+            return residual + injection.flatten(-2)
 
         rows = block_output.numel() // hidden_size
         block_output_2d = block_output.view(rows, hidden_size)
@@ -732,6 +779,13 @@ class LigerQwen4ExpGRWriteFunction(torch.autograd.Function):
     @ensure_contiguous
     def backward(ctx, grad_output):
         block_output, write_logits = ctx.saved_tensors
+        if ctx.mixed_dtype:
+            sigmoid = write_logits
+            grad = grad_output.unflatten(-1, (sigmoid.shape[-1], block_output.shape[-1])).to(ctx.injection_dtype)
+            grad_block = (grad * (2 * sigmoid).unsqueeze(-1)).sum(-2).to(block_output.dtype)
+            grad_scale = (grad * block_output.unsqueeze(-2)).sum(-1).to(sigmoid.dtype)
+            grad_logits = torch.ops.aten.sigmoid_backward(2 * grad_scale, sigmoid)
+            return grad_block, grad_output.to(ctx.residual_dtype), grad_logits
         grad_output_2d = grad_output.view(-1, ctx.n_groups * ctx.hidden_size)
         grad_block_output = torch.empty_like(block_output)
         grad_write_logits = torch.empty_like(write_logits)
