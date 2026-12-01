@@ -36,7 +36,6 @@ _GET_RAW_STREAM = (
 )
 
 _NPU_CORES = None
-_IS_A5 = None
 
 
 def _get_cores() -> int:
@@ -46,19 +45,8 @@ def _get_cores() -> int:
     return _NPU_CORES
 
 
-def _is_a5() -> bool:
-    global _IS_A5
-    if _IS_A5 is None:
-        try:
-            name = torch.npu.get_device_name(0).lower()
-            _IS_A5 = ("950" in name) or ("910_95" in name)
-        except Exception:
-            _IS_A5 = _get_cores() > 48
-    return _IS_A5
-
-
 _DIRECT_LAUNCH_OK = _GET_RAW_STREAM is not None
-_IS_CAPTURING = getattr(torch.npu, "is_current_stream_capturing", None)
+_IS_CAPTURING = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
 _PRE_FWD_CACHE: dict = {}
 _PRE_BWD_CACHE: dict = {}
 _POST_RES_FWD_CACHE: dict = {}
@@ -1090,6 +1078,8 @@ def mhc_pre_fwd(
 
     if out is None:
         out = torch.empty((N, C), device=x.device, dtype=x.dtype)
+    else:
+        assert out.is_contiguous() and out.shape == (N, C)
     return _mhc_pre_fwd_contig(x, h_pre, out, N, HC, C)
 
 
@@ -1325,8 +1315,12 @@ def mhc_pre_bwd(
 
     if out_grad_x is None:
         out_grad_x = torch.empty_like(x)
+    else:
+        assert out_grad_x.is_contiguous() and out_grad_x.shape == x.shape
     if out_grad_h is None:
         out_grad_h = torch.empty((N, HC), device=x.device, dtype=torch.float32)
+    else:
+        assert out_grad_h.is_contiguous() and out_grad_h.shape == (N, HC)
 
     return _mhc_pre_bwd_contig(x, h_pre, grad_out, out_grad_x, out_grad_h, N, HC, C)
 
@@ -1515,6 +1509,8 @@ def mhc_post_res_fwd(
 
     if out is None:
         out = torch.empty((N, HC, C), device=x.device, dtype=x.dtype)
+    else:
+        assert out.is_contiguous() and out.shape == (N, HC, C)
 
     block_hc = max(2, triton.next_power_of_2(HC))
     block_c = min(2048 // max(1, block_hc // 2), max(64, triton.next_power_of_2(C)))
@@ -1643,12 +1639,20 @@ def mhc_post_res_bwd(
 
     if out_grad_x is None:
         out_grad_x = torch.empty_like(x)
+    else:
+        assert out_grad_x.is_contiguous() and out_grad_x.shape == x.shape
     if out_grad_f is None:
         out_grad_f = torch.empty_like(f_out)
+    else:
+        assert out_grad_f.is_contiguous() and out_grad_f.shape == f_out.shape
     if out_grad_hpost is None:
         out_grad_hpost = torch.empty((N, HC), device=x.device, dtype=torch.float32)
+    else:
+        assert out_grad_hpost.is_contiguous() and out_grad_hpost.shape == (N, HC)
     if out_grad_hres is None:
         out_grad_hres = torch.empty((N, HC, HC), device=x.device, dtype=torch.float32)
+    else:
+        assert out_grad_hres.is_contiguous() and out_grad_hres.shape == (N, HC, HC)
 
     block_hc = max(2, triton.next_power_of_2(HC))
     block_c = min(1024 // max(1, block_hc // 4), max(64, triton.next_power_of_2(C)))
