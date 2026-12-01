@@ -56,12 +56,12 @@ def _triton_rope(
     cos = cos + tl.where(
         cos_bs == 1,
         cos_row_idx * cos_row_stride,
-        batch_idx * (sl * cos_row_stride) + cos_row_idx * cos_row_stride,
+        batch_idx * sl * cos_row_stride + cos_row_idx * cos_row_stride,
     )
     sin = sin + tl.where(
         cos_bs == 1,
         cos_row_idx * sin_row_stride,
-        batch_idx * (sl * sin_row_stride) + cos_row_idx * sin_row_stride,
+        batch_idx * sl * sin_row_stride + cos_row_idx * sin_row_stride,
     )
 
     cos_offsets = tl.arange(0, pad_rd // 2)
