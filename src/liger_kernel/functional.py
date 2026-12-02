@@ -91,7 +91,7 @@ declare_op_locations(
     ),
 )
 
-# RoPE: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU.
+# RoPE: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU + TileLang on NPU.
 declare_op_locations(
     "rope",
     (

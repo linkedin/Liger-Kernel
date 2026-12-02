@@ -9,6 +9,9 @@ from liger_kernel.ops.backends._ascend.ops.tilelang.fused_moe import LigerFusedM
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import LigerRMSNormFunction
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import rms_norm_backward
 from liger_kernel.ops.backends._ascend.ops.tilelang.rms_norm import rms_norm_forward
+from liger_kernel.ops.backends._ascend.ops.tilelang.rope import LigerRopeFunction
+from liger_kernel.ops.backends._ascend.ops.tilelang.rope import rope_backward
+from liger_kernel.ops.backends._ascend.ops.tilelang.rope import rope_forward
 from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import LigerSiLUMulFunction
 from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import swiglu_backward
 from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import swiglu_forward
@@ -16,9 +19,12 @@ from liger_kernel.ops.backends._ascend.ops.tilelang.swiglu import swiglu_forward
 __all__ = [
     "LigerFusedMoEFunction",
     "LigerRMSNormFunction",
+    "LigerRopeFunction",
     "LigerSiLUMulFunction",
     "rms_norm_backward",
     "rms_norm_forward",
+    "rope_backward",
+    "rope_forward",
     "swiglu_backward",
     "swiglu_forward",
 ]
