@@ -466,6 +466,32 @@ def test_frontend_fallback_returns_only_nll_when_entropy_is_disabled():
     assert weight.grad is not None
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("all_ignored", [False, True])
+def test_frontend_fallback_preserves_fp32_entropy(dtype, all_ignored):
+    torch.manual_seed(43)
+    tokens, hidden, vocab = 521, 8, 17
+    x = (torch.randn(tokens, hidden).to(dtype) * 0.25).requires_grad_()
+    weight = (torch.randn(vocab, hidden).to(dtype) * 0.25).requires_grad_()
+    target = torch.arange(tokens) % vocab
+    target[:: 1 if all_ignored else 7] = -100
+
+    nll, entropy = _FRONTEND.LigerFusedLinearScaledCrossEntropyFunction.apply(x, weight, target, 0.7, -100, 1, True)
+    logits = ((x.detach() @ weight.detach().t()) / 0.7).float()
+    log_probs = logits.log_softmax(-1)
+    expected = -(log_probs.exp() * log_probs).sum(-1)
+    expected.masked_fill_(target == -100, 0)
+
+    assert nll.dtype == entropy.dtype == torch.float32
+    torch.testing.assert_close(entropy, expected, atol=1e-6, rtol=1e-6)
+    entropy.sum().backward()
+    assert x.grad.dtype == weight.grad.dtype == dtype
+    assert torch.isfinite(x.grad).all() and torch.isfinite(weight.grad).all()
+    assert x.grad[target == -100].count_nonzero() == 0
+    if all_ignored:
+        assert weight.grad.count_nonzero() == 0
+
+
 def test_frontend_fallback_supports_entropy_only_backward():
     _input = torch.randn(6, 8, requires_grad=True)
     weight = torch.randn(16, 8, requires_grad=True)
