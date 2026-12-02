@@ -22,6 +22,7 @@ def qwen4_exp_globals():
         "Qwen4ExpForCausalLM",
     )
     native_rope = modeling_qwen4_exp.apply_rotary_pos_emb
+    native_vision_rope = modeling_qwen4_exp.apply_rotary_pos_emb_vision
     classes = {name: getattr(modeling_qwen4_exp, name) for name in names}
     attributes = {cls: dict(vars(cls)) for cls in classes.values()}
     native_classes = monkey_patch._QWEN4_EXP_NATIVE_RMS_NORM_CLASSES
@@ -30,6 +31,7 @@ def qwen4_exp_globals():
         yield modeling_qwen4_exp
     finally:
         modeling_qwen4_exp.apply_rotary_pos_emb = native_rope
+        modeling_qwen4_exp.apply_rotary_pos_emb_vision = native_vision_rope
         for name, cls in classes.items():
             setattr(modeling_qwen4_exp, name, cls)
             saved = attributes[cls]

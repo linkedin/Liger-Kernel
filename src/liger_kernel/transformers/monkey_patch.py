@@ -3184,6 +3184,19 @@ def apply_liger_kernel_to_qwen3_next(
                         _patch_swiglu_module(experts, LigerExperts)
 
 
+def _apply_liger_kernel_to_qwen4_exp_vision(rope: bool = True, model: PreTrainedModel = None) -> None:
+    """Apply the shared vision RoPE patch for standalone Qwen4Exp vision models."""
+    from transformers.models.qwen4_exp import modeling_qwen4_exp
+
+    from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_vision_rope
+
+    if model is not None and not isinstance(model, modeling_qwen4_exp.Qwen4ExpVisionModel):
+        raise TypeError(f"Unsupported qwen4_exp_vision model type. Got: {type(model)}")
+
+    if rope:
+        patch_qwen4_exp_vision_rope(modeling_qwen4_exp)
+
+
 def apply_liger_kernel_to_qwen4_exp(
     rope: bool = True,
     cross_entropy: bool = False,
@@ -3195,9 +3208,8 @@ def apply_liger_kernel_to_qwen4_exp(
     model: PreTrainedModel = None,
 ) -> None:
     """
-    Apply Liger kernels to the text stack of HuggingFace Qwen4Exp models. Only
-    ``Qwen4ExpForCausalLM`` / ``Qwen4ExpTextModel`` are supported; the multimodal composite
-    (``Qwen4ExpForConditionalGeneration``) is out of scope.
+    Apply Liger kernels to Qwen4Exp text and multimodal models. Standalone vision
+    models use only the shared vision RoPE patch.
 
     Patched components:
       - RMSNorm: ordinary norms use the selected Liger backend. Grouped norms used by Gated
@@ -3220,18 +3232,19 @@ def apply_liger_kernel_to_qwen4_exp(
       - Loss: fused linear cross entropy avoids materializing logits over the 248k vocab.
       - RoPE: paired text attention Q/K rotation uses shared Liger RoPE on eligible CUDA tensors.
         The shared kernel can overwrite normalized Q/K and their incoming gradients in place and supports first-order gradients only.
-        Frequency generation and single-tensor indexer rotation use the native implementation.
+        Vision attention uses shared vision RoPE. Frequency generation and single-tensor
+        indexer rotation use the native implementation.
 
     Args:
-        rope (bool): Enable paired text RoPE in eager execution. Default is True. This replaces the
-            module-level helper even with a model instance. False skips patching on this call.
+        rope (bool): Enable paired text and vision RoPE in eager execution. Default is True. This replaces the
+            applicable module-level helpers even with a model instance. False skips patching on this call.
         cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
         fused_linear_cross_entropy (bool):
             Whether to apply Liger's fused linear cross entropy loss. Default is True.
             `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
             This option applies only to ``Qwen4ExpForCausalLM`` and is ignored for ``Qwen4ExpTextModel``,
-            which has no LM head.
+            which has no LM head, and multimodal models.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to enable guarded Liger SwiGLU MLP / fused MoE experts. SiLU/Swish
             uses Liger, while unsupported activations remain native. Explicit non-eager Hugging Face
@@ -3251,11 +3264,19 @@ def apply_liger_kernel_to_qwen4_exp(
     if cross_entropy and fused_linear_cross_entropy:
         raise ValueError("cross_entropy and fused_linear_cross_entropy cannot both be True.")
 
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
+
+    if isinstance(model, Qwen4ExpVisionModel):
+        _apply_liger_kernel_to_qwen4_exp_vision(rope=rope, model=model)
+        return
+
     global _QWEN4_EXP_NATIVE_RMS_NORM_CLASSES
     global _QWEN4_EXP_NATIVE_RMS_NORM_FORWARD
 
     from transformers.models.qwen4_exp import modeling_qwen4_exp
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpModel
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextDecoderLayer
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextExperts
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
@@ -3295,12 +3316,11 @@ def apply_liger_kernel_to_qwen4_exp(
     use_liger_ngram = engram and supports_qwen4_exp_cuda_kernels
     use_liger_hyper_connection = hyper_connection and supports_qwen4_exp_cuda_kernels
 
-    if model is not None and not isinstance(model, (Qwen4ExpForCausalLM, Qwen4ExpTextModel)):
-        raise TypeError(
-            "Unsupported qwen4_exp model type. `model` must be `Qwen4ExpForCausalLM` or `Qwen4ExpTextModel`. "
-            f"Got: {type(model)}. The multimodal `Qwen4ExpForConditionalGeneration` composite is not "
-            "supported yet; load the text model via `AutoModelForCausalLM` instead."
-        )
+    if model is not None and not isinstance(
+        model,
+        (Qwen4ExpForCausalLM, Qwen4ExpTextModel, Qwen4ExpForConditionalGeneration, Qwen4ExpModel),
+    ):
+        raise TypeError(f"Unsupported qwen4_exp model type. Got: {type(model)}")
 
     config = None if model is None else model.config.get_text_config()
     use_liger_swiglu = swiglu and (config is None or getattr(config, "hidden_act", None) in ("silu", "swish"))
@@ -3354,7 +3374,9 @@ def apply_liger_kernel_to_qwen4_exp(
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
         # instance variables that reference already-instantiated modules
-        base_model: Qwen4ExpTextModel = getattr(model, model.base_model_prefix, model)
+        base_model = getattr(model, model.base_model_prefix, model)
+        if isinstance(base_model, Qwen4ExpModel):
+            base_model = base_model.language_model
 
         _patch_rms_norm_module_for_qwen4_exp = partial(
             _patch_rms_norm_module, offset=1.0, casting_mode="gemma", in_place=False
@@ -4092,7 +4114,9 @@ MODEL_TYPE_TO_APPLY_LIGER_FN = {
     "qwen3_vl_text": apply_liger_kernel_to_qwen3_vl,
     "qwen3_vl_moe": apply_liger_kernel_to_qwen3_vl_moe,
     "qwen3_vl_moe_text": apply_liger_kernel_to_qwen3_vl_moe,
+    "qwen4_exp": apply_liger_kernel_to_qwen4_exp,
     "qwen4_exp_text": apply_liger_kernel_to_qwen4_exp,
+    "qwen4_exp_vision": _apply_liger_kernel_to_qwen4_exp_vision,
     "smollm3": apply_liger_kernel_to_smollm3,
     "phi3": apply_liger_kernel_to_phi3,
     "paligemma": apply_liger_kernel_to_paligemma,

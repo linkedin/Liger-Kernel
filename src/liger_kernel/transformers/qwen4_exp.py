@@ -12,6 +12,7 @@ from liger_kernel.ops.qwen4_exp import qwen4_exp_ngram_hash
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.transformers.rms_norm import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from liger_kernel.transformers.rope import liger_rotary_pos_emb_vision
 from liger_kernel.transformers.swiglu import LigerExperts
 from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
 
@@ -437,6 +438,8 @@ def patch_qwen4_exp_text_module_for_hyper_connection(module, gated_residual_clas
 
 
 def patch_qwen4_exp_rope(modeling):
+    patch_qwen4_exp_vision_rope(modeling)
+
     native = modeling.apply_rotary_pos_emb
     if getattr(native, "_liger_qwen4_exp_rope", False):
         return
@@ -477,3 +480,19 @@ def patch_qwen4_exp_rope(modeling):
 
     apply_rotary_pos_emb._liger_qwen4_exp_rope = True
     modeling.apply_rotary_pos_emb = apply_rotary_pos_emb
+
+
+def patch_qwen4_exp_vision_rope(modeling):
+    native_vision = modeling.apply_rotary_pos_emb_vision
+    if getattr(native_vision, "_liger_qwen4_exp_vision_rope", False):
+        return
+
+    @wraps(native_vision)
+    def apply_rotary_pos_emb_vision(q, k, cos, sin):
+        if not q.is_cuda or torch.compiler.is_compiling():
+            return native_vision(q, k, cos, sin)
+        with torch.cuda.device(q.device):
+            return liger_rotary_pos_emb_vision(q, k, cos, sin)
+
+    apply_rotary_pos_emb_vision._liger_qwen4_exp_vision_rope = True
+    modeling.apply_rotary_pos_emb_vision = apply_rotary_pos_emb_vision

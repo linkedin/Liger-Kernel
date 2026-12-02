@@ -3,6 +3,7 @@ import inspect
 import runpy
 
 from contextlib import ExitStack
+from functools import partial
 from functools import wraps
 from types import MethodType
 
@@ -177,8 +178,7 @@ def test_qwen4_exp_auto_liger_loads_composite_config_text_model(monkeypatch, tmp
     assert model.forward.__func__ is lce_forward
     assert modeling_qwen4_exp.apply_rotary_pos_emb.__wrapped__ is native_rope
     assert isinstance(model.model.layers[0].attn_hyper_connection.hc_norm, LigerRMSNormForQwen4Exp)
-    # Causal-LM config resolution must not advertise support for multimodal instances.
-    assert "qwen4_exp" not in MODEL_TYPE_TO_APPLY_LIGER_FN
+    assert MODEL_TYPE_TO_APPLY_LIGER_FN["qwen4_exp"] is apply_liger_kernel_to_qwen4_exp
 
 
 @requires_nvidia
@@ -1213,3 +1213,170 @@ def test_qwen4_exp_rope_fullgraph(qwen4_exp_globals):
     expected_grads = torch.autograd.grad(expected, (q, k), upstream)
     actual_grads = torch.autograd.grad(actual, (q, k), upstream)
     torch.testing.assert_close(actual_grads, expected_grads, atol=0, rtol=0)
+
+
+@requires_nvidia
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("modality", ["image", "video"])
+@pytest.mark.parametrize("instance", [False, True])
+def test_qwen4_exp_multimodal_rope_and_text_stack(dtype, modality, instance, monkeypatch):
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+
+    from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
+    from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+
+    text_config = get_qwen4_exp_mini_config(
+        vocab_size=32,
+        hidden_size=32,
+        num_hidden_layers=1,
+        layer_types=["qwen_sparse_attention"],
+        head_dim=16,
+        indexer_head_dim=16,
+        indexer_budget=16,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5},
+        attn_implementation="sdpa",
+    )
+    vision_config = Qwen4ExpVisionConfig(
+        depth=1,
+        hidden_size=144,
+        intermediate_size=160,
+        num_heads=2,
+        out_hidden_size=32,
+        patch_size=2,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        num_position_embeddings=16,
+        attn_implementation="sdpa",
+    )
+    config = Qwen4ExpConfig(
+        text_config=text_config.to_dict(),
+        vision_config=vision_config.to_dict(),
+        image_token_id=3,
+        video_token_id=4,
+        vision_start_token_id=5,
+        vision_end_token_id=6,
+    )
+    native = modeling_qwen4_exp.Qwen4ExpForConditionalGeneration(config).cuda().to(dtype)
+    ids = [[7, 5, 3, 6, 8]] if modality == "image" else [[7, 5, 4, 6, 5, 4, 6, 8]]
+    input_ids = torch.tensor(ids, device="cuda")
+    grid = torch.tensor([[1 if modality == "image" else 2, 2, 2]], device="cuda")
+    pixels = torch.randn(int(grid.prod().item()), 24, device="cuda", dtype=dtype)
+    token_types = (input_ids == 3).long() + 2 * (input_ids == 4).long()
+    vision_inputs = (
+        {"pixel_values": pixels, "image_grid_thw": grid}
+        if modality == "image"
+        else {"pixel_values_videos": pixels, "video_grid_thw": grid}
+    )
+
+    def run(model):
+        output = model(
+            input_ids=input_ids,
+            mm_token_type_ids=token_types,
+            labels=input_ids,
+            use_cache=False,
+            **vision_inputs,
+        )
+        output.loss.backward()
+        return output
+
+    expected = run(native)
+    calls = []
+    shared = integration.liger_rotary_pos_emb_vision
+
+    def record(q, k, cos, sin):
+        calls.append(q.shape)
+        return shared(q, k, cos, sin)
+
+    monkeypatch.setattr(integration, "liger_rotary_pos_emb_vision", record)
+    if instance:
+        candidate = copy.deepcopy(native)
+        candidate.zero_grad(set_to_none=True)
+        _apply_liger_kernel_to_instance(candidate)
+    else:
+        _apply_liger_kernel("qwen4_exp")
+        candidate = modeling_qwen4_exp.Qwen4ExpForConditionalGeneration(config).cuda().to(dtype)
+        candidate.load_state_dict(native.state_dict())
+    assert candidate.forward.__func__ is native.forward.__func__
+    assert candidate.model.language_model.layers[0].self_attn.q_norm.forward.__func__ is LigerRMSNorm.forward
+    actual = run(candidate)
+    assert calls == [(pixels.shape[0], vision_config.num_heads, vision_config.hidden_size // vision_config.num_heads)]
+    assert native.state_dict().keys() == candidate.state_dict().keys()
+    atol = 1e-5 if dtype == torch.float32 else 1e-2
+    torch.testing.assert_close(actual.logits, expected.logits, atol=atol, rtol=atol)
+    torch.testing.assert_close(actual.loss, expected.loss, atol=atol, rtol=atol)
+    for (name, ref), (other_name, got) in zip(native.named_parameters(), candidate.named_parameters(), strict=True):
+        assert name == other_name
+        assert (got.grad is None) == (ref.grad is None), name
+        if ref.grad is not None:
+            torch.testing.assert_close(got.grad, ref.grad, atol=atol, rtol=atol, msg=name)
+    vision_grad = candidate.model.visual.blocks[0].attn.qkv.weight.grad.float()
+    ref_grad = native.model.visual.blocks[0].attn.qkv.weight.grad.float()
+    assert ref_grad.norm() > 0
+    assert (vision_grad - ref_grad).norm() / ref_grad.norm() < (1e-4 if dtype == torch.float32 else 0.05)
+    assert candidate.model.visual.patch_embed.proj.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("entry_point", ["class", "instance", "direct"])
+def test_qwen4_exp_vision_rope_flag_and_cpu_fallback(entry_point, monkeypatch, qwen4_exp_globals):
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+
+    from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
+    from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+
+    config = Qwen4ExpVisionConfig(depth=1, hidden_size=32, intermediate_size=64, num_heads=2)
+    if entry_point == "class":
+        patch = partial(_apply_liger_kernel, config.model_type)
+    else:
+        model = qwen4_exp_globals.Qwen4ExpVisionModel(config)
+        if entry_point == "instance":
+            patch = partial(_apply_liger_kernel_to_instance, model)
+        else:
+            patch = partial(apply_liger_kernel_to_qwen4_exp, model=model)
+
+    text_model = qwen4_exp_globals.Qwen4ExpForCausalLM(_tiny_config())
+    apply_liger_kernel_to_qwen4_exp(
+        model=text_model,
+        rope=False,
+        fused_linear_cross_entropy=False,
+        rms_norm=False,
+        swiglu=False,
+        engram=False,
+        hyper_connection=False,
+    )
+    text_rope = qwen4_exp_globals.apply_rotary_pos_emb
+    text_class_names = (
+        "Qwen4ExpTextRMSNorm",
+        "Qwen4ExpTextMLP",
+        "Qwen4ExpTextExperts",
+        "Qwen4ExpTextNGramEmbedding",
+        "Qwen4ExpTextGatedResidual",
+        "Qwen4ExpTextDecoderLayer",
+        "Qwen4ExpForCausalLM",
+    )
+    text_classes = [getattr(qwen4_exp_globals, name) for name in text_class_names]
+    text_forwards = [cls.forward for cls in text_classes]
+    cross_entropy = torch.nn.functional.cross_entropy
+    monkeypatch.setattr(torch.nn.functional, "cross_entropy", cross_entropy)
+
+    native = qwen4_exp_globals.apply_rotary_pos_emb_vision
+    patch(rope=False)
+    assert qwen4_exp_globals.apply_rotary_pos_emb_vision is native
+    patch()
+    patched = qwen4_exp_globals.apply_rotary_pos_emb_vision
+    assert patched.__wrapped__ is native
+    patch(cross_entropy=True, fused_linear_cross_entropy=False)
+    assert qwen4_exp_globals.apply_rotary_pos_emb_vision is patched
+    assert qwen4_exp_globals.apply_rotary_pos_emb is text_rope
+    assert [getattr(qwen4_exp_globals, name) for name in text_class_names] == text_classes
+    assert [cls.forward for cls in text_classes] == text_forwards
+    assert torch.nn.functional.cross_entropy is cross_entropy
+
+    integration.patch_qwen4_exp_rope(qwen4_exp_globals)
+    assert qwen4_exp_globals.apply_rotary_pos_emb.__wrapped__ is text_rope
+    assert qwen4_exp_globals.apply_rotary_pos_emb_vision is patched
+
+    q, k = torch.randn(4, 2, 16), torch.randn(4, 2, 16)
+    phase = torch.randn(4, 8).repeat(1, 2)
+    cos, sin = phase.cos(), phase.sin()
+    torch.testing.assert_close(patched(q, k, cos, sin), native(q, k, cos, sin), atol=0, rtol=0)
