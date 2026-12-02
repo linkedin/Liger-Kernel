@@ -127,9 +127,13 @@ def fused_linear_cross_entropy_forward(
     token_accuracy_1d = torch.zeros(BT, dtype=torch.float32, device=device) if return_token_accuracy else None
     predicted_tokens_1d = torch.full((BT,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
 
-    # TODO: evaluate how CUDA synchronization caused by .item() affects the speed
     target_mask = target != ignore_index
-    total_n_non_ignore = target_mask.sum().item()
+    # Keep mean normalization on device so the host can enqueue the loss head
+    # without waiting for earlier GPU work (e.g. activation offload).
+    device_normalization = ce_weight is None and reduction == "mean" and ce_impl in (None, "triton", "nvidia-triton")
+    total_n_non_ignore = target_mask.sum()
+    if not device_normalization:
+        total_n_non_ignore = total_n_non_ignore.item()
     total_sum_non_ignore_ce_weight = total_n_non_ignore
     ce_weight_sum = 0.0
     if ce_weight is not None:

@@ -450,6 +450,14 @@ loss = loss_fn(model.weight, input, target)
 loss.backward()
 ```
 
+For the Triton FLCE path, unweighted `reduction="mean"` normalization stays on
+the GPU: counting non-ignored targets does not require a host scalar read.
+This lets the loss-head forward enqueue without waiting for earlier GPU work,
+and supports CUDA graph capture of that forward with changing target masks.
+Class-weighted losses and other CE implementations retain their existing
+normalization paths. This does not make the entire FLCE call synchronization-free:
+backward scaling and optional token scaling still contain host-side checks.
+
 ## High-level APIs
 
 ### AutoModel

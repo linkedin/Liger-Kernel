@@ -579,6 +579,23 @@ def test_correctness_functional(B, T, V, scalar, dtype, atol, rtol):
     _test_correctness_functional(B, T, V, scalar, dtype, atol, rtol)
 
 
+@pytest.mark.parametrize("n_valid", [0, 1, 7])
+def test_mean_normalization_with_host_count(n_valid):
+    logits = torch.randn(7, 127, device=device, requires_grad=True)
+    reference_logits = logits.detach().clone().requires_grad_()
+    targets = torch.arange(7, device=device)
+    targets[n_valid:] = -100
+
+    actual = liger_cross_entropy(logits, targets)
+    # Preserve Liger's zero loss and gradients when all targets are ignored.
+    expected = F.cross_entropy(reference_logits, targets, reduction="sum") / max(n_valid, 1)
+    actual.backward()
+    expected.backward()
+
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(logits.grad, reference_logits.grad, atol=1e-6, rtol=1e-5)
+
+
 @pytest.mark.parametrize(
     "B, T, V, ignore_index",
     [
