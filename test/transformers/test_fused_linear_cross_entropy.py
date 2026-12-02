@@ -1114,7 +1114,7 @@ def test_correctness_reduction_none_per_token_grad_output(B, T, H, V, bias, dtyp
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for synchronization checks")
 @pytest.mark.parametrize("ce_impl", [None, "nvidia-triton"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("ignored", ["none", "some", "all"])
+@pytest.mark.parametrize("ignored", ["none", "some", "one_valid", "all"])
 @pytest.mark.parametrize("extra_features", [False, True])
 def test_mean_normalization_without_host_sync(ce_impl, dtype, ignored, extra_features):
     BT, H, V = 41, 32, 127
@@ -1124,6 +1124,8 @@ def test_mean_normalization_without_host_sync(ce_impl, dtype, ignored, extra_fea
     target = torch.randint(V, (BT, 2), device="cuda")[:, 0]
     if ignored == "some":
         target[::3] = -100
+    elif ignored == "one_valid":
+        target[1:] = -100
     elif ignored == "all":
         target.fill_(-100)
     kwargs = dict(

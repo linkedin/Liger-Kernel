@@ -180,7 +180,6 @@ def cross_entropy_loss_and_grad_triton(
         HAS_WEIGHT=ce_weight is not None,
         HAS_SOFTCAPPING=softcap is not None,
         HAS_GRADIENTS=has_gradients,
-        N_NON_IGNORE_IS_PTR=isinstance(n_non_ignore, torch.Tensor),
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=32 if not is_hip() else 16,
     )

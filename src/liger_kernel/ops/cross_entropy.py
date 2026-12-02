@@ -57,7 +57,6 @@ def liger_cross_entropy_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_SOFTCAPPING: tl.constexpr,
     HAS_GRADIENTS: tl.constexpr,
-    N_NON_IGNORE_IS_PTR: tl.constexpr = False,
 ):
     """
     This kernel computes both cross entropy loss and the gradient of the input.
@@ -75,7 +74,7 @@ def liger_cross_entropy_kernel(
     token_accuracy_ptr: Pointer to tensor to store the per-token accuracy. No operation if RETURN_TOKEN_ACCURACY is 0.
     token_accuracy_stride (int): The stride of the token accuracy tensor.
     n_cols (int): The number of columns in the input tensor.
-    n_non_ignore (float): The number of non-ignored elements in the batch.
+    n_non_ignore (int or device scalar pointer): The number of non-ignored elements in the batch.
     sum_non_ignore_weight (float): The sum of non-ignored target's weights in the batch.
     weight_sum (float): The sum of weight tensor.
     ignore_index (int): The index to ignore in the target.
@@ -89,7 +88,6 @@ def liger_cross_entropy_kernel(
     HAS_WEIGHT (bool): The boolean value to determine whether assigning weight to each of the classes.
     HAS_SOFTCAPPING (bool): The boolean value to determine whether applying soft-capping or not.
     HAS_GRADIENTS (bool): The boolean value to determine whether calculating gradients in forward pass.
-    N_NON_IGNORE_IS_PTR (bool): Load n_non_ignore from a device scalar instead of passing a host count.
     """
 
     # https://github.com/triton-lang/triton/issues/1058
@@ -129,8 +127,10 @@ def liger_cross_entropy_kernel(
 
     if HAS_SOFTCAPPING:
         softcap = tl.cast(softcap, tl.float32)
-    if N_NON_IGNORE_IS_PTR:
-        n_non_ignore = tl.load(n_non_ignore).to(tl.float32)
+    # A host count of one can specialize to a constexpr without a dtype.
+    if isinstance(n_non_ignore, tl.tensor):
+        if n_non_ignore.dtype.is_ptr():
+            n_non_ignore = tl.load(n_non_ignore).to(tl.float32)
     if HAS_WEIGHT:
         sum_non_ignore_weight = tl.cast(sum_non_ignore_weight, tl.float32)
         weight_sum = tl.cast(weight_sum, tl.float32)

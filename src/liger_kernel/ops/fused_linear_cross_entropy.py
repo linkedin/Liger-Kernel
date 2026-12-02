@@ -248,7 +248,6 @@ def fused_linear_cross_entropy_forward(
                 HAS_WEIGHT=ce_weight is not None,
                 HAS_SOFTCAPPING=softcap is not None,
                 HAS_GRADIENTS=input_requires_grad,
-                N_NON_IGNORE_IS_PTR=device_normalization,
                 BLOCK_SIZE=block_size,
                 num_warps=32 if not is_hip() else 16,
             )
