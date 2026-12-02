@@ -39,33 +39,22 @@ class LigerFusedLinearJSD(torch.nn.Module):
     >>> output.backward()
     >>>
     >>> # Example with labels for supervised fine-tuning (SFT) context:
-    >>>
-    >>> # Assume hidden_states, lm_heads and corresponding labels are given
-    >>> student_lm_head = torch.nn.Linear(H_s, V, bias=False)
-    >>> student_hidden_states = torch.randn(B * T, H_s, requires_grad=True).log_softmax(dim=-1)
-    >>> teacher_lm_head = torch.nn.Linear(H_t, V, bias=False)
-    >>> teacher_hidden_states = torch.randn(B * T, H_t).log_softmax(dim=-1)
-    >>> labels = torch.randint(0, V, (B * T,), torch.long)
-    >>>
-    >>> # Shift so that tokens < n predict n
-    >>> shift_student_hidden_states = student_hidden_states[..., :-1, :].contiguous()
-    >>> shift_teacher_hidden_states = teacher_hidden_states[..., :-1, :].contiguous()
-    >>> shift_labels = labels[..., 1:].contiguous()
-    >>>
-    >>> # Flatten tokens
-    >>> shift_student_hidden_states = shift_student_hidden_states.view(-1, V)
-    >>> shift_teacher_hidden_states = shift_teacher_hidden_states.view(-1, V)
-    >>> shift_labels = shift_labels.view(-1)
-    >>>
-    >>> # Calculate loss
-    >>> loss_fct = LigerJSD(beta=0.1)
-    >>> loss = loss_fct(
-    >>>     shift_studetn_hidden_states,
-    >>>     student_lm_head.weight,
-    >>>     shift_teacher_hidden_states,
-    >>>     teacher_lm_head.weight,
-    >>>     shift_labels
-    >>> )
+    >>> # hidden states are (B, T, H); shift so that tokens < n predict n, then flatten tokens
+    >>> student_hidden = torch.rand(B, T, H_s, device="cuda", requires_grad=True)
+    >>> teacher_hidden = torch.rand(B, T, H_t, device="cuda")
+    >>> labels = torch.randint(0, V, (B, T), device="cuda")
+    >>> shift_student_hidden = student_hidden[:, :-1, :].reshape(-1, H_s)
+    >>> shift_teacher_hidden = teacher_hidden[:, :-1, :].reshape(-1, H_t)
+    >>> shift_labels = labels[:, 1:].reshape(-1)
+    >>> loss = fused_jsd(
+    ...     shift_student_hidden,
+    ...     student_lin.weight,
+    ...     shift_teacher_hidden,
+    ...     teacher_lin.weight,
+    ...     shift_labels,
+    ... )
+    >>> loss.backward()
+
     ```
     """
 
@@ -89,7 +78,7 @@ class LigerFusedLinearJSD(torch.nn.Module):
         student_weight: torch.Tensor,
         teacher_input: torch.Tensor,
         teacher_weight: torch.Tensor,
-        shift_labels: Optional[torch.LongTensor],
+        shift_labels: Optional[torch.LongTensor] = None,
     ):
         return LigerFusedLinearJSDFunction.apply(
             student_input,

@@ -42,6 +42,7 @@ class LigerFusedLinearKLDivLoss(torch.nn.Module):
     >>> target = torch.rand(B * T, V, device="cuda").softmax(dim=-1)
     >>> output = fused_kl(student_input, student_lin.weight, target)
     >>> output.backward()
+
     ```
     """
 
