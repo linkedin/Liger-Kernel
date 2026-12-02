@@ -86,8 +86,18 @@ def fused_linear_cross_entropy_forward(
     # still get gradients out. ``token_grad_output`` is the per-token upstream
     # gradient for reduction="none"; it must be folded into the logits gradient
     # before that gradient is summed into grad_weight/grad_bias.
-    input_requires_grad = _input.requires_grad if compute_gradients is None else compute_gradients
-    weight_needs_grad = weight.requires_grad if weight_requires_grad is None else weight_requires_grad
+    # ``compute_gradients=False`` disables every gradient (forward-only, or the deferred
+    # reduction="none" forward). Otherwise each gradient follows its own tensor, so a
+    # frozen input (e.g. linear probing) still gets grad_weight / grad_bias. The bias
+    # gradient also follows ``input_requires_grad`` because backward re-enters with a
+    # detached bias whose ``.requires_grad`` is False.
+    if compute_gradients is not None and not compute_gradients:
+        input_requires_grad = weight_needs_grad = bias_needs_grad = False
+    else:
+        input_requires_grad = _input.requires_grad if compute_gradients is None else True
+        weight_needs_grad = weight.requires_grad if weight_requires_grad is None else weight_requires_grad
+        bias_needs_grad = bias is not None and (bias.requires_grad or input_requires_grad)
+    logits_need_grad = input_requires_grad or weight_needs_grad or bias_needs_grad
 
     # inputs have shape: BT x H
     # materialized activations will have shape: BT x V
@@ -111,16 +121,9 @@ def fused_linear_cross_entropy_forward(
     # with accum_dtype=None they inherit the parameter dtype (e.g. bf16/fp16), and only
     # take accum_dtype when one is explicitly requested. The weight-grad projection below
     # therefore has a dtype-matched low-precision path in addition to the fp32 fast path.
-    if input_requires_grad:
-        if accum_dtype is None:
-            grad_weight = torch.zeros_like(weight, device=device) if weight_needs_grad else None
-            grad_bias = torch.zeros_like(bias, device=device) if bias is not None else None
-        else:
-            grad_weight = torch.zeros_like(weight, dtype=accum_dtype, device=device) if weight_needs_grad else None
-            grad_bias = torch.zeros_like(bias, dtype=accum_dtype, device=device) if bias is not None else None
-    else:
-        grad_weight = None
-        grad_bias = None
+    grad_dtype = {} if accum_dtype is None else {"dtype": accum_dtype}
+    grad_weight = torch.zeros_like(weight, device=device, **grad_dtype) if weight_needs_grad else None
+    grad_bias = torch.zeros_like(bias, device=device, **grad_dtype) if bias_needs_grad else None
 
     loss_1d = torch.zeros(BT, dtype=torch.float32, device=device)
     z_loss_1d = torch.zeros(BT, dtype=_input.dtype, device=_input.device) if return_z_loss else None
@@ -243,7 +246,7 @@ def fused_linear_cross_entropy_forward(
                 RETURN_PREDICTED_TOKENS=return_predicted_tokens,
                 HAS_WEIGHT=ce_weight is not None,
                 HAS_SOFTCAPPING=softcap is not None,
-                HAS_GRADIENTS=input_requires_grad,
+                HAS_GRADIENTS=logits_need_grad,
                 BLOCK_SIZE=block_size,
                 num_warps=32 if not is_hip() else 16,
             )
@@ -264,7 +267,7 @@ def fused_linear_cross_entropy_forward(
                 return_z_loss,
                 return_token_accuracy,
                 return_predicted_tokens,
-                input_requires_grad,
+                logits_need_grad,
             )
             (
                 loss_1d_slice,
@@ -321,7 +324,7 @@ def fused_linear_cross_entropy_forward(
             else:
                 grad_input[start_idx:end_idx] = grad_logits_chunk @ weight
 
-        if grad_weight is not None and input_requires_grad:
+        if grad_weight is not None:
             grad_logits_t = grad_logits_chunk.t()
             if (
                 _ADDMM_SUPPORTS_OUT_DTYPE
@@ -375,7 +378,7 @@ def fused_linear_cross_entropy_forward(
                 grad_weight += torch.mm(grad_logits_chunk.t(), _input_chunk).float()
             del grad_logits_t
 
-        if bias is not None and input_requires_grad:
+        if grad_bias is not None:
             torch.add(
                 input=grad_bias,
                 other=grad_logits_chunk.sum(dim=0),
