@@ -45,7 +45,7 @@ def test_tilelang_functional_registration():
 
     from liger_kernel.backends.dispatch import resolve_impl
 
-    for op in ("swiglu", "rms_norm"):
+    for op in ("swiglu", "rms_norm", "rope"):
         impl = resolve_impl(op, requested="ascend-tilelang")
         assert impl.impl_name == "ascend-tilelang"
         assert impl.forward.__module__ == TILELANG_PREFIX + op
