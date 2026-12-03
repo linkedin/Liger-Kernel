@@ -109,3 +109,31 @@ def test_liger_group_norm_low_precision_statistics(shape, num_groups, offset, dt
 
     assert torch.isfinite(liger_output).all()
     assert torch.allclose(liger_output.float(), torch_output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_liger_group_norm_int32_offset_overflow():
+    # Regression: the kernels formed batch offsets as int32 program_id * stride, which
+    # wrapped past 2**31 elements and caused an illegal memory access on large inputs.
+    total_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    if total_gib < 20:
+        pytest.skip("needs >=20 GiB GPU to cross the 2**31 offset threshold")
+    batch_size, num_channels, num_groups, hidden_size = 520, 4, 2, 1 << 20
+    assert batch_size * num_channels * hidden_size > 2**31
+    torch.manual_seed(0)
+    x = torch.randn(batch_size, num_channels, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    liger_gn = LigerGroupNorm(num_channels, num_groups, eps=1e-6).to(torch.bfloat16).cuda()
+    y = liger_gn(x)
+    grad_output = torch.randn_like(y)
+    y.backward(grad_output)
+
+    # Samples are independent, so the last ones (past the int32 limit) can be checked alone.
+    torch_gn = torch.nn.GroupNorm(num_groups=num_groups, num_channels=num_channels, eps=1e-6).cuda()
+    with torch.no_grad():
+        torch_gn.weight.copy_(liger_gn.weight)
+        torch_gn.bias.copy_(liger_gn.bias)
+    x_tail = x.detach()[-2:].float().requires_grad_(True)
+    y_tail = torch_gn(x_tail)
+    y_tail.backward(grad_output[-2:].float())
+    torch.testing.assert_close(y[-2:].float(), y_tail, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(x.grad[-2:].float(), x_tail.grad, atol=5e-2, rtol=5e-2)
