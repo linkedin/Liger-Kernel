@@ -1121,3 +1121,19 @@ def test_dominant_target_does_not_collapse(reduction, dtype, rtol):
         return liger_fused_linear_cross_entropy(x, weight, y, reduction=reduction)
 
     assert_cross_entropy_does_not_collapse(fused_linear_cross_entropy, dtype, rtol, device, reduction)
+
+
+@pytest.mark.parametrize("oob_value", [-1, 17, 100])
+@pytest.mark.parametrize("ignore_index", [-100, -1])
+def test_target_out_of_bounds_raises(oob_value, ignore_index):
+    if oob_value == ignore_index:
+        return
+    V, H = 17, 32
+    weight = torch.randn(V, H, device=device, dtype=torch.bfloat16, requires_grad=True)
+    _input = torch.randn(4, H, device=device, dtype=torch.bfloat16, requires_grad=True)
+    target = torch.tensor([0, 1, ignore_index, oob_value], device=device, dtype=torch.long)
+
+    flce = LigerFusedLinearCrossEntropyLoss(ignore_index=ignore_index)
+    with pytest.raises(AssertionError, match="out of bounds"):
+        flce(weight, _input, target)
+
