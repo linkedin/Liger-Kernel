@@ -390,6 +390,7 @@ def _group_norm_backward_fused_kernel(
     X_row_stride,
     X_col_stride,
     B,  # batch size (loop bound)
+    g_base,  # first group handled by this launch (tail split)
     NG: tl.constexpr,  # group-flat size, must be a power of two
     G: tl.constexpr,
     CPG: tl.constexpr,
@@ -403,7 +404,7 @@ def _group_norm_backward_fused_kernel(
     partial buffers and no separate reduce kernel are needed: a single launch
     produces DX, DW and DB.
     """
-    g0 = tl.program_id(0) * GPB
+    g0 = g_base + tl.program_id(0) * GPB
     rg = tl.arange(0, GPB)
     rr = tl.arange(0, NG)
     cc = tl.arange(0, CPG)
@@ -531,28 +532,42 @@ def group_norm_backward(dY, X, W, Mean, RSTD, num_channels, num_groups, bias_dty
     # buffers and no separate reduce kernel are needed. Non-pow2 / large groups
     # keep the split path (it scales the grid over the batch for more parallelism).
     if _is_pow2(hidden_size) and hidden_size <= MAX_FUSED_FORWARD_SIZE:
-        gpb = 2 if num_groups % 2 == 0 else 1
         DX = torch.empty_like(dY)
         DW_fused = torch.empty(num_channels, dtype=torch.float32, device=W.device)
         DB_fused = torch.empty(num_channels, dtype=torch.float32, device=W.device)
-        _group_norm_backward_fused_kernel[(num_groups // gpb,)](
-            X,
-            W,
-            Mean,
-            RSTD,
-            DX,
-            DW_fused,
-            DB_fused,
-            dY,
-            x_row_stride,
-            x_col_stride,
-            batch_size,
-            NG=hidden_size,
-            G=num_groups,
-            CPG=channels_per_group,
-            HP=hidden_size_per_channel,
-            GPB=gpb,
-        )
+
+        def _launch_fused(g_base: int, gpb: int, num_programs: int) -> None:
+            _group_norm_backward_fused_kernel[(num_programs,)](
+                X,
+                W,
+                Mean,
+                RSTD,
+                DX,
+                DW_fused,
+                DB_fused,
+                dY,
+                x_row_stride,
+                x_col_stride,
+                batch_size,
+                g_base,
+                NG=hidden_size,
+                G=num_groups,
+                CPG=channels_per_group,
+                HP=hidden_size_per_channel,
+                GPB=gpb,
+            )
+
+        if num_groups % 2 == 0:
+            _launch_fused(0, 2, num_groups // 2)
+        elif num_groups <= MAX_GRID_SIZE:
+            _launch_fused(0, 1, num_groups)
+        else:
+            # Odd num_groups beyond the Ascend grid limit: pair the groups so the
+            # grid stays under MAX_GRID_SIZE (no auto_blockify), then handle the
+            # remaining single group with a one-program launch.
+            even_groups = num_groups - 1
+            _launch_fused(0, 2, even_groups // 2)
+            _launch_fused(even_groups, 1, 1)
         return DX.view(*shape), DW_fused.to(W.dtype), DB_fused.to(bias_dtype)
 
     DX = torch.empty_like(dY)
