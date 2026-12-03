@@ -107,22 +107,23 @@ def liger_cutedsl_tests_b200():
 oldest_app = modal.App("liger_oldest_tests", image=image)  # 5.0.0
 
 
+def _install_oldest_test_dependencies():
+    import subprocess
+
+    # Resolve together: downgrading after installing the latest transformers leaves its
+    # incompatible `kernels` package behind, breaking the import of PreTrainedModel.
+    subprocess.run(
+        ["uv", "pip", "install", "--system", "-e", ".[dev]", f"transformers=={OLDEST_SUPPORTED_TRANSFORMERS_VERSION}"],
+        check=True,
+        cwd=REMOTE_ROOT_PATH,
+    )
+
+
 @oldest_app.function(gpu="H100!", image=repo, timeout=90 * 60)
 def liger_oldest_correctness_tests():
     import subprocess
 
-    subprocess.run(
-        ["uv pip install -e '.[dev]' --system"],
-        check=True,
-        shell=True,
-        cwd=REMOTE_ROOT_PATH,
-    )
-    subprocess.run(
-        [f"uv pip install 'transformers=={OLDEST_SUPPORTED_TRANSFORMERS_VERSION}' --system"],
-        check=True,
-        shell=True,
-        cwd=REMOTE_ROOT_PATH,
-    )
+    _install_oldest_test_dependencies()
     subprocess.run(["make test"], check=True, shell=True, cwd=REMOTE_ROOT_PATH)
 
 
@@ -130,16 +131,5 @@ def liger_oldest_correctness_tests():
 def liger_oldest_convergence_tests():
     import subprocess
 
-    subprocess.run(
-        ["uv pip install -e '.[dev]' --system"],
-        check=True,
-        shell=True,
-        cwd=REMOTE_ROOT_PATH,
-    )
-    subprocess.run(
-        [f"uv pip install 'transformers=={OLDEST_SUPPORTED_TRANSFORMERS_VERSION}' --system"],
-        check=True,
-        shell=True,
-        cwd=REMOTE_ROOT_PATH,
-    )
+    _install_oldest_test_dependencies()
     subprocess.run(["make test-convergence"], check=True, shell=True, cwd=REMOTE_ROOT_PATH)
