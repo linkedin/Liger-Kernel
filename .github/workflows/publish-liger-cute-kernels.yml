@@ -104,6 +104,12 @@ jobs:
           grep -q '__tvm_ffi_fused_linear_scaled_cross_entropy_forward'
         nm -D --defined-only release-core/libliger_cute_kernels.so |
           grep -q '__tvm_ffi_fused_linear_scaled_cross_entropy_backward'
+        readelf --dynamic --wide release-core/libliger_cute_kernels.so \
+          > release-core/dynamic-dependencies.txt
+        if grep -Eq '\(NEEDED\).*\[libcudart\.so' release-core/dynamic-dependencies.txt; then
+          echo "::error::Native cores must statically link the CUDA runtime"
+          exit 1
+        fi
         {
           echo "cuda_arch=${{ matrix.cuda_arch }}"
           echo "fslce_forward_export=present"

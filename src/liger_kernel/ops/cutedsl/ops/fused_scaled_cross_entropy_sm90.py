@@ -182,7 +182,7 @@ def fused_scaled_cross_entropy_forward(
     """Per-token fused scaled cross entropy forward.
 
     Returns ``(nll, entropy, lse, x_padded, weight_padded, hidden_size)``.
-    ``nll`` is the ``[M]`` FP32 negative log-likelihood, ``entropy`` is BF16
+    ``nll`` is the ``[M]`` FP32 negative log-likelihood, ``entropy`` is FP32
     when requested (otherwise ``None``), and ``lse`` is the FP32 log-sum-exp
     reused by backward. Supplied selected IDs append an FP32 ``[M,K]`` output.
     """
@@ -317,7 +317,7 @@ class LigerFusedScaledCrossEntropySM90Function(torch.autograd.Function):
         nll, entropy, lse, x_padded, weight_padded, hidden_size = outputs[:6]
         selected = outputs[6] if selected_token_ids is not None else None
         selected_token_ids = selected_token_ids.contiguous() if selected_token_ids is not None else None
-        saved_entropy = entropy if entropy is not None else torch.empty(0, device=_input.device, dtype=torch.bfloat16)
+        saved_entropy = entropy if entropy is not None else nll.new_empty(0)
         ctx.save_for_backward(x_padded, weight_padded, target, lse, saved_entropy, selected_token_ids)
         ctx.ignore_index = ignore_index
         ctx.temperature = temperature

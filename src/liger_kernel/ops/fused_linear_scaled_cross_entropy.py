@@ -111,12 +111,17 @@ def _validate_temperature(temperature):
         raise ValueError("temperature must be finite and > 0")
 
 
-def _validate_selected_token_ids(selected_token_ids, weight):
+def _validate_selected_token_ids(selected_token_ids, weight, *, token_count=None):
     if selected_token_ids is None:
         return None
     if not isinstance(selected_token_ids, torch.Tensor):
         raise TypeError("selected_token_ids must be an int64 tensor")
-    if selected_token_ids.ndim != 1:
+    if token_count is not None:
+        if selected_token_ids.ndim != 1 and not (
+            selected_token_ids.ndim == 2 and selected_token_ids.shape[0] == token_count
+        ):
+            raise ValueError("selected_token_ids must have shape [K] or [M, K] with one row per token")
+    elif selected_token_ids.ndim != 1:
         raise ValueError("selected_token_ids must have shape [K]")
     if selected_token_ids.dtype != torch.int64:
         raise TypeError("selected_token_ids must be an int64 tensor")
@@ -338,7 +343,6 @@ def _apply_tp_fallback(
 
 def _fallback_forward_chunk(hidden_states, vocab_weights, input_ids, valid, temperature, selected_token_ids=None):
     logits = (hidden_states @ vocab_weights.t()) / temperature
-    output_dtype = logits.dtype
     logits = logits.to(torch.float32)
 
     probs = logits.softmax(dim=-1)
@@ -348,7 +352,7 @@ def _fallback_forward_chunk(hidden_states, vocab_weights, input_ids, valid, temp
 
     outputs = (
         torch.where(valid, -token_log_probs, torch.zeros_like(token_log_probs)),
-        torch.where(valid, entropy, torch.zeros_like(entropy)).to(output_dtype),
+        torch.where(valid, entropy, torch.zeros_like(entropy)),
     )
     if selected_token_ids is not None:
         selected = log_probs.index_select(1, selected_token_ids).masked_fill(~valid[:, None], 0.0)
@@ -422,7 +426,7 @@ class _FusedLinearPPOFallbackFunction(torch.autograd.Function):
         safe_input_ids = input_ids.masked_fill(~valid, 0)
         token_count = hidden_states.shape[0]
         nll = torch.empty(token_count, device=hidden_states.device, dtype=torch.float32)
-        entropy = hidden_states.new_empty(token_count) if return_entropy else None
+        entropy = nll.new_empty(token_count) if return_entropy else None
         selected = nll.new_empty(token_count, selected_token_ids.numel()) if selected_token_ids is not None else None
 
         for start in range(0, token_count, _FALLBACK_CHUNK_SIZE):
@@ -500,11 +504,12 @@ def _resolve_implementation(device, dtype=None):
 
 
 class LigerFusedLinearScaledCrossEntropyFunction:
-    """Per-token NLL and optional entropy, dispatched by input device.
+    """FP32 per-token NLL and optional FP32 entropy, dispatched by input device.
 
     Supplying int64 ``selected_token_ids[K]`` appends FP32 full-vocabulary
     log-probabilities ``[M,K]`` to the outputs. Ignored rows are zero; ID order
-    and duplicates are preserved. All floating-point outputs are differentiable.
+    and duplicates are preserved. The cuTile backend also accepts per-token IDs
+    of shape ``[M,K]``. All floating-point outputs are differentiable.
 
     ``accum_dtype=None`` accumulates weight gradients in the weight dtype.
     Use ``torch.float32`` to accumulate dW across token chunks in FP32, then
