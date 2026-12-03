@@ -394,7 +394,7 @@ def _forward(x, weight, target, temperature, ignore_index, return_entropy, selec
     nll = torch.empty(padded_tokens, device=x.device, dtype=torch.float32)
     lse = torch.empty_like(nll)
     target_logits = torch.empty_like(nll)
-    entropy = x.new_empty(padded_tokens if return_entropy else 0)
+    entropy = nll.new_empty(padded_tokens if return_entropy else 0)
     saved_entropy = nll.new_empty(padded_tokens if return_entropy else 0)
     selected = nll.new_empty(padded_tokens, num_selected)
     # Bound the X working set so vocabulary tiles can reuse it from L2.
