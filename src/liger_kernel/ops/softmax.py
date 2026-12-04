@@ -50,7 +50,10 @@ def _softmax_multi_block_forward_kernel(
         xblk = tl.load(X_ptr + row_id * X_row_stride + idx, mask=mask, other=-float("inf"), cache_modifier=".ca")
         blk_max = tl.max(xblk, axis=0)
         new_m = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - new_m) + tl.sum(tl.exp(xblk - new_m), axis=0)
+        # While the running max is -inf, rescaling against it gives -inf - -inf = NaN.
+        # The running sum is still 0 at that point, so use 0 as the reference.
+        ref_m = tl.where(new_m == -float("inf"), 0.0, new_m)
+        d = d * tl.exp(m - ref_m) + tl.sum(tl.exp(xblk - ref_m), axis=0)
         m = new_m
 
     for start in tl.range(0, n_cols, BLOCK_SIZE):

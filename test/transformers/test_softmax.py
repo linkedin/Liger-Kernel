@@ -143,6 +143,44 @@ def test_liger_softmax_large_vocab(n_cols, dtype, atol, rtol):
     assert_verbose_allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            5e-2,
+            5e-2,
+            marks=pytest.mark.skipif(
+                not supports_bfloat16(),
+                reason="bfloat16 not supported on this device",
+            ),
+        ),
+    ],
+)
+def test_liger_softmax_large_vocab_leading_neg_inf(dtype, atol, rtol):
+    """A leading all -inf tile must not poison the running softmax state (PR #1743 review)."""
+    # 65536 leading -inf values fill the first streamed block; the finite tail lands in the second.
+    n_cols = 65537
+    x = torch.full((1, n_cols), float("-inf"), dtype=dtype, device=device)
+    x[0, -1] = 0.0
+    x1 = x.clone().requires_grad_(True)
+    x2 = x.clone().requires_grad_(True)
+
+    ref_out = torch.nn.functional.softmax(x1, dim=-1)
+    liger_out = liger_softmax(x2)
+
+    assert torch.isfinite(liger_out).all()
+    assert_verbose_allclose(ref_out, liger_out, atol=atol, rtol=rtol)
+
+    grad_output = torch.randn_like(ref_out)
+    ref_out.backward(grad_output)
+    liger_out.backward(grad_output)
+
+    assert torch.isfinite(x2.grad).all()
+    assert_verbose_allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
+
+
 def test_softmax_int32_row_offset_wraps():
     """The first overflowing row offset wraps in int32."""
     row_id = torch.tensor(2**16, dtype=torch.int32)
