@@ -368,3 +368,25 @@ def test_gemma4_mlp_no_doubling_when_zero_kv_shared():
     for layer_idx in [0, 15, 31]:
         mlp = LigerGEGLUMLPForGemma4(cfg, layer_idx=layer_idx)
         assert mlp.intermediate_size == cfg.intermediate_size
+
+
+def test_geglu_fp16_backward_no_intermediate_overflow():
+    """FP16 backward must not overflow dc * b before multiplying by gelu'(a)."""
+    a_vals = torch.tensor([[-6.0, -3.0, -1.5, 0.5]], device=device, dtype=torch.float16)
+    b_vals = torch.tensor([[256.0, 256.0, 256.0, 256.0]], device=device, dtype=torch.float16)
+    dc_vals = torch.tensor([[512.0, 512.0, 512.0, 64.0]], device=device, dtype=torch.float16)
+
+    a_ref = a_vals.float().detach().requires_grad_(True)
+    b_ref = b_vals.float().detach().requires_grad_(True)
+    y_ref = torch.nn.functional.gelu(a_ref, approximate="tanh") * b_ref
+    y_ref.backward(dc_vals.float())
+
+    a_tri = a_vals.clone().detach().requires_grad_(True)
+    b_tri = b_vals.clone().detach().requires_grad_(True)
+    y_tri = liger_geglu(a_tri, b_tri)
+    y_tri.backward(dc_vals)
+
+    assert torch.isfinite(a_tri.grad).all()
+    assert torch.isfinite(b_tri.grad).all()
+    torch.testing.assert_close(a_tri.grad, a_ref.grad.to(torch.float16), atol=1e-1, rtol=1e-2)
+    torch.testing.assert_close(b_tri.grad, b_ref.grad.to(torch.float16), atol=1e-1, rtol=1e-2)
