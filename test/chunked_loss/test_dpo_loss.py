@@ -62,9 +62,13 @@ class HFDPOLoss(HFAlignmentLoss):
         rejected_rewards = self.beta * rejected_logratios
 
         logits_diff = self.beta * (chosen_logratios - rejected_logratios)
-        losses = (
-            -F.logsigmoid(logits_diff) * (1 - self.label_smoothing) - F.logsigmoid(-logits_diff) * self.label_smoothing
-        )
+        if self.label_smoothing == 0.0:
+            losses = -F.logsigmoid(logits_diff)
+        else:
+            losses = (
+                -F.logsigmoid(logits_diff) * (1 - self.label_smoothing)
+                - F.logsigmoid(-logits_diff) * self.label_smoothing
+            )
         return losses, chosen_rewards, rejected_rewards
 
 
@@ -1511,3 +1515,13 @@ def test_dpo_mixed_requires_grad(compiled):
     assert_verbose_allclose(loss_ref, loss_mixed, atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(input_ref.grad, input_mixed.grad, atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(bias_ref.grad, bias_mixed.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_dpo_sigmoid_zero_label_smoothing_no_nan_on_inf_logits():
+    x = torch.full((2, 1, 16), 24.0, device=device, dtype=torch.float16)
+    w = torch.tensor([[0.0] * 16, [-192.0] * 16], device=device, dtype=torch.float16)
+    loss, _ = LigerFusedLinearDPOLoss(compiled=False, use_ref_model=False)(
+        w, x, torch.tensor([[0], [1]], device=device)
+    )
+    assert torch.isfinite(loss)
+    assert loss.item() == 0.0

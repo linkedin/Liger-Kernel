@@ -58,8 +58,13 @@ class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
         n_pairs = full_target.shape[0] // 2
 
         if loss_type == "sigmoid":
-            losses = -F.logsigmoid(logits_diff) * (1 - label_smoothing) - F.logsigmoid(-logits_diff) * label_smoothing
-            loss = losses.sum() / n_pairs
+            if label_smoothing == 0.0:
+                loss = -F.logsigmoid(logits_diff).sum() / n_pairs
+            else:
+                losses = (
+                    -F.logsigmoid(logits_diff) * (1 - label_smoothing) - F.logsigmoid(-logits_diff) * label_smoothing
+                )
+                loss = losses.sum() / n_pairs
 
         elif loss_type == "hinge":
             # Hinge loss on the normalized likelihood: max(0, 1 - β * (chosen_logratios - rejected_logratios))
