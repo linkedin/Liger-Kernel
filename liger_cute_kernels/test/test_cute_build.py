@@ -4,6 +4,7 @@ import importlib.util
 import runpy
 import shutil
 import subprocess
+import sys
 
 from pathlib import Path
 
@@ -27,8 +28,8 @@ def test_wheel_offers_optional_cuda_nvshmem_dependencies(monkeypatch):
     nvshmem = [requirement for requirement in metadata["install_requires"] if requirement.startswith("nvidia-nvshmem-")]
     assert nvshmem == []
     assert metadata["extras_require"] == {
-        "cu12": ["nvidia-nvshmem-cu12==3.6.5"],
-        "cu13": ["nvidia-nvshmem-cu13==3.6.5"],
+        "cu12": ["nvidia-nvshmem-cu12==3.4.5"],
+        "cu13": ["nvidia-nvshmem-cu13==3.4.5"],
     }
 
 
@@ -174,6 +175,58 @@ def test_nonrdc_cuda_include_list(tmp_path, cuda_includes):
         assert f"-I{directory}" in arguments
     assert "-I/cutlass/include" in arguments
     assert "-I/cutlass/tools/util/include" in arguments
+
+
+def test_nonrdc_nvshmem_module_compiles_and_exports_state(tmp_path):
+    nvcc = shutil.which("nvcc")
+    ptxas = shutil.which("ptxas")
+    if nvcc is None or ptxas is None:
+        pytest.skip("CUDA compiler tools are required for the non-RDC module probe")
+    home = next(
+        (path for path in cute_build._nvshmem_home_candidates() if (path / "include" / "nvshmem.h").is_file()),
+        None,
+    )
+    if home is None:
+        pytest.skip("NVSHMEM headers are required for the non-RDC module probe")
+    source = tmp_path / "module.cu"
+    source.write_text(
+        'extern "C" __global__ void probe(unsigned long long* output) {\n'
+        "    *output = reinterpret_cast<unsigned long long>(&nvshmemi_device_state_d);\n"
+        "}\n"
+    )
+    ptx = tmp_path / "module.ptx"
+    visible_ptx = tmp_path / "module.visible.ptx"
+    header = _MODULE_PATH.parent / "csrc/core/src/moe/nonrdc_nvshmem_module_sm90.cuh"
+
+    subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "--ptx",
+            "-arch=sm_90a",
+            f"-I{home / 'include'}",
+            "-DLIGER_CUTE_SM90_NONRDC_BUILD_FINGERPRINT=1ULL",
+            "-include",
+            str(header),
+            str(source),
+            "-o",
+            str(ptx),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(_MODULE_PATH.parent / "cmake/export_nonrdc_nvshmem_ptx.py"),
+            str(ptx),
+            str(visible_ptx),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [ptxas, "--warning-as-error", "-arch=sm_90a", str(visible_ptx), "-o", str(tmp_path / "module.cubin")],
+        check=True,
+    )
 
 
 def test_stage_optional_nonrdc_cubin(tmp_path):
