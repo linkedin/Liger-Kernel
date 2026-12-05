@@ -32,26 +32,22 @@ class LigerJSD(torch.nn.Module):
     >>> (B, T, V) = (2, 2, 5)
     >>> jsd = LigerJSD(beta=0.1)
     >>> # input should be a distribution in the log space
-    >>> input = torch.randn(B * T, V, requires_grad=True).log_softmax(dim=-1)
-    >>> target = torch.randn(B * T, V).log_softmax(dim=-1)
+    >>> input = torch.randn(B * T, V, device="cuda", requires_grad=True).log_softmax(dim=-1)
+    >>> target = torch.randn(B * T, V, device="cuda").log_softmax(dim=-1)
     >>> output = jsd(input, target)
+    >>> output.backward()
     >>>
     >>> # Example with labels for supervised fine-tuning (SFT) context
-    >>> # Assume logits and corresponding labels are given
-    >>> student_logits = torch.randn(B * T, V, requires_grad=True).log_softmax(dim=-1)
-    >>> teacher_logits = torch.randn(B * T, V).log_softmax(dim=-1)
-    >>> labels = torch.randint(0, V, (B * T,), torch.long)
-    >>> # Shift so that tokens < n predict n
-    >>> shift_student_logits = student_logits[..., :-1, :].contiguous()
-    >>> shift_teacher_logits = teacher_logits[..., :-1, :].contiguous()
-    >>> shift_labels = labels[..., 1:].contiguous()
-    >>> # Flatten tokens
-    >>> shift_student_logits = shift_student_logits.view(-1, V)
-    >>> shift_teacher_logits = shift_teacher_logits.view(-1, V)
-    >>> shift_labels = shift_labels.view(-1)
-    >>> # Calculate loss
-    >>> loss_fct = LigerJSD(beta=0.1)
-    >>> loss = loss_fct(shift_studetn_logits, shift_teacher_logits, shift_labels)
+    >>> # Assume logits of shape (B, T, V) and labels of shape (B, T) are given
+    >>> student_logits = torch.randn(B, T, V, device="cuda", requires_grad=True)
+    >>> teacher_logits = torch.randn(B, T, V, device="cuda")
+    >>> labels = torch.randint(0, V, (B, T), device="cuda")
+    >>> # Shift so that tokens < n predict n, then flatten tokens
+    >>> shift_student_logprobs = student_logits[:, :-1, :].log_softmax(dim=-1).reshape(-1, V)
+    >>> shift_teacher_logprobs = teacher_logits[:, :-1, :].log_softmax(dim=-1).reshape(-1, V)
+    >>> shift_labels = labels[:, 1:].reshape(-1)
+    >>> loss = jsd(shift_student_logprobs, shift_teacher_logprobs, shift_labels)
+    >>> loss.backward()
 
     ```
     """
