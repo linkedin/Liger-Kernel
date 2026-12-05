@@ -500,3 +500,125 @@ def test_kto_rewards_sum_with_chunk_size(chunk_size):
     # chosen_rewards_sum and rejected_rewards_sum
     assert_verbose_allclose(aux[4], aux_ref[4], atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(aux[5], aux_ref[5], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "kl_kind, chunk_size, dtype, average_log_prob, train_weight",
+    [
+        ("per_example", 1, torch.float32, False, True),
+        ("per_example", 2, torch.float32, False, True),
+        ("per_example", 5, torch.float32, False, True),
+        ("per_example", 2, torch.bfloat16, False, True),
+        ("per_example", 2, torch.float32, True, True),
+        ("per_example", 2, torch.float32, False, False),
+        ("scalar", 2, torch.float32, False, True),
+        ("singleton", 2, torch.float32, False, True),
+        ("python_scalar", 2, torch.float32, False, True),
+        ("none", 2, torch.float32, False, True),
+    ],
+)
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("use_ref_model", [False, True], ids=["policy_only", "reference"])
+def test_kto_kl_chunking(kl_kind, chunk_size, dtype, average_log_prob, train_weight, compiled, use_ref_model):
+    B, T, H, V = 5, 7, 8, 13
+    beta = 0.2
+    x = torch.randn(B, T, H, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(V, H, device=device, dtype=dtype, requires_grad=train_weight)
+    bias = torch.randn(V, device=device, dtype=dtype, requires_grad=train_weight)
+    target = torch.randint(V, (B, T), device=device)
+    target[0, 0] = -100
+    target[3, :2] = -100
+    preference_labels = torch.tensor([True, False, True, False, True], device=device)
+    ref_input = torch.randn_like(x) if use_ref_model else None
+    ref_weight = torch.randn_like(weight) if use_ref_model else None
+    ref_bias = torch.randn_like(bias) if use_ref_model else None
+
+    kl = {
+        "per_example": torch.linspace(0.1, 0.9, B, device=device),
+        "scalar": torch.tensor(0.3, device=device),
+        "singleton": torch.tensor([0.3], device=device),
+        "python_scalar": 0.3,
+        "none": None,
+    }[kl_kind]
+    x_ref = x.detach().clone().requires_grad_(True)
+    weight_ref = weight.detach().clone().requires_grad_(train_weight)
+    bias_ref = bias.detach().clone().requires_grad_(train_weight)
+
+    def sequence_logps(input_, weight_, bias_):
+        logits = input_ @ weight_.t() + bias_
+        logps = F.log_softmax(logits.float(), dim=-1)
+        mask = target != -100
+        labels = target.masked_fill(~mask, 0)
+        summed_logps = (logps.gather(-1, labels.unsqueeze(-1)).squeeze(-1) * mask).sum(-1)
+        return summed_logps / mask.sum(-1) if average_log_prob else summed_logps
+
+    logratios = sequence_logps(x_ref, weight_ref, bias_ref)
+    if use_ref_model:
+        logratios = logratios - sequence_logps(ref_input, ref_weight, ref_bias)
+    centered_logratios = logratios if kl is None else logratios - kl
+    multiplier = torch.where(preference_labels, 1, -1)
+    loss_ref = (1 - torch.sigmoid(beta * centered_logratios * multiplier)).mean()
+    rewards_ref = beta * logratios.detach()
+    loss_ref.backward()
+
+    loss, aux = LigerFusedLinearKTOLoss(
+        beta=beta,
+        compiled=compiled,
+        use_ref_model=use_ref_model,
+        average_log_prob=average_log_prob,
+        chunk_size=chunk_size,
+    )(
+        x,
+        weight,
+        target,
+        bias=bias,
+        preference_labels=preference_labels,
+        ref_input=ref_input,
+        ref_weight=ref_weight,
+        ref_bias=ref_bias,
+        kl=kl,
+    )
+    loss.backward()
+
+    torch.testing.assert_close(loss, loss_ref, atol=1e-6, rtol=1e-5)
+    grads = [(x.grad, x_ref.grad)]
+    if train_weight:
+        grads.extend([(weight.grad, weight_ref.grad), (bias.grad, bias_ref.grad)])
+    else:
+        assert weight.grad is None
+        assert bias.grad is None
+    for actual, expected in grads:
+        atol, rtol = (1e-3, 5e-2) if dtype == torch.bfloat16 else (1e-6, 1e-4)
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    torch.testing.assert_close(aux[4], rewards_ref[preference_labels].sum(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(aux[5], rewards_ref[~preference_labels].sum(), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_kto_kl_chunking_without_grad(compiled):
+    B, T, H, V = 5, 7, 8, 13
+    x = torch.randn(B, T, H, device=device)
+    weight = torch.randn(V, H, device=device)
+    target = torch.randint(V, (B, T), device=device)
+    preference_labels = torch.tensor([True, False, True, False, True], device=device)
+    kl = torch.linspace(0.1, 0.9, B, device=device)
+
+    loss_ref, _ = LigerFusedLinearKTOLoss(compiled=compiled, chunk_size=B)(
+        x, weight, target, preference_labels=preference_labels, kl=kl
+    )
+    loss, _ = LigerFusedLinearKTOLoss(compiled=compiled, chunk_size=2)(
+        x, weight, target, preference_labels=preference_labels, kl=kl
+    )
+    torch.testing.assert_close(loss, loss_ref, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("kl_shape", [(2,), (5, 1)])
+def test_kto_rejects_misaligned_kl(kl_shape):
+    x = torch.randn(5, 7, 8, device=device)
+    weight = torch.randn(13, 8, device=device)
+    target = torch.randint(13, (5, 7), device=device)
+    preference_labels = torch.tensor([True, False, True, False, True], device=device)
+    kl = torch.zeros(kl_shape, device=device)
+
+    with pytest.raises(ValueError, match="kl must be a scalar"):
+        LigerFusedLinearKTOLoss(compiled=False)(x, weight, target, preference_labels=preference_labels, kl=kl)
