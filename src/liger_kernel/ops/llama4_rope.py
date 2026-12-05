@@ -21,6 +21,8 @@ def _llama4_rope_kernel(
     q_ptr,
     k_ptr,
     freqs_complex_ptr,
+    q_batch_stride,
+    k_batch_stride,
     q_row_stride,
     k_row_stride,
     q_head_stride,
@@ -49,10 +51,12 @@ def _llama4_rope_kernel(
     if batch_idx >= batch_size or seq_idx >= seq_len:
         return
 
-    # Base pointers for this (batch, seq) position
-    base_offset = batch_idx * seq_len + seq_idx
-    q_base = q_ptr + base_offset * q_row_stride
-    k_base = k_ptr + base_offset * k_row_stride
+    # Base pointers for this (batch, seq) position.
+    # Use explicit batch and sequence strides: when seq_len == 1, PyTorch reports
+    # is_contiguous() == True even if stride(1) != head_dim * n_heads, so
+    # (batch_idx * seq_len + seq_idx) * stride(1) would index out of bounds.
+    q_base = q_ptr + batch_idx * q_batch_stride + seq_idx * q_row_stride
+    k_base = k_ptr + batch_idx * k_batch_stride + seq_idx * k_row_stride
     freq_base = seq_idx * freqs_row_stride
 
     # Tiling over dim/2
@@ -138,6 +142,8 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: floa
         q,
         k,
         freqs_cis,
+        q.stride(0),
+        k.stride(0),
         q.stride(1),
         k.stride(1),
         q.stride(2),

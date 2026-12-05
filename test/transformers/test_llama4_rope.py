@@ -219,3 +219,32 @@ def test_row_offset_does_not_wrap_int32(bsz, seq_len, num_q_heads, num_kv_heads,
     ref_q, ref_k = apply_rotary_emb(q_last, k_last, freqs_cis[:, -1:])
     assert torch.allclose(q_out[:, -1:].float(), ref_q, atol=1e-1, rtol=1e-5)
     assert torch.allclose(k_out[:, -1:].float(), ref_k, atol=1e-1, rtol=1e-5)
+
+
+def test_llama4_rope_seqlen_1_fused_qkv_stride():
+    """Regression: seq_len==1 views with non-canonical stride(1) (still is_contiguous()==True)
+    must not read/write past q/k into adjacent sibling storage (e.g. V in fused QKV)."""
+    torch.manual_seed(0)
+    bsz, n_heads, head_dim = 2, 4, 64
+    qkv = torch.randn(3, bsz, n_heads, head_dim, device=device, dtype=torch.bfloat16)
+    q_chunk, k_chunk, v_chunk = qkv.chunk(3, dim=0)
+    v_orig = v_chunk.clone()
+
+    # Shape (bsz, 1, n_heads, head_dim), stride (H*D, bsz*H*D, D, 1); is_contiguous() is True.
+    q_view = q_chunk.transpose(0, 1)
+    k_view = k_chunk.transpose(0, 1)
+    assert q_view.is_contiguous() and k_view.is_contiguous()
+
+    q_ref_in = q_view.clone(memory_format=torch.contiguous_format)
+    k_ref_in = k_view.clone(memory_format=torch.contiguous_format)
+    freqs_cis = torch.polar(
+        torch.ones(1, head_dim // 2, device=device, dtype=torch.float32),
+        torch.randn(1, head_dim // 2, device=device, dtype=torch.float32),
+    )
+
+    ref_q, ref_k = apply_rotary_emb(q_ref_in.float(), k_ref_in.float(), freqs_cis)
+    out_q, out_k = LigerLlama4RopeFunction.apply(q_view, k_view, freqs_cis)
+
+    assert torch.equal(v_chunk, v_orig), "Adjacent V slice in fused QKV must not be mutated"
+    assert torch.allclose(out_q.float(), ref_q, atol=1e-1, rtol=1e-5)
+    assert torch.allclose(out_k.float(), ref_k, atol=1e-1, rtol=1e-5)
