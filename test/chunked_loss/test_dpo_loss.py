@@ -29,6 +29,7 @@ class HFDPOLoss(HFAlignmentLoss):
         beta: float = 0.1,
         use_ref_model: bool = True,
         compute_nll_loss: bool = False,
+        label_smoothing: float = 0.0,
     ):
         super().__init__(
             beta=beta,
@@ -36,6 +37,7 @@ class HFDPOLoss(HFAlignmentLoss):
             use_ref_model=use_ref_model,
             compute_nll_loss=compute_nll_loss,
         )
+        self.label_smoothing = label_smoothing
 
     def alignment_loss(
         self,
@@ -60,7 +62,9 @@ class HFDPOLoss(HFAlignmentLoss):
         rejected_rewards = self.beta * rejected_logratios
 
         logits_diff = self.beta * (chosen_logratios - rejected_logratios)
-        losses = -F.logsigmoid(logits_diff)
+        losses = (
+            -F.logsigmoid(logits_diff) * (1 - self.label_smoothing) - F.logsigmoid(-logits_diff) * self.label_smoothing
+        )
         return losses, chosen_rewards, rejected_rewards
 
 
@@ -1172,6 +1176,7 @@ def test_correctness_functional_apo_loss_types(
 @pytest.mark.parametrize(
     "loss_type, hf_loss_cls, hf_kwargs, liger_kwargs",
     [
+        ("sigmoid", HFDPOLoss, {"label_smoothing": 0.1}, {"label_smoothing": 0.1}),
         ("hinge", HFHingeLoss, {}, {}),
         ("bco_pair", HFBCOPAIRLoss, {}, {}),
         ("robust", HFRobustLoss, {"label_smoothing": 0.1}, {"label_smoothing": 0.1}),
