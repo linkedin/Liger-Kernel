@@ -8,6 +8,7 @@ import pytest
 TILELANG_PREFIX = "liger_kernel.ops.tilelang.ascend."
 TRANSFORMER_MODULES = {
     "LigerCrossEntropyFunction": "liger_kernel.transformers.cross_entropy",
+    "LigerFusedLinearCrossEntropyFunction": "liger_kernel.transformers.fused_linear_cross_entropy",
     "LigerRMSNormFunction": "liger_kernel.transformers.rms_norm",
     "LigerSiLUMulFunction": "liger_kernel.transformers.swiglu",
 }
@@ -46,7 +47,7 @@ def test_tilelang_functional_registration():
 
     from liger_kernel.backends.dispatch import resolve_impl
 
-    for op in ("swiglu", "rms_norm", "rope", "cross_entropy"):
+    for op in ("swiglu", "rms_norm", "rope", "cross_entropy", "fused_linear_cross_entropy"):
         impl = resolve_impl(op, requested="ascend-tilelang")
         assert impl.impl_name == "ascend-tilelang"
         assert impl.forward.__module__ == TILELANG_PREFIX + op
