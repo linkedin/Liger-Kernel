@@ -56,14 +56,14 @@ def silu(x):
 
 @triton.jit
 def _swiglu_forward_kernel(
-    a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
+    a_ptr, b_ptr, c_ptr, stride_a, stride_b, stride_c, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
 ):
     program_id = tl.program_id(0).to(tl.int64)
 
     # locate start index
-    a_ptr += program_id * stride
-    b_ptr += program_id * stride
-    c_ptr += program_id * stride
+    a_ptr += program_id * stride_a
+    b_ptr += program_id * stride_b
+    c_ptr += program_id * stride_c
 
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
@@ -77,14 +77,14 @@ def _swiglu_forward_kernel(
 
 @triton.jit
 def _swiglu_backward_kernel(
-    dc_ptr, a_ptr, b_ptr, stride, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
+    dc_ptr, a_ptr, b_ptr, stride_dc, stride_a, stride_b, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
 ):
     program_id = tl.program_id(0).to(tl.int64)
 
     # locate start index
-    dc_ptr += program_id * stride
-    a_ptr += program_id * stride
-    b_ptr += program_id * stride
+    dc_ptr += program_id * stride_dc
+    a_ptr += program_id * stride_a
+    b_ptr += program_id * stride_b
 
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
@@ -106,15 +106,17 @@ def _swiglu_backward_kernel(
 
 
 @triton.jit
-def _swiglu_forward_kernel_tiled(a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr):
+def _swiglu_forward_kernel_tiled(
+    a_ptr, b_ptr, c_ptr, stride_a, stride_b, stride_c, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr
+):
     # Blackwell path: 2D grid -- axis 0 selects the row, axis 1 the column tile.
     program_id = tl.program_id(0).to(tl.int64)
     col_tile = tl.program_id(1)
 
     # locate start index (row base; column offset added below)
-    a_ptr += program_id * stride
-    b_ptr += program_id * stride
-    c_ptr += program_id * stride
+    a_ptr += program_id * stride_a
+    b_ptr += program_id * stride_b
+    c_ptr += program_id * stride_c
 
     col_offsets = col_tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
@@ -127,15 +129,17 @@ def _swiglu_forward_kernel_tiled(a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n
 
 
 @triton.jit
-def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr):
+def _swiglu_backward_kernel_tiled(
+    dc_ptr, a_ptr, b_ptr, stride_dc, stride_a, stride_b, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr
+):
     # Blackwell path: 2D grid -- axis 0 selects the row, axis 1 the column tile.
     program_id = tl.program_id(0).to(tl.int64)
     col_tile = tl.program_id(1)
 
     # locate start index (row base; column offset added below)
-    dc_ptr += program_id * stride
-    a_ptr += program_id * stride
-    b_ptr += program_id * stride
+    dc_ptr += program_id * stride_dc
+    a_ptr += program_id * stride_a
+    b_ptr += program_id * stride_b
 
     col_offsets = col_tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
@@ -157,11 +161,14 @@ def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier,
 
 
 def swiglu_forward(a, b, gate_multiplier: float = 1.0):
+    """Run SwiGLU on tensors viewable as rows with contiguous columns."""
     ori_shape = a.shape
 
     n_cols = ori_shape[-1]
     a = a.view(-1, n_cols)
     b = b.view(-1, n_cols)
+    if n_cols > 1 and (a.stride(-1) != 1 or b.stride(-1) != 1):
+        raise ValueError("SwiGLU forward requires contiguous columns in a and b")
     c = torch.empty_like(a)
     n_rows = a.shape[0]
 
@@ -174,6 +181,8 @@ def swiglu_forward(a, b, gate_multiplier: float = 1.0):
                 a,
                 b,
                 c,
+                a.stride(-2),
+                b.stride(-2),
                 c.stride(-2),
                 float(gate_multiplier),
                 n_cols,
@@ -189,6 +198,8 @@ def swiglu_forward(a, b, gate_multiplier: float = 1.0):
             a,
             b,
             c,
+            a.stride(-2),
+            b.stride(-2),
             c.stride(-2),
             float(gate_multiplier),
             n_cols=n_cols,
@@ -199,10 +210,18 @@ def swiglu_forward(a, b, gate_multiplier: float = 1.0):
 
 
 def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
+    """Write gradients into the non-overlapping activation views a and b."""
     ori_shape = dc.shape
     n_cols = ori_shape[-1]
     dc = dc.view(-1, n_cols)
     n_rows = dc.shape[0]
+    if a.ndim != 2 or b.ndim != 2:
+        a = a.view(-1, n_cols)
+        b = b.view(-1, n_cols)
+    if n_cols > 1 and (a.stride(-1) != 1 or b.stride(-1) != 1 or dc.stride(-1) != 1):
+        raise ValueError("SwiGLU backward requires contiguous columns in a, b, and dc")
+    if n_rows > 1 and (a.stride(-2) < n_cols or b.stride(-2) < n_cols):
+        raise ValueError("SwiGLU backward requires non-overlapping rows in a and b")
 
     if _should_tile(n_cols):
         # Blackwell (B200), wide rows: column-tiled 2D grid for higher SM occupancy.
@@ -214,6 +233,8 @@ def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
                 a,
                 b,
                 dc.stride(-2),
+                a.stride(-2),
+                b.stride(-2),
                 float(gate_multiplier),
                 n_cols,
                 BLOCK_SIZE=BLOCK_SIZE,
@@ -229,6 +250,8 @@ def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
             a,
             b,
             dc.stride(-2),
+            a.stride(-2),
+            b.stride(-2),
             float(gate_multiplier),
             n_cols=n_cols,
             BLOCK_SIZE=BLOCK_SIZE,
