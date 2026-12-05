@@ -840,3 +840,56 @@ def test_triton_silumul_cuda_graph(shape, dtype):
 
     max_abs_diff = (graph_out.float() - eager_out.float()).abs().max().item()
     assert max_abs_diff == 0.0, f"graph vs eager mismatch: max_abs_diff={max_abs_diff}"
+
+
+# Regression tests for https://github.com/linkedin/Liger-Kernel/issues/1706:
+# backward must not overwrite the saved inputs a and b unless in_place=True is requested.
+def _swiglu_ref(a, b):
+    return torch.nn.functional.silu(a) * b
+
+
+def test_silumul_backward_does_not_clobber_inputs():
+    a = torch.randn(64, 256, device=device, requires_grad=True)
+    b = torch.randn(64, 256, device=device, requires_grad=True)
+    a0, b0 = a.detach().clone(), b.detach().clone()
+    LigerSiLUMulFunction.apply(a, b).sum().backward()
+    assert torch.equal(a.detach(), a0)
+    assert torch.equal(b.detach(), b0)
+
+
+def test_silumul_backward_multi_consumer_graph():
+    a = torch.randn(64, 256, device=device, requires_grad=True)
+    b = torch.randn(64, 256, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    # a**2 is built first, so autograd runs its backward after this op's backward;
+    # it then reads a, which the old in-place kernel had already overwritten.
+    ((a**2).sum() + LigerSiLUMulFunction.apply(a, b).sum()).backward()
+    ((a_ref**2).sum() + _swiglu_ref(a_ref, b_ref).sum()).backward()
+
+    torch.testing.assert_close(a.grad, a_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_silumul_backward_self_aliased_inputs():
+    x = torch.randn(64, 256, device=device, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    LigerSiLUMulFunction.apply(x, x).sum().backward()
+    _swiglu_ref(x_ref, x_ref).sum().backward()
+
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_silumul_backward_in_place_opt_in():
+    a = torch.randn(64, 256, device=device, requires_grad=True)
+    b = torch.randn(64, 256, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    LigerSiLUMulFunction.apply(a, b, 1.0, 1.0, True).sum().backward()
+    _swiglu_ref(a_ref, b_ref).sum().backward()
+
+    torch.testing.assert_close(a.grad, a_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
