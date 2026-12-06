@@ -168,6 +168,7 @@ def _jsd_kernel(
     ignore_index: tl.constexpr,
     MODE: tl.constexpr,  # 0: forward KL(p || q), 1: reverse KL(q || p), 2: generalized JSD
     HAS_LABEL: tl.constexpr,
+    COMPUTE_GRADS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # p = softmax(teacher), q = softmax(student). Everything is computed from the logit gap log(q / p) instead of
@@ -179,10 +180,12 @@ def _jsd_kernel(
 
     if HAS_LABEL:
         if tl.load(label_ptr + row) == ignore_index:
-            for start in range(0, n_cols, BLOCK_SIZE):
-                offsets = start + tl.arange(0, BLOCK_SIZE)
-                tl.store(s_ptr + offsets, 0.0, mask=offsets < n_cols)
-            tl.store(loss_ptr + row, 0.0)
+            if COMPUTE_GRADS:
+                for start in range(0, n_cols, BLOCK_SIZE):
+                    offsets = start + tl.arange(0, BLOCK_SIZE)
+                    tl.store(s_ptr + offsets, 0.0, mask=offsets < n_cols)
+            if loss_ptr is not None:
+                tl.store(loss_ptr + row, 0.0)
             return
 
     s_m = float("-inf")
@@ -253,7 +256,10 @@ def _jsd_kernel(
                 loss += tl.exp(log_beta) * tl.sum(tl.where(mask & (p > 0.0), p * log_p_m, 0.0), axis=0)
             centered_mean += tl.sum(tl.where(has_q, q * (h - anchor), 0.0), axis=0)
     scale = 1.0 / n_non_ignore
-    tl.store(loss_ptr + row, loss * scale)
+    if loss_ptr is not None:
+        tl.store(loss_ptr + row, loss * scale)
+    if not COMPUTE_GRADS:
+        return
 
     u_sum = 0.0
     for start in range(0, n_cols, BLOCK_SIZE):
@@ -283,6 +289,10 @@ def _jsd_kernel(
             tl.store(s_ptr + offsets, (u - (u + p) * u_sum) * scale, mask=mask)
 
 
+def _count_valid_tokens(num_tokens, labels, ignore_index):
+    return (labels != ignore_index).sum().item() if labels is not None else num_tokens
+
+
 def fused_linear_jsd_forward(
     student_input,
     student_weight,
@@ -294,6 +304,11 @@ def fused_linear_jsd_forward(
     has_label,
     temperature,
     accum_dtype=None,
+    *,
+    compute_gradients=True,
+    grad_output=None,
+    weight_requires_grad=None,
+    n_non_ignore=None,
 ):
     device = student_input.device
     dtype = student_input.dtype
@@ -327,23 +342,20 @@ def fused_linear_jsd_forward(
     chunk_size = min(chunk_size, BT)
     num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
 
-    if accum_dtype is None:
-        grad_weight = torch.zeros_like(student_weight, device=device) if student_weight.requires_grad else None
-    else:
-        grad_weight = (
-            torch.zeros_like(student_weight, dtype=accum_dtype, device=device) if student_weight.requires_grad else None
-        )
-    grad_input = torch.zeros_like(student_input)
+    if weight_requires_grad is None:
+        weight_requires_grad = student_weight.requires_grad
+    grad_weight = None
+    if compute_gradients and weight_requires_grad:
+        grad_weight = torch.zeros_like(student_weight, dtype=accum_dtype, device=device)
+    grad_input = torch.zeros_like(student_input) if compute_gradients else None
     # Optimization #1: scalar loss accumulator instead of a full (BT, V) fp32
     # buffer. At BT=4096 V=128256 that buffer is 2.1 GB; allocate a
     # (chunk_size, V) fp32 buffer per iteration and fold each chunk's sum into
     # a scalar. Matches the memory pattern in TileGym's reference.
-    total_loss = torch.zeros((), dtype=torch.float32, device=device)
+    total_loss = torch.zeros((), dtype=torch.float32, device=device) if grad_output is None else None
 
-    if has_label:
-        n_non_ignore = (shift_labels != ignore_index).sum().item()
-    else:
-        n_non_ignore = BT
+    if n_non_ignore is None:
+        n_non_ignore = _count_valid_tokens(BT, shift_labels if has_label else None, ignore_index)
 
     mode = 0 if jsd_beta == 0.0 else 1 if jsd_beta == 1.0 else 2
     log_beta = math.log(jsd_beta) if mode == 2 else 0.0
@@ -368,14 +380,14 @@ def fused_linear_jsd_forward(
         student_logits_chunk = student_logits_chunk / temperature
         teacher_logits_chunk = teacher_logits_chunk / temperature
         n_rows = end_idx - start_idx
-        loss_chunk = torch.empty(n_rows, dtype=torch.float32, device=device)
+        loss_chunk = torch.empty(n_rows, dtype=torch.float32, device=device) if total_loss is not None else None
         _jsd_kernel[(n_rows,)](
             student_logits_chunk,
             teacher_logits_chunk,
             student_logits_chunk.stride(0),
             teacher_logits_chunk.stride(0),
             loss_chunk,
-            shift_labels[start_idx:end_idx] if has_label else loss_chunk,
+            shift_labels[start_idx:end_idx] if has_label else None,
             n_non_ignore,
             V,
             log_beta,
@@ -383,11 +395,18 @@ def fused_linear_jsd_forward(
             ignore_index=ignore_index,
             MODE=mode,
             HAS_LABEL=has_label,
+            COMPUTE_GRADS=compute_gradients,
             BLOCK_SIZE=min(_JSD_BLOCK_SIZE, triton.next_power_of_2(V)),
             num_warps=16 if not is_hip() else 8,
         )
-        total_loss = total_loss + loss_chunk.sum()
+        if loss_chunk is not None:
+            total_loss = total_loss + loss_chunk.sum()
+        if not compute_gradients:
+            continue
+
         student_logits_chunk = student_logits_chunk / temperature
+        if grad_output is not None:
+            student_logits_chunk.mul_(grad_output)
         # now we traverse back to grad w.r.t. input to `lm_head` and grad
         # w.r.t. `lm_head` which should be computed in original dtype
         student_logits_chunk = student_logits_chunk.to(dtype)
@@ -471,8 +490,8 @@ class LigerFusedLinearJSDFunction(torch.autograd.Function):
     Fusing the last linear layer with generalized JSD
 
     Handle the forward and backward pass of the final linear layer via JSD by avoiding
-    the materialization of the large logits tensor. Since JSD is the last layer, we can
-    compute the gradient at the forward pass.
+    the materialization of the large logits tensor. Gradients are usually computed in forward.
+    FP16 paths recompute logits in backward to apply the upstream scale before rounding gradients.
     """
 
     @staticmethod
@@ -515,6 +534,22 @@ class LigerFusedLinearJSDFunction(torch.autograd.Function):
             shift_labels = shift_labels.contiguous()
             has_label = True
 
+        ctx.defer_grads = False
+        if student_input.is_cuda and not is_hip():
+            autocast_dtype = None
+            if torch.is_autocast_enabled():
+                autocast_dtype = (
+                    torch.get_autocast_dtype("cuda")
+                    if _TORCH_VERSION >= Version("2.4.0")
+                    else torch.get_autocast_gpu_dtype()
+                )
+            # FP16 logits gradients can underflow before GradScaler's scale reaches backward.
+            ctx.defer_grads = (
+                (autocast_dtype == torch.float16 and student_input.dtype != torch.float64)
+                or student_input.dtype == torch.float16
+                or (ctx.needs_input_grad[1] and student_weight.dtype == torch.float16)
+            )
+        n_non_ignore = _count_valid_tokens(student_input.shape[0], shift_labels, ignore_index)
         loss, grad_input, grad_weight = fused_linear_jsd_forward(
             student_input,
             student_weight,
@@ -526,17 +561,36 @@ class LigerFusedLinearJSDFunction(torch.autograd.Function):
             has_label,
             temperature,
             accum_dtype,
+            compute_gradients=not ctx.defer_grads,
+            n_non_ignore=n_non_ignore,
         )
-        # downcast to dtype and store for backward
-        ctx.save_for_backward(
-            grad_input.detach(),
-            grad_weight.detach() if grad_weight is not None else None,
-        )
+        if ctx.defer_grads:
+            if not torch.is_inference_mode_enabled():
+                ctx.jsd_args = (jsd_beta, ignore_index, has_label, temperature, accum_dtype)
+                ctx.n_non_ignore = n_non_ignore
+                # Teacher outputs can come from inference_mode and cannot be saved as-is.
+                ctx.save_for_backward(
+                    *(
+                        tensor.clone() if tensor is not None and tensor.is_inference() else tensor
+                        for tensor in (student_input, student_weight, teacher_input, teacher_weight, shift_labels)
+                    )
+                )
+        else:
+            ctx.save_for_backward(grad_input.detach(), grad_weight.detach() if grad_weight is not None else None)
         return loss
 
     @staticmethod
     @amp_custom_bwd
     def backward(ctx, grad_output):
-        (grad_input, grad_weight) = ctx.saved_tensors
-        grad_input, grad_weight = fused_linear_jsd_backward(grad_output, grad_input, grad_weight)
+        if ctx.defer_grads:
+            with torch.no_grad():
+                _, grad_input, grad_weight = fused_linear_jsd_forward(
+                    *ctx.saved_tensors,
+                    *ctx.jsd_args,
+                    grad_output=grad_output,
+                    weight_requires_grad=ctx.needs_input_grad[1],
+                    n_non_ignore=ctx.n_non_ignore,
+                )
+        else:
+            grad_input, grad_weight = fused_linear_jsd_backward(grad_output, *ctx.saved_tensors)
         return (grad_input, grad_weight, None, None, None, None, None, None, None, None, None)
