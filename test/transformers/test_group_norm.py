@@ -157,9 +157,7 @@ def test_liger_group_norm_low_precision_backward(shape, num_groups, offset, upst
     ref_output = torch.nn.functional.group_norm(ref_x, num_groups, ref_weight, ref_bias, eps=1e-6)
     ref_output.backward(grad_output.float())
 
-    assert torch.isfinite(liger_x.grad).all()
-    assert torch.allclose(liger_x.grad.float(), ref_x.grad, atol=atol, rtol=rtol)
-    assert torch.allclose(liger_gn.weight.grad.float(), ref_weight.grad, atol=atol, rtol=rtol)
-    # the bias gradient is the plain sum of dY; it stays comparable only where the dtype can represent it
-    representable = ref_bias.grad.abs() <= torch.finfo(dtype).max
-    assert torch.allclose(liger_gn.bias.grad.float()[representable], ref_bias.grad[representable], atol=atol, rtol=rtol)
+    torch.testing.assert_close(liger_x.grad.float(), ref_x.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(liger_gn.weight.grad.float(), ref_weight.grad, atol=atol, rtol=rtol)
+    # the bias gradient is the plain sum of dY, so it is inf where that sum exceeds the dtype's max
+    torch.testing.assert_close(liger_gn.bias.grad, ref_bias.grad.to(dtype), atol=atol, rtol=rtol)
