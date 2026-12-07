@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -154,6 +156,9 @@ class TorchLMHeadGRPO(torch.nn.Module):
                 lambda_neg=vespo_lambda_neg,
             )
             per_token_loss = -phi_seq * expanded_advantages * per_token_logps
+            if vllm_is_ratio is not None and vllm_is_ratio.shape[-1] != 1:
+                # TRL's vespo_mask: tokens dropped by vLLM token_mask correction (ratio 0) carry no loss
+                per_token_loss = per_token_loss * (vllm_is_ratio > 0)
             is_lower_clipped = torch.zeros_like(coef_1, dtype=torch.bool)
             is_upper_clipped = torch.zeros_like(coef_1, dtype=torch.bool)
         elif loss_type == "cispo":
@@ -803,6 +808,67 @@ def test_correctness_with_vllm_is_ratio(loss_type, beta):
     loss3.backward()
     loss4.backward()
     assert_verbose_allclose(input3.grad, input4.grad, atol=1e-5, rtol=1e-5)
+
+
+def _trl_vespo_loss(per_token_logps, old_per_token_logps, attention_mask, advantages, importance_sampling_ratio):
+    """VESPO loss as written in TRL's GRPOTrainer._compute_loss / get_gamma_weights (dapo-style normalizer)."""
+    lower_clamp = math.log(1e-8)
+    vespo_mask = attention_mask * (importance_sampling_ratio > 0)
+    log_ratio = per_token_logps - old_per_token_logps
+    seq_log_ratio = (torch.clamp(log_ratio, -20.0, 20.0) * vespo_mask).sum(-1, keepdim=True)
+    log_is_ratio = torch.clamp(torch.log(importance_sampling_ratio), lower_clamp, 20.0)
+    seq_log_ratio = seq_log_ratio + (log_is_ratio * vespo_mask).sum(-1, keepdim=True)
+    log_w = torch.clamp(seq_log_ratio, lower_clamp, 20.0)
+    adv = advantages.unsqueeze(1)
+    k = torch.where(adv >= 0, 2.0, 3.0)
+    lam = torch.where(adv >= 0, 3.0, 2.0)
+    phi = torch.exp(lam + k * log_w - lam * torch.exp(log_w)).detach()
+    per_token_loss = -phi * adv * per_token_logps * vespo_mask
+    return (per_token_loss * attention_mask).sum() / attention_mask.sum().clamp(min=1.0)
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_vespo_token_level_is_ratio_respects_mask(dropped):
+    """A token-level vllm_is_ratio only counts on valid tokens, and a token zeroed by vLLM token_mask
+    correction is dropped from the VESPO weight and loss instead of collapsing its whole sequence."""
+    torch.compiler.reset()
+    B, T, H, V = 3, 8, 16, 32
+    _input = torch.randn(B, T, H, device=device)
+    weight = torch.randn(V, H, device=device)
+    selected_token_ids = torch.randint(0, V, (B, T), device=device)
+    attention_mask = torch.ones(B, T, device=device)
+    attention_mask[1, 5:] = 0
+    advantages = torch.tensor([1.0, -0.5, 0.7], device=device)
+    is_ratio = torch.rand(B, T, device=device) * 0.2 + 0.9
+    # padding of sequence 1 carries a ratio far from 1 (e.g. computed without masking or set to 0)
+    is_ratio[1, 5:] = 0.0
+    if dropped:
+        # vLLM token_mask correction rejected one token of sequence 0
+        is_ratio[0, 3] = 0.0
+
+    input1 = _input.detach().clone().requires_grad_(True)
+    loss_fn = LigerFusedLinearGRPOLoss(beta=0.0, loss_type="vespo", use_ref_model=False, compiled=False, chunk_size=B)
+    loss, _ = loss_fn(
+        input1,
+        weight,
+        selected_token_ids,
+        attention_mask,
+        advantages,
+        vllm_is_ratio=is_ratio,
+    )
+    loss.backward()
+
+    input2 = _input.detach().clone().requires_grad_(True)
+    per_token_logps = F.log_softmax((input2 @ weight.t()).float(), dim=-1)
+    per_token_logps = per_token_logps.gather(-1, selected_token_ids.unsqueeze(-1)).squeeze(-1)
+    # on-policy step: old log-probs are the detached current ones
+    ref_loss = _trl_vespo_loss(per_token_logps, per_token_logps.detach(), attention_mask, advantages, is_ratio)
+    ref_loss.backward()
+
+    assert_verbose_allclose(loss, ref_loss, atol=1e-5, rtol=1e-4)
+    assert_verbose_allclose(input1.grad, input2.grad, atol=1e-5, rtol=1e-4)
+    # every sequence keeps a policy gradient
+    assert (input1.grad.flatten(1).norm(dim=-1) > 1e-3).all()
 
 
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo", "vespo"])
