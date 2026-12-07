@@ -70,11 +70,11 @@ def _log_mass(
         if HAS_LOW:
             lo = log_q + LOG_LOW
         else:
-            lo = log_q - float("inf")
+            lo = float("-inf")
         if HAS_HIGH:
             hi = log_q + LOG_HIGH
         else:
-            hi = log_q + float("inf")
+            hi = float("inf")
         if PPO:
             in_band = tl.where(positive, log_p <= hi, (log_p >= lo) & (log_p <= log_q + _LOG_DUAL_CLIP))
         else:
