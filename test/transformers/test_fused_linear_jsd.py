@@ -616,3 +616,28 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+def test_torch_compile_matches_eager(beta):
+    """Inductor passes the Python-float scalars as fp64. Before they were cast to fp32 in the kernel,
+    the generalized-JSD path (0 < beta < 1) failed to compile: the fp32 loss accumulator was
+    promoted to fp64 inside its loop."""
+    torch._dynamo.reset()
+    set_seed(0)
+    BT, H, V = 64, 64, 512
+    teacher_input = torch.randn(BT, H, device=device)
+    teacher_weight = torch.randn(V, H, device=device)
+    student_weight = torch.randn(V, H, device=device)
+    x1 = torch.randn(BT, H, device=device, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+
+    def fn(x):
+        return liger_fused_linear_jsd(x, student_weight, teacher_input, teacher_weight, jsd_beta=beta, temperature=2.0)
+
+    expected = fn(x1)
+    actual = torch.compile(fn)(x2)
+    expected.backward()
+    actual.backward()
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(x2.grad, x1.grad, atol=1e-5, rtol=1e-4)
