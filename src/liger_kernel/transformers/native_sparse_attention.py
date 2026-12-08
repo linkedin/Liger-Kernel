@@ -396,33 +396,55 @@ def native_sparse_attention_kernel(
     from liger_kernel.ops.nsa_compressed_attention import nsa_compressed_attention
     from liger_kernel.ops.nsa_selected_attention import nsa_selected_attention
     from liger_kernel.ops.nsa_sliding_attention import nsa_sliding_attention
+    from liger_kernel.ops.nsa_topk_selection import nsa_topk_selection
+    from liger_kernel.ops.nsa_topk_selection import nsa_topk_supported
 
     batch, num_q_heads, seq_len, dim = q.shape
 
     num_cmp_blocks = k_cmp.shape[2]
     if num_cmp_blocks > 0:
         out_cmp = nsa_compressed_attention(q, k_cmp, v_cmp, compress_block_size, compress_stride, scale)
-        p_cmp = compressed_scores(q, k_cmp, scale, compress_block_size, compress_stride)
     else:
         out_cmp = torch.zeros_like(q)
-        p_cmp = q.new_zeros((batch, num_q_heads, seq_len, 0))
 
     num_selection_blocks = math.ceil(seq_len / selection_block_size)
-    p_slc = selection_block_scores(
-        p_cmp,
-        num_kv_heads,
-        compress_block_size,
-        compress_stride,
-        selection_block_size,
-        num_selection_blocks,
-    )
-    selected = select_blocks(
-        p_slc.detach(),
-        selection_block_size,
-        num_selected_blocks,
-        init_blocks,
-        local_blocks,
-    )
+    if nsa_topk_supported(compress_block_size, compress_stride, selection_block_size, num_selected_blocks):
+        # Fused routing: scores, GQA reduction and top-n in-kernel, never materializing
+        # the [batch, num_query_heads, seq_len, num_cmp_blocks] compression-score matrix.
+        with torch.no_grad():
+            idx = nsa_topk_selection(
+                q,
+                k_cmp,
+                scale,
+                compress_block_size,
+                compress_stride,
+                selection_block_size,
+                num_selected_blocks,
+                init_blocks,
+                local_blocks,
+            )
+        # The selected-attention kernel consumes the block indices directly.
+        selected = idx
+    else:
+        if num_cmp_blocks > 0:
+            p_cmp = compressed_scores(q, k_cmp, scale, compress_block_size, compress_stride)
+        else:
+            p_cmp = q.new_zeros((batch, num_q_heads, seq_len, 0))
+        p_slc = selection_block_scores(
+            p_cmp,
+            num_kv_heads,
+            compress_block_size,
+            compress_stride,
+            selection_block_size,
+            num_selection_blocks,
+        )
+        selected = select_blocks(
+            p_slc.detach(),
+            selection_block_size,
+            num_selected_blocks,
+            init_blocks,
+            local_blocks,
+        )
     out_slc = nsa_selected_attention(q, k, v, selected, selection_block_size, scale)
     out_win = nsa_sliding_attention(q, k, v, window_size, scale)
 

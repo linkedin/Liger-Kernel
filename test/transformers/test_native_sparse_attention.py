@@ -7,6 +7,7 @@ must reduce to ordinary causal attention.
 """
 
 import math
+import os
 
 import pytest
 import torch
@@ -539,3 +540,138 @@ def _kernel_module_cfg():
     cfg = {k: v for k, v in _KERNEL_CONFIG.items() if k != "window_size"}
     cfg["sliding_window_size"] = _KERNEL_CONFIG["window_size"]
     return cfg
+
+
+# ---------------------------------------------------------------------------
+# Fused routing kernel (scoring + GQA reduction + online top-n)
+# ---------------------------------------------------------------------------
+# Runs on an accelerator, or on CPU under TRITON_INTERPRET=1.
+_needs_triton = pytest.mark.skipif(
+    device == "cpu" and os.environ.get("TRITON_INTERPRET") != "1",
+    reason="Triton NSA kernels require an accelerator (or TRITON_INTERPRET=1)",
+)
+
+
+def _assert_same_selection(got, ref, p_slc, rel_tol):
+    """``got`` and ``ref`` pick the same blocks, up to near-ties in the importance scores.
+
+    Both must select the same number of blocks per row; where they differ, every
+    block only one side picked must score within ``rel_tol`` of the row's selection
+    threshold (so a swap can only come from a tie or a rounding-level near-tie).
+    """
+    assert torch.equal(got.sum(-1), ref.sum(-1)), "different number of selected blocks"
+    diff = got ^ ref
+    if not diff.any():
+        return
+    p = p_slc.float()
+    rows = diff.any(-1)
+    thresh = torch.where(ref, p, torch.full_like(p, float("inf"))).amin(-1, keepdim=True)
+    gap = (p - thresh).abs() / thresh.abs().clamp_min(1e-6)
+    assert bool((gap[diff] <= rel_tol).all()), f"{int(rows.sum())} rows differ beyond near-ties"
+
+
+@_needs_triton
+@pytest.mark.parametrize(
+    "dtype, rel_tol",
+    [
+        (torch.float32, 1e-4),
+        pytest.param(
+            torch.bfloat16,
+            2e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this device"),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "num_q_heads, num_kv_heads, seq_len",
+    [
+        (2, 1, 5),  # shorter than one compression block: forced blocks only
+        (4, 2, 200),  # fewer causal blocks than n for most rows
+        (8, 2, 1100),  # 18 selection blocks: two chunks, exercises the cross-chunk carry
+        (4, 4, 777),  # MHA (group 1), ragged tail
+    ],
+)
+@pytest.mark.parametrize(
+    "compress_block_size, compress_stride, selection_block_size, num_selected_blocks, init_blocks, local_blocks",
+    [
+        (32, 16, 64, 16, 1, 2),  # paper defaults
+        (32, 16, 64, 6, 1, 2),  # n not a power of two
+        (32, 8, 32, 8, 0, 1),  # l/d - 1 == l'/d - 1, no init block
+    ],
+)
+def test_fused_topk_selection_matches_reference(
+    dtype,
+    rel_tol,
+    num_q_heads,
+    num_kv_heads,
+    seq_len,
+    compress_block_size,
+    compress_stride,
+    selection_block_size,
+    num_selected_blocks,
+    init_blocks,
+    local_blocks,
+):
+    from liger_kernel.ops.nsa_topk_selection import nsa_topk_selection
+    from liger_kernel.ops.nsa_topk_selection import topk_indices_to_mask
+    from liger_kernel.transformers.native_sparse_attention import compressed_scores
+    from liger_kernel.transformers.native_sparse_attention import selection_block_scores
+
+    set_seed(7)
+    batch, dim = 2, 32
+    scale = 1.0 / math.sqrt(dim)
+    num_cmp = max(0, (seq_len - compress_block_size) // compress_stride + 1)
+    num_sel = math.ceil(seq_len / selection_block_size)
+    q = torch.randn(batch, num_q_heads, seq_len, dim, device=device, dtype=dtype)
+    k_cmp = torch.randn(batch, num_kv_heads, num_cmp, dim, device=device, dtype=dtype)
+
+    p_cmp = compressed_scores(q, k_cmp, scale, compress_block_size, compress_stride)
+    p_slc = selection_block_scores(
+        p_cmp, num_kv_heads, compress_block_size, compress_stride, selection_block_size, num_sel
+    )
+    ref = select_blocks(p_slc, selection_block_size, num_selected_blocks, init_blocks, local_blocks)
+
+    idx = nsa_topk_selection(
+        q,
+        k_cmp,
+        scale,
+        compress_block_size,
+        compress_stride,
+        selection_block_size,
+        num_selected_blocks,
+        init_blocks,
+        local_blocks,
+    )
+    assert idx.shape == (batch, num_kv_heads, seq_len, num_selected_blocks)
+    assert idx.dtype == torch.int32
+    # Valid indices come first and are unique per row; padding is -1.
+    valid = idx >= 0
+    assert bool((valid[..., :-1] | ~valid[..., 1:]).all())
+    got = topk_indices_to_mask(idx, num_sel)
+    assert torch.equal(got.sum(-1), valid.sum(-1)), "duplicate indices"
+    _assert_same_selection(got, ref, p_slc, rel_tol)
+
+
+@_needs_triton
+def test_fused_topk_selection_with_precomputed_lse():
+    """Passing the compression LSE (log2 domain) skips the LSE pass and gives the same routing."""
+    from liger_kernel.ops.nsa_topk_selection import nsa_topk_selection
+
+    set_seed(3)
+    batch, num_q_heads, num_kv_heads, seq_len, dim = 1, 4, 2, 300, 32
+    cmp_len, d, lp, n = 32, 16, 64, 8
+    scale = 1.0 / math.sqrt(dim)
+    num_cmp = (seq_len - cmp_len) // d + 1
+    q = torch.randn(batch, num_q_heads, seq_len, dim, device=device)
+    k_cmp = torch.randn(batch, num_kv_heads, num_cmp, dim, device=device)
+
+    s = torch.matmul(q, k_cmp.repeat_interleave(num_q_heads // num_kv_heads, 1).transpose(-1, -2)) * scale
+    vis = (torch.arange(num_cmp, device=device) * d + cmp_len - 1).view(1, -1) <= torch.arange(
+        seq_len, device=device
+    ).view(-1, 1)
+    lse = torch.logsumexp(s.masked_fill(~vis, float("-inf")), -1) * (1.0 / math.log(2.0))
+    lse = torch.where(vis.any(-1), lse, torch.full_like(lse, float("inf")))
+
+    a = nsa_topk_selection(q, k_cmp, scale, cmp_len, d, lp, n, 1, 2)
+    b = nsa_topk_selection(q, k_cmp, scale, cmp_len, d, lp, n, 1, 2, lse=lse)
+    assert torch.equal(a, b)
