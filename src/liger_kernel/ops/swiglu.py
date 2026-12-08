@@ -12,6 +12,7 @@ try:
 except ImportError:
     pass
 
+from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
@@ -46,12 +47,24 @@ def silu(x):
     return x * tl.sigmoid(x)
 
 
-# NOTE on `gate_multiplier.to(tl.float32)` below: scalar kernel params are
+# NOTE on `tl.cast(gate_multiplier, tl.float32)` below: scalar kernel params are
 # specialized to fp32 by eager Triton but to fp64 by Inductor when these kernels
 # are launched from inside torch.compile. An fp64 scalar silently promotes the
 # whole silu/sigmoid chain to float64, which halves throughput (108us vs 56us at
 # 8192x3072 on H100). The explicit cast is a no-op in eager and keeps the
 # compiled path identical.
+#
+# Use ``tl.cast(x, tl.float32)``, not ``x.to(tl.float32)``: torch.compile runs a
+# mutation analysis over user Triton kernels with scalar args as plain Python
+# floats, and ``float.to`` raises there. The analysis then gives up and treats
+# every tensor arg as mutated, so Inductor wraps each launch in clones and
+# copy-backs (three extra full-size passes, ~2x slower than torch.compile on
+# B300 for the shape in #1330).
+#
+# Under torch.compile the backward also writes da/db to fresh buffers instead of
+# over the saved a/b. Overwriting saved inputs forces Inductor to clone them, and
+# fails outright when they are leaf tensors that require grad. Eager keeps the
+# in-place write, which saves two activation-sized buffers.
 
 
 @triton.jit
@@ -69,7 +82,7 @@ def _swiglu_forward_kernel(
     mask = col_offsets < n_cols
 
     # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
+    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * tl.cast(gate_multiplier, tl.float32)
     b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
     c_row = silu(a_row).cast(b_row.dtype) * b_row
     tl.store(c_ptr + col_offsets, c_row, mask=mask)
@@ -77,7 +90,7 @@ def _swiglu_forward_kernel(
 
 @triton.jit
 def _swiglu_backward_kernel(
-    dc_ptr, a_ptr, b_ptr, stride, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
+    dc_ptr, a_ptr, b_ptr, da_ptr, db_ptr, stride, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
 ):
     program_id = tl.program_id(0).to(tl.int64)
 
@@ -85,13 +98,15 @@ def _swiglu_backward_kernel(
     dc_ptr += program_id * stride
     a_ptr += program_id * stride
     b_ptr += program_id * stride
+    da_ptr += program_id * stride
+    db_ptr += program_id * stride
 
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
 
     dc_row = tl.load(dc_ptr + col_offsets, mask=mask, other=0)
     # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
+    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * tl.cast(gate_multiplier, tl.float32)
     b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
 
     # recomputation to save memory. a_row already holds a * gate_multiplier.
@@ -99,10 +114,10 @@ def _swiglu_backward_kernel(
     silu_a = a_row * sig_a
     db_row = dc_row * silu_a
     # chain rule pulls an extra factor of gate_multiplier through the pre-activation scaling
-    da_row = dc_row * (silu_a * (1 - sig_a) + sig_a) * b_row * gate_multiplier.to(tl.float32)
+    da_row = dc_row * (silu_a * (1 - sig_a) + sig_a) * b_row * tl.cast(gate_multiplier, tl.float32)
 
-    tl.store(a_ptr + col_offsets, da_row, mask=mask)
-    tl.store(b_ptr + col_offsets, db_row, mask=mask)
+    tl.store(da_ptr + col_offsets, da_row, mask=mask)
+    tl.store(db_ptr + col_offsets, db_row, mask=mask)
 
 
 @triton.jit
@@ -120,14 +135,16 @@ def _swiglu_forward_kernel_tiled(a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n
     mask = col_offsets < n_cols
 
     # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
+    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * tl.cast(gate_multiplier, tl.float32)
     b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
     c_row = silu(a_row).cast(b_row.dtype) * b_row
     tl.store(c_ptr + col_offsets, c_row, mask=mask)
 
 
 @triton.jit
-def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr):
+def _swiglu_backward_kernel_tiled(
+    dc_ptr, a_ptr, b_ptr, da_ptr, db_ptr, stride, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr
+):
     # Blackwell path: 2D grid -- axis 0 selects the row, axis 1 the column tile.
     program_id = tl.program_id(0).to(tl.int64)
     col_tile = tl.program_id(1)
@@ -136,13 +153,15 @@ def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier,
     dc_ptr += program_id * stride
     a_ptr += program_id * stride
     b_ptr += program_id * stride
+    da_ptr += program_id * stride
+    db_ptr += program_id * stride
 
     col_offsets = col_tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
 
     dc_row = tl.load(dc_ptr + col_offsets, mask=mask, other=0)
     # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
+    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * tl.cast(gate_multiplier, tl.float32)
     b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
 
     # recomputation to save memory. a_row already holds a * gate_multiplier.
@@ -150,10 +169,10 @@ def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier,
     silu_a = a_row * sig_a
     db_row = dc_row * silu_a
     # chain rule pulls an extra factor of gate_multiplier through the pre-activation scaling
-    da_row = dc_row * (silu_a * (1 - sig_a) + sig_a) * b_row * gate_multiplier.to(tl.float32)
+    da_row = dc_row * (silu_a * (1 - sig_a) + sig_a) * b_row * tl.cast(gate_multiplier, tl.float32)
 
-    tl.store(a_ptr + col_offsets, da_row, mask=mask)
-    tl.store(b_ptr + col_offsets, db_row, mask=mask)
+    tl.store(da_ptr + col_offsets, da_row, mask=mask)
+    tl.store(db_ptr + col_offsets, db_row, mask=mask)
 
 
 def swiglu_forward(a, b, gate_multiplier: float = 1.0):
@@ -198,11 +217,13 @@ def swiglu_forward(a, b, gate_multiplier: float = 1.0):
     return a, b, c.view(*ori_shape)
 
 
-def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
+def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0, in_place: bool = True):
+    """Returns ``(da, db)``. With ``in_place`` (the eager default) they overwrite ``a`` and ``b`` to save memory."""
     ori_shape = dc.shape
     n_cols = ori_shape[-1]
     dc = dc.view(-1, n_cols)
     n_rows = dc.shape[0]
+    da, db = (a, b) if in_place else (torch.empty_like(a), torch.empty_like(b))
 
     if _should_tile(n_cols):
         # Blackwell (B200), wide rows: column-tiled 2D grid for higher SM occupancy.
@@ -213,13 +234,15 @@ def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
                 dc,
                 a,
                 b,
+                da,
+                db,
                 dc.stride(-2),
                 float(gate_multiplier),
                 n_cols,
                 BLOCK_SIZE=BLOCK_SIZE,
                 num_warps=num_warps,
             )
-        return a.view(*ori_shape), b.view(*ori_shape)
+        return da.view(*ori_shape), db.view(*ori_shape)
 
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
@@ -228,13 +251,15 @@ def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
             dc,
             a,
             b,
+            da,
+            db,
             dc.stride(-2),
             float(gate_multiplier),
             n_cols=n_cols,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
         )
-    return a.view(*ori_shape), b.view(*ori_shape)
+    return da.view(*ori_shape), db.view(*ori_shape)
 
 
 class LigerSiLUMulFunction(torch.autograd.Function):
@@ -292,7 +317,7 @@ class LigerSiLUMulFunction(torch.autograd.Function):
             )
             if down_multiplier != 1.0:
                 dc_local = dc_local * down_multiplier
-            a_local, b_local = swiglu_backward(a, b, dc_local, gate_multiplier)
+            a_local, b_local = swiglu_backward(a, b, dc_local, gate_multiplier, in_place=not _is_compiling())
             return (
                 torch.distributed.tensor.DTensor.from_local(a_local, device_mesh, placements),
                 torch.distributed.tensor.DTensor.from_local(b_local, device_mesh, placements),
@@ -302,7 +327,7 @@ class LigerSiLUMulFunction(torch.autograd.Function):
 
         if down_multiplier != 1.0:
             dc = dc * down_multiplier
-        a, b = swiglu_backward(a, b, dc, gate_multiplier)
+        a, b = swiglu_backward(a, b, dc, gate_multiplier, in_place=not _is_compiling())
         return a, b, None, None
 
 
