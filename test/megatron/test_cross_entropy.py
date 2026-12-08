@@ -35,10 +35,6 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from liger_kernel.megatron import LigerMegatronCrossEntropy
-from liger_kernel.ops.vocab_parallel_cross_entropy import _get_num_warps
-from liger_kernel.ops.vocab_parallel_cross_entropy import _select_block_size
-from liger_kernel.ops.vocab_parallel_cross_entropy import liger_vocab_parallel_ce_backward_kernel
-from liger_kernel.ops.vocab_parallel_cross_entropy import liger_vocab_parallel_ce_forward_kernel
 from liger_kernel.transformers import LigerVocabParallelCrossEntropy
 from liger_kernel.utils import infer_device
 from test.utils import COLLAPSE_DTYPES
@@ -603,110 +599,79 @@ def test_vp_class_correctness_forward_only():
 
 
 @pytest.mark.parametrize(
-    "vocab_start, n_cols",
+    "rank, v_local",
     [
-        # Shard ends right at 2**31: vocab_start + n_cols wraps to -2**31 in int32.
-        (2**31 - 32, 32),
-        # Shard straddles 2**31: vocab_start < 2**31 < vocab_start + n_cols.
-        (2**31 - 16, 32),
+        # Shard ends right at 2**31: vocab_start + v_local wraps to -2**31 in int32.
+        (2**31 // 32 - 1, 32),
+        # Shard straddles 2**31: vocab_start (2**31 - 32) < 2**31 < vocab_start + v_local (2**31 + 16).
+        (2**31 // 48, 48),
         # Shard starts at 2**31: vocab_start is already int64.
-        (2**31, 32),
+        (2**31 // 32, 32),
     ],
 )
-@pytest.mark.parametrize("has_label_smoothing", [False, True])
-def test_vocab_parallel_ce_kernels_handle_int32_shard_boundary(vocab_start, n_cols, has_label_smoothing):
-    """Regression test for int32 overflow in vocab_start + n_cols (issue #1661)."""
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
+def test_vocab_parallel_ce_handles_int32_shard_boundary(monkeypatch, rank, v_local, label_smoothing):
+    """Regression test for int32 overflow in vocab_start + n_cols via public API (issue #1661)."""
+    vocab_start = rank * v_local
+    world = rank + 2
     ignore_index = -100
+
+    class _FakeTPGroup:
+        def size(self):
+            return world
+
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: rank)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: world)
+    # No-op AllReduce models all other ranks contributing -inf logits, so on-shard rows match
+    # single-rank F.cross_entropy on shifted local targets (off-shard rows check local grad only).
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op=None, group=None: None)
+
     targets_list = [
         vocab_start,  # first on-rank token
-        vocab_start + n_cols // 2,  # middle on-rank token (crosses 2**31 for straddling shard)
-        vocab_start + n_cols - 1,  # last on-rank token
+        vocab_start + v_local // 2,  # middle on-rank token
+        vocab_start + v_local - 1,  # last on-rank token (crosses 2**31 for straddling shard)
         vocab_start - 1,  # off-rank below shard
-        vocab_start + n_cols,  # off-rank at/above shard end
+        vocab_start + v_local,  # off-rank at/above shard end
         ignore_index,  # ignored position
     ]
     bt = len(targets_list)
-    x = torch.randn(bt, n_cols, device=device, dtype=torch.float32)
-    target = torch.tensor(targets_list, device=device, dtype=torch.int64)
-    logits_max = x.amax(dim=-1)
-    grad_out = torch.rand(bt, device=device, dtype=torch.float32) + 0.5
+    base_logits = torch.randn(1, bt, v_local, device=device, dtype=torch.float32)
+    target = torch.tensor([targets_list], device=device, dtype=torch.int64)
+    grad_out = torch.rand(1, bt, device=device, dtype=torch.float32) + 0.5
 
-    alpha_eff = 0.1 if has_label_smoothing else 0.0
-    eps_eff = alpha_eff / n_cols if has_label_smoothing else 0.0
-
-    exp_buf = torch.empty((bt, n_cols), device=device, dtype=torch.float32)
-    pred = torch.empty(bt, device=device, dtype=torch.float32)
-    sum_exp = torch.empty(bt, device=device, dtype=torch.float32)
-    sum_exp_others = torch.empty(bt, device=device, dtype=torch.float32)
-
-    block_size = _select_block_size(n_cols)
-    num_warps = _get_num_warps(block_size)
-
-    liger_vocab_parallel_ce_forward_kernel[(bt,)](
-        X_ptr=x,
-        X_stride=x.stride(0),
-        EXP_ptr=exp_buf,
-        EXP_stride=exp_buf.stride(0),
-        logits_max_ptr=logits_max,
-        Y_ptr=target,
-        pred_ptr=pred,
-        sum_exp_ptr=sum_exp,
-        sum_exp_others_ptr=sum_exp_others,
-        vocab_start=vocab_start,
-        n_cols=n_cols,
+    ce = LigerVocabParallelCrossEntropy(
         ignore_index=ignore_index,
-        BLOCK_SIZE=block_size,
-        HAS_LABEL_SMOOTHING=has_label_smoothing,
-        num_warps=num_warps,
+        label_smoothing=label_smoothing,
+        label_smoothing_formula="pytorch",
+        label_smoothing_mode="partition",
     )
+    logits = base_logits.detach().clone().requires_grad_(True)
+    loss = ce(logits, target, tp_group=_FakeTPGroup())
+    loss.backward(grad_out)
 
-    shifted = x - logits_max.unsqueeze(-1)
-    expected_exp = torch.exp(shifted)
-    expected_sum_exp = expected_exp.sum(dim=-1)
-    expected_sum_exp_others = expected_sum_exp.clone()
-    expected_pred = torch.zeros(bt, device=device, dtype=torch.float32)
-    on_rank_mask = (target >= vocab_start) & (target < vocab_start + n_cols)
-    for row in range(bt):
-        if target[row].item() == ignore_index:
-            expected_sum_exp[row] = 1.0
-            expected_sum_exp_others[row] = 0.0
-        elif on_rank_mask[row]:
-            local_idx = target[row].item() - vocab_start
-            expected_pred[row] = shifted[row, local_idx]
-            expected_sum_exp_others[row] = expected_sum_exp[row] - expected_exp[row, local_idx]
-
-    assert_verbose_allclose(pred, expected_pred, atol=1e-6, rtol=1e-5)
-    assert_verbose_allclose(sum_exp, expected_sum_exp, atol=1e-5, rtol=1e-5)
-    assert_verbose_allclose(sum_exp_others, expected_sum_exp_others, atol=1e-5, rtol=1e-5)
-
-    liger_vocab_parallel_ce_backward_kernel[(bt,)](
-        EXP_ptr=exp_buf,
-        EXP_stride=exp_buf.stride(0),
-        sum_exp_ptr=sum_exp,
-        sum_exp_others_ptr=sum_exp_others,
-        Y_ptr=target,
-        grad_out_ptr=grad_out,
-        vocab_start=vocab_start,
-        n_cols=n_cols,
+    # On-rank rows (0, 1, 2) must match F.cross_entropy on shifted local targets.
+    on_rank_logits = base_logits[:, :3, :].detach().clone().requires_grad_(True)
+    on_rank_local_target = target[:, :3] - vocab_start
+    expected_on_rank_loss = F.cross_entropy(
+        on_rank_logits.reshape(-1, v_local),
+        on_rank_local_target.reshape(-1),
         ignore_index=ignore_index,
-        alpha_eff=alpha_eff,
-        eps_eff=eps_eff,
-        HAS_LABEL_SMOOTHING=has_label_smoothing,
-        BLOCK_SIZE=block_size,
-        num_warps=num_warps,
-    )
+        reduction="none",
+        label_smoothing=label_smoothing,
+    ).reshape(1, 3)
+    expected_on_rank_loss.backward(grad_out[:, :3])
 
-    expected_grad = expected_exp / expected_sum_exp.unsqueeze(-1)
-    if has_label_smoothing:
-        expected_grad = expected_grad - eps_eff
-    for row in range(bt):
-        if target[row].item() == ignore_index:
-            expected_grad[row].zero_()
-        elif on_rank_mask[row]:
-            expected_grad[row, target[row].item() - vocab_start] -= 1.0 - alpha_eff
-    expected_grad = expected_grad * grad_out.unsqueeze(-1)
+    assert_verbose_allclose(loss[:, :3], expected_on_rank_loss, atol=1e-5, rtol=1e-5)
+    assert_verbose_allclose(logits.grad[:, :3, :], on_rank_logits.grad, atol=1e-5, rtol=1e-5)
 
-    assert_verbose_allclose(exp_buf, expected_grad, atol=1e-5, rtol=1e-5)
+    # Off-rank rows (3, 4) must not subtract the on-rank target term from logits.grad.
+    off_rank_probs = torch.softmax(base_logits[:, 3:5, :], dim=-1)
+    expected_off_rank_grad = (off_rank_probs - label_smoothing / v_local) * grad_out[:, 3:5].unsqueeze(-1)
+    assert_verbose_allclose(logits.grad[:, 3:5, :], expected_off_rank_grad, atol=1e-5, rtol=1e-5)
+
+    # Ignored row (5) must produce zero loss and zero gradient.
+    assert_verbose_allclose(loss[:, 5:], torch.zeros_like(loss[:, 5:]), atol=1e-6, rtol=1e-5)
+    assert_verbose_allclose(logits.grad[:, 5:, :], torch.zeros_like(logits.grad[:, 5:, :]), atol=1e-6, rtol=1e-5)
 
 
 # ===========================================================================
