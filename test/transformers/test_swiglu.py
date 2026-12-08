@@ -480,6 +480,30 @@ def test_silumul_default_multipliers_backward_compat():
     torch.testing.assert_close(b1.grad, b2.grad)
 
 
+@pytest.mark.parametrize("tiled", [False, True])
+def test_silumul_kernels_mutation_analysis(tiled):
+    """torch.compile must see that the kernels write only their outputs (#1330).
+
+    If Inductor's mutation analysis of a user Triton kernel fails, it treats every tensor
+    arg as mutated and adds clones and copy-backs around each launch. That made compiled
+    Liger SwiGLU ~2x slower than torch.compile on B300.
+    """
+    from torch._higher_order_ops.triton_kernel_wrap import identify_mutated_tensors
+
+    x = torch.empty(2, 64, device=device, dtype=torch.bfloat16)
+    common = dict(stride=64, gate_multiplier=1.0, n_cols=64, BLOCK_SIZE=64)
+    if tiled:
+        fwd, bwd = swiglu_ops._swiglu_forward_kernel_tiled, swiglu_ops._swiglu_backward_kernel_tiled
+    else:
+        fwd, bwd = swiglu_ops._swiglu_forward_kernel, swiglu_ops._swiglu_backward_kernel
+
+    fwd_mutated = identify_mutated_tensors(fwd, dict(a_ptr=x, b_ptr=x.clone(), c_ptr=x.clone(), **common), {})
+    bwd_mutated = identify_mutated_tensors(bwd, dict(dc_ptr=x, a_ptr=x.clone(), b_ptr=x.clone(), **common), {})
+
+    assert sorted(fwd_mutated) == ["c_ptr"]
+    assert sorted(bwd_mutated) == ["a_ptr", "b_ptr"]
+
+
 class _FalconH1MLPRef(torch.nn.Module):
     """Pure-PyTorch reference matching Falcon H1's MLP forward from issue #936."""
 
