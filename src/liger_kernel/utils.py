@@ -77,6 +77,7 @@ _NVIDIA_ARCH_BY_CC = {
     (10, 0): "blackwell",  # B100 / B200 / GB200 (sm_100)
     (10, 3): "blackwell_ultra",  # B300 / GB300 (sm_103)
     (12, 0): "blackwell_consumer",  # RTX 50xx (sm_120)
+    (12, 1): "blackwell_consumer",  # DGX Spark GB10 (sm_121)
 }
 
 # AMD: gfx target (gcnArchName) -> coarse arch family
