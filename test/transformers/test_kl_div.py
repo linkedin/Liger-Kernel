@@ -29,12 +29,22 @@ def test_mixed_dtype_backward_preserves_small_gradients(
     actual = LigerKLDIVLoss(reduction=reduction, log_target=log_target)(x, target)
     expected = KLDivLoss(reduction=reduction, log_target=log_target)(ref_x, target.double())
     upstream = torch.full_like(actual, upstream_scale)
-    actual.backward(upstream)
-    expected.backward(upstream.to(expected.dtype))
-    assert x.grad.dtype == student_dtype
+    if device == "cuda" and reduction == "sum" and upstream_scale == 2.0:
+        # The imaginary part of a conjugate is a lazy negative view of positive storage.
+        upstream = torch.tensor(2j, device=device).conj().imag
+    learned_scale = device == "cuda" and reduction == "batchmean" and upstream_scale == 2.0
+    upstream.requires_grad_(learned_scale)
+    dx = torch.autograd.grad(actual, x, upstream, create_graph=learned_scale)[0]
+    ref_dx = torch.autograd.grad(expected, ref_x, upstream.double(), create_graph=learned_scale)[0]
+    assert dx.dtype == student_dtype
+    grads = (dx,)
+    ref_grads = (ref_dx.to(student_dtype),)
+    if learned_scale:
+        grads += torch.autograd.grad(dx.sum(), upstream)
+        ref_grads += torch.autograd.grad(ref_dx.sum(), upstream)
     # Avoid an absolute tolerance that would accept complete gradient loss.
     rtol = max(1e-5, 2 * torch.finfo(student_dtype).eps)
-    torch.testing.assert_close(x.grad, ref_x.grad.to(student_dtype), rtol=rtol, atol=0)
+    torch.testing.assert_close(grads, ref_grads, rtol=rtol, atol=0)
 
 
 _SHAPE_PARAMS = (
@@ -89,9 +99,7 @@ def _test_correctness_once(
     output2 = target_kldiv(x2, target)
     assert torch.allclose(output, output2, atol=atol, rtol=rtol)
 
-    if (
-        not is_last_layer
-    ):  # if the loss is the last layer, grad_output is 1.0 and mul op is skipped, testing for that reason
+    if not is_last_layer:
         output = output * 2.0
         output2 = output2 * 2.0
 
@@ -142,7 +150,7 @@ def test_torch_compile_matches_eager(log_target, reduction):
     torch._dynamo.reset()
     torch.manual_seed(0)
     liger_kldiv = LigerKLDIVLoss(reduction=reduction, log_target=log_target)
-    compiled = torch.compile(liger_kldiv)
+    compiled = torch.compile(liger_kldiv, fullgraph=True)
     input = torch.randn(64, 1271, device=device, dtype=torch.float32).log_softmax(dim=-1)
     with torch.no_grad():
         target = torch.randn(64, 1271, device=device).softmax(dim=-1)
@@ -154,8 +162,9 @@ def test_torch_compile_matches_eager(log_target, reduction):
     out2 = compiled(x2, target)
     if reduction == "none":
         assert torch.equal(out1, out2)
-        return
-    torch.testing.assert_close(out2, out1)
-    out1.backward()
-    out2.backward()
+    else:
+        torch.testing.assert_close(out2, out1)
+    upstream = torch.randn_like(out1)
+    out1.backward(upstream)
+    out2.backward(upstream)
     torch.testing.assert_close(x2.grad, x1.grad)
