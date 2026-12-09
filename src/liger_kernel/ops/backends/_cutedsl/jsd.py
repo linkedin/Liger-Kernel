@@ -245,13 +245,17 @@ class _LigerJSDLossAndGradCuTeDSL:
         if const_expr(beta == 0.0):
             # Forward KL: loss = P * (Y - X), dX = -P
             p = self._exp(y)
-            loss = p * (y - x)
+            y_safe = cute.where(p > 0.0, y, 0.0)
+            x_safe = cute.where(p > 0.0, x, 0.0)
+            loss = cute.where(p > 0.0, p * (y_safe - x_safe), 0.0)
             dx = -p
         elif const_expr(beta == 1.0):
             # Reverse KL: loss = Q * (X - Y), dX = loss + Q
             q = self._exp(x)
-            loss = q * (x - y)
-            dx = loss + q
+            x_safe = cute.where(q > 0.0, x, 0.0)
+            y_safe = cute.where(q > 0.0, y, 0.0)
+            loss = cute.where(q > 0.0, q * (x_safe - y_safe), 0.0)
+            dx = cute.where(q > 0.0, loss + q, 0.0)
         else:
             # General JSD
             q = self._exp(x)
@@ -259,9 +263,15 @@ class _LigerJSDLossAndGradCuTeDSL:
             beta_p = beta * p
             one_minus_beta_q = (1.0 - beta) * q
             m = beta_p + one_minus_beta_q
-            log_m = self._log(m)
-            loss = beta_p * y + one_minus_beta_q * x - m * log_m
-            dx = one_minus_beta_q * (x - log_m)
+            m_safe = cute.where(m > 0.0, m, 1.0)
+            log_m = self._log(m_safe)
+            y_safe = cute.where(beta_p > 0.0, y, 0.0)
+            x_safe = cute.where(one_minus_beta_q > 0.0, x, 0.0)
+            term_p = cute.where(beta_p > 0.0, beta_p * y_safe, 0.0)
+            term_q = cute.where(one_minus_beta_q > 0.0, one_minus_beta_q * x_safe, 0.0)
+            term_m = cute.where(m > 0.0, m * log_m, 0.0)
+            loss = term_p + term_q - term_m
+            dx = cute.where(one_minus_beta_q > 0.0, one_minus_beta_q * (x_safe - log_m), 0.0)
 
         loss = loss * scale
         dx = dx * scale
