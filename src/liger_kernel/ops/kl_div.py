@@ -101,6 +101,7 @@ def _kldiv_kernel_backward(
     target_stride,
     new_grads_ptr,
     new_grads_stride,
+    scale_ptr,
     n_cols,
     BLOCK_SIZE: tl.constexpr,
     log_target: tl.constexpr = False,
@@ -110,8 +111,8 @@ def _kldiv_kernel_backward(
     target_ptr += pid * target_stride
     new_grads_ptr += pid * new_grads_stride
 
-    offsets = tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_cols
+    if scale_ptr is not None:
+        scale = tl.load(scale_ptr)
 
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
@@ -124,6 +125,8 @@ def _kldiv_kernel_backward(
         else:
             res = -tl.exp(target)
 
+        if scale_ptr is not None:
+            res = res.to(new_grads_ptr.dtype.element_ty) * scale
         tl.store(new_grads_ptr + offsets, res, mask=mask)
 
 
@@ -173,18 +176,22 @@ def kldiv_backward_triton(target, grad_output, new_grads, log_target):
 
     grid = (BT,)
 
+    # Fuse reduced losses without inspecting the device value. Keep differentiable
+    # upstream gradients in PyTorch so higher-order derivatives retain their edge.
+    scale = grad_output.resolve_neg() if grad_output.ndim == 0 and not grad_output.requires_grad else None
     _kldiv_kernel_backward[grid](
         target,
         target.stride(0),
         new_grads,
         new_grads.stride(0),
+        scale,
         V,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
         log_target=log_target,
     )
 
-    return new_grads.mul_(grad_output)
+    return new_grads if scale is not None else new_grads.mul_(grad_output)
 
 
 class LigerKLDivLossFunction(torch.autograd.Function):

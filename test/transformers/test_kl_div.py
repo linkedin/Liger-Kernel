@@ -29,12 +29,22 @@ def test_mixed_dtype_backward_preserves_small_gradients(
     actual = LigerKLDIVLoss(reduction=reduction, log_target=log_target)(x, target)
     expected = KLDivLoss(reduction=reduction, log_target=log_target)(ref_x, target.double())
     upstream = torch.full_like(actual, upstream_scale)
-    actual.backward(upstream)
-    expected.backward(upstream.to(expected.dtype))
-    assert x.grad.dtype == student_dtype
+    if device == "cuda" and reduction == "sum" and upstream_scale == 2.0:
+        # The imaginary part of a conjugate is a lazy negative view of positive storage.
+        upstream = torch.tensor(2j, device=device).conj().imag
+    learned_scale = device == "cuda" and reduction == "batchmean" and upstream_scale == 2.0
+    upstream.requires_grad_(learned_scale)
+    dx = torch.autograd.grad(actual, x, upstream, create_graph=learned_scale)[0]
+    ref_dx = torch.autograd.grad(expected, ref_x, upstream.double(), create_graph=learned_scale)[0]
+    assert dx.dtype == student_dtype
+    grads = (dx,)
+    ref_grads = (ref_dx.to(student_dtype),)
+    if learned_scale:
+        grads += torch.autograd.grad(dx.sum(), upstream)
+        ref_grads += torch.autograd.grad(ref_dx.sum(), upstream)
     # Avoid an absolute tolerance that would accept complete gradient loss.
     rtol = max(1e-5, 2 * torch.finfo(student_dtype).eps)
-    torch.testing.assert_close(x.grad, ref_x.grad.to(student_dtype), rtol=rtol, atol=0)
+    torch.testing.assert_close(grads, ref_grads, rtol=rtol, atol=0)
 
 
 _SHAPE_PARAMS = (
