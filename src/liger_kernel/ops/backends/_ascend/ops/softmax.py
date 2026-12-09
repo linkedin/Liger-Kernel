@@ -48,7 +48,8 @@ def _softmax_single_block_forward_kernel(
         mask = row_mask[:, None] & col_mask[None, :]
 
         # Load 2D block: [ROWS_PER_BLOCK, BLOCK_SIZE]
-        offsets = row_idx[:, None] * X_row_stride + col_offsets[None, :]
+        row_idx_i64 = row_idx.to(tl.int64)
+        offsets = row_idx_i64[:, None] * X_row_stride + col_offsets[None, :]
         x = tl.load(X_ptr + offsets, mask=mask, other=float("-inf"))
 
         # Compute softmax per row (axis=1)
@@ -58,7 +59,7 @@ def _softmax_single_block_forward_kernel(
         y = e / d[:, None]
 
         # Store 2D block
-        offsets = row_idx[:, None] * Y_row_stride + col_offsets[None, :]
+        offsets = row_idx_i64[:, None] * Y_row_stride + col_offsets[None, :]
         tl.store(Y_ptr + offsets, y, mask=mask)
 
 
@@ -92,7 +93,8 @@ def _softmax_multi_block_forward_kernel(
     col_offsets = tl.arange(0, BLOCK_SIZE)
 
     for row_idx in tl.range(row_start, n_rows, num_prog):
-        row_start_ptr = X_ptr + row_idx * X_row_stride
+        row_idx_i64 = tl.cast(row_idx, tl.int64)
+        row_start_ptr = X_ptr + row_idx_i64 * X_row_stride
         m = tl.float32(float("-inf"))
         d = tl.float32(0.0)
 
@@ -110,7 +112,7 @@ def _softmax_multi_block_forward_kernel(
             mask = idx < n_cols
             xblk = tl.load(row_start_ptr + idx, mask=mask, other=float("-inf"))
             yblk = tl.exp(xblk - m) / d
-            tl.store(Y_ptr + row_idx * Y_row_stride + idx, yblk, mask=mask)
+            tl.store(Y_ptr + row_idx_i64 * Y_row_stride + idx, yblk, mask=mask)
 
 
 @triton.jit
@@ -159,19 +161,20 @@ def _softmax_single_block_backward_kernel(
         mask = row_mask[:, None] & col_mask[None, :]
 
         # Load 2D blocks: [ROWS_PER_BLOCK, BLOCK_SIZE]
-        dy_offsets = row_idx[:, None] * dy_stride + col_offsets[None, :]
-        y_offsets = row_idx[:, None] * y_stride + col_offsets[None, :]
+        row_idx_i64 = row_idx.to(tl.int64)
+        dy_offsets = row_idx_i64[:, None] * dy_stride + col_offsets[None, :]
+        y_offsets = row_idx_i64[:, None] * y_stride + col_offsets[None, :]
 
-        dy = tl.load(dy_ptr + dy_offsets, mask=mask, other=0.0)
-        y = tl.load(y_ptr + y_offsets, mask=mask, other=0.0)
+        dy = tl.load(dy_ptr + dy_offsets, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + y_offsets, mask=mask, other=0.0).to(tl.float32)
 
-        # Compute dot product per row (axis=1)
+        # Compute dot product per row (axis=1) in fp32 to avoid fp16/bf16 overflow/precision loss
         dot = tl.sum(dy * y, axis=1)
         dx = y * (dy - dot[:, None])
 
         # Store 2D block
-        dx_offsets = row_idx[:, None] * dx_stride + col_offsets[None, :]
-        tl.store(dx_ptr + dx_offsets, dx, mask=mask)
+        dx_offsets = row_idx_i64[:, None] * dx_stride + col_offsets[None, :]
+        tl.store(dx_ptr + dx_offsets, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -207,24 +210,25 @@ def _softmax_multi_block_backward_kernel(
     col_offsets = tl.arange(0, BLOCK_SIZE)
 
     for row_idx in tl.range(row_start, n_rows, num_prog):
-        dy_start_ptr = dy_ptr + row_idx * dy_stride
-        y_start_ptr = y_ptr + row_idx * y_stride
-        acc = 0.0
+        row_idx_i64 = tl.cast(row_idx, tl.int64)
+        dy_start_ptr = dy_ptr + row_idx_i64 * dy_stride
+        y_start_ptr = y_ptr + row_idx_i64 * y_stride
+        acc = tl.float32(0.0)
 
         for start in tl.range(0, n_cols, BLOCK_SIZE):
             idx = start + col_offsets
             mask = idx < n_cols
-            dy_blk = tl.load(dy_start_ptr + idx, mask=mask, other=0.0)
-            y_blk = tl.load(y_start_ptr + idx, mask=mask, other=0.0)
+            dy_blk = tl.load(dy_start_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+            y_blk = tl.load(y_start_ptr + idx, mask=mask, other=0.0).to(tl.float32)
             acc += tl.sum(dy_blk * y_blk, axis=0)
 
         for start in tl.range(0, n_cols, BLOCK_SIZE):
             idx = start + col_offsets
             mask = idx < n_cols
-            dy_blk = tl.load(dy_start_ptr + idx, mask=mask, other=0.0)
-            y_blk = tl.load(y_start_ptr + idx, mask=mask, other=0.0)
+            dy_blk = tl.load(dy_start_ptr + idx, mask=mask, other=0.0).to(tl.float32)
+            y_blk = tl.load(y_start_ptr + idx, mask=mask, other=0.0).to(tl.float32)
             dx_blk = y_blk * (dy_blk - acc)
-            tl.store(dx_ptr + row_idx * dx_stride + idx, dx_blk, mask=mask)
+            tl.store(dx_ptr + row_idx_i64 * dx_stride + idx, dx_blk.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
 def _softmax_forward(x):
