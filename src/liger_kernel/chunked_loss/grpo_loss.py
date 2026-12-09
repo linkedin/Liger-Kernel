@@ -35,14 +35,11 @@ def get_gamma_weights(
     TRL reference: ``trl.trainer.grpo_trainer.GRPOTrainer.get_gamma_weights``.
 
     A per-token ``importance_sampling_ratio`` (B, T) only counts on the tokens selected by
-    ``mask``, and a token whose ratio is 0 (dropped by vLLM ``token_mask`` correction) is left
-    out of the sequence weight, as TRL does with its ``vespo_mask``. A sequence-level ratio
-    (B, 1) is applied once per sequence.
+    ``mask``. Callers pass ``vespo_token_mask(attention_mask, importance_sampling_ratio)`` as
+    ``mask`` so tokens dropped by vLLM ``token_mask`` correction (ratio 0) are left out, as TRL
+    does with its ``vespo_mask``. A sequence-level ratio (B, 1) is applied once per sequence.
     """
     lower_clamp = math.log(1e-8)
-
-    if importance_sampling_ratio is not None and importance_sampling_ratio.shape[-1] != 1:
-        mask = vespo_token_mask(mask, importance_sampling_ratio)
 
     log_ratio_clamped = torch.clamp(log_ratio_per_token, -20.0, 20.0)
     seq_log_ratio = torch.sum(log_ratio_clamped * mask, dim=-1, keepdim=True)  # (B, 1)
@@ -208,10 +205,13 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
             # Reference: TRL grpo_trainer.get_gamma_weights. The vllm correction for
             # distribution mismatch is folded into phi_seq via ``importance_sampling_ratio``
             # rather than multiplying per_token_loss.
+            # Tokens dropped by vLLM token_mask correction (ratio 0) are left out of both the
+            # sequence weight and the policy gradient (TRL's vespo_mask).
+            vespo_mask = vespo_token_mask(attention_mask, vllm_is_ratio)
             phi_seq = get_gamma_weights(
                 advantages=advantages,
                 log_ratio_per_token=log_ratio,
-                mask=attention_mask,
+                mask=vespo_mask,
                 importance_sampling_ratio=vllm_is_ratio,
                 k_pos=vespo_k_pos,
                 lambda_pos=vespo_lambda_pos,
@@ -219,9 +219,7 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
                 lambda_neg=vespo_lambda_neg,
             )
             per_token_loss = -phi_seq * advantages.unsqueeze(1) * per_token_logps
-            if vllm_is_ratio is not None and vllm_is_ratio.shape[-1] != 1:
-                # Tokens dropped by vLLM token_mask correction (ratio 0) contribute no policy gradient.
-                per_token_loss = per_token_loss * (vllm_is_ratio > 0).to(per_token_loss.dtype)
+            per_token_loss = per_token_loss * vespo_mask.to(per_token_loss.dtype)
         else:
             # Apply delta (two-sided clipping from INTELLECT-2) to coef_1
             if delta is not None:

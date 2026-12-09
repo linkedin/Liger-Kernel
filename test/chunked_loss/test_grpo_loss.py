@@ -144,21 +144,21 @@ class TorchLMHeadGRPO(torch.nn.Module):
             # VESPO: Value-Enhanced Sequence-level Policy Optimization.
             # phi_seq is detached, acts as a gradient-scaling coefficient on per_token_logps.
             from liger_kernel.chunked_loss.grpo_loss import get_gamma_weights
+            from liger_kernel.chunked_loss.grpo_loss import vespo_token_mask
 
+            # TRL's vespo_mask: tokens dropped by vLLM token_mask correction (ratio 0) carry no loss
+            vespo_mask = vespo_token_mask(attention_mask, vllm_is_ratio)
             phi_seq = get_gamma_weights(
                 advantages=advantages,
                 log_ratio_per_token=log_ratio,
-                mask=attention_mask,
+                mask=vespo_mask,
                 importance_sampling_ratio=vllm_is_ratio,
                 k_pos=vespo_k_pos,
                 lambda_pos=vespo_lambda_pos,
                 k_neg=vespo_k_neg,
                 lambda_neg=vespo_lambda_neg,
             )
-            per_token_loss = -phi_seq * expanded_advantages * per_token_logps
-            if vllm_is_ratio is not None and vllm_is_ratio.shape[-1] != 1:
-                # TRL's vespo_mask: tokens dropped by vLLM token_mask correction (ratio 0) carry no loss
-                per_token_loss = per_token_loss * (vllm_is_ratio > 0)
+            per_token_loss = -phi_seq * expanded_advantages * per_token_logps * vespo_mask
             is_lower_clipped = torch.zeros_like(coef_1, dtype=torch.bool)
             is_upper_clipped = torch.zeros_like(coef_1, dtype=torch.bool)
         elif loss_type == "cispo":
@@ -810,7 +810,15 @@ def test_correctness_with_vllm_is_ratio(loss_type, beta):
     assert_verbose_allclose(input3.grad, input4.grad, atol=1e-5, rtol=1e-5)
 
 
-def _trl_vespo_loss(per_token_logps, old_per_token_logps, attention_mask, advantages, importance_sampling_ratio):
+def _trl_vespo_loss(
+    per_token_logps,
+    old_per_token_logps,
+    attention_mask,
+    advantages,
+    importance_sampling_ratio,
+    beta=0.0,
+    ref_per_token_logps=None,
+):
     """VESPO loss as written in TRL's GRPOTrainer._compute_loss / get_gamma_weights (dapo-style normalizer)."""
     lower_clamp = math.log(1e-8)
     vespo_mask = attention_mask * (importance_sampling_ratio > 0)
@@ -824,13 +832,19 @@ def _trl_vespo_loss(per_token_logps, old_per_token_logps, attention_mask, advant
     lam = torch.where(adv >= 0, 3.0, 2.0)
     phi = torch.exp(lam + k * log_w - lam * torch.exp(log_w)).detach()
     per_token_loss = -phi * adv * per_token_logps * vespo_mask
+    if beta != 0.0:
+        # KL is added after vespo_mask, so it still applies on tokens dropped by vLLM token_mask correction
+        delta = ref_per_token_logps - per_token_logps
+        per_token_loss = per_token_loss + beta * (torch.exp(delta) - delta - 1)
     return (per_token_loss * attention_mask).sum() / attention_mask.sum().clamp(min=1.0)
 
 
+@pytest.mark.parametrize("beta", [0.0, 0.1])
 @pytest.mark.parametrize("dropped", [False, True])
-def test_vespo_token_level_is_ratio_respects_mask(dropped):
+def test_vespo_token_level_is_ratio_respects_mask(dropped, beta):
     """A token-level vllm_is_ratio only counts on valid tokens, and a token zeroed by vLLM token_mask
-    correction is dropped from the VESPO weight and loss instead of collapsing its whole sequence."""
+    correction is dropped from the VESPO weight and loss instead of collapsing its whole sequence.
+    With beta > 0 the KL term still applies on dropped tokens, as in TRL."""
     torch.compiler.reset()
     B, T, H, V = 3, 8, 16, 32
     _input = torch.randn(B, T, H, device=device)
@@ -845,15 +859,19 @@ def test_vespo_token_level_is_ratio_respects_mask(dropped):
     if dropped:
         # vLLM token_mask correction rejected one token of sequence 0
         is_ratio[0, 3] = 0.0
+    ref_per_token_logps = torch.randn(B, T, device=device) * 0.5 - 3.0
 
     input1 = _input.detach().clone().requires_grad_(True)
-    loss_fn = LigerFusedLinearGRPOLoss(beta=0.0, loss_type="vespo", use_ref_model=False, compiled=False, chunk_size=B)
+    loss_fn = LigerFusedLinearGRPOLoss(
+        beta=beta, loss_type="vespo", use_ref_model=beta != 0.0, compiled=False, chunk_size=B
+    )
     loss, _ = loss_fn(
         input1,
         weight,
         selected_token_ids,
         attention_mask,
         advantages,
+        ref_per_token_logps=ref_per_token_logps if beta != 0.0 else None,
         vllm_is_ratio=is_ratio,
     )
     loss.backward()
@@ -862,13 +880,28 @@ def test_vespo_token_level_is_ratio_respects_mask(dropped):
     per_token_logps = F.log_softmax((input2 @ weight.t()).float(), dim=-1)
     per_token_logps = per_token_logps.gather(-1, selected_token_ids.unsqueeze(-1)).squeeze(-1)
     # on-policy step: old log-probs are the detached current ones
-    ref_loss = _trl_vespo_loss(per_token_logps, per_token_logps.detach(), attention_mask, advantages, is_ratio)
+    ref_loss = _trl_vespo_loss(
+        per_token_logps,
+        per_token_logps.detach(),
+        attention_mask,
+        advantages,
+        is_ratio,
+        beta=beta,
+        ref_per_token_logps=ref_per_token_logps,
+    )
     ref_loss.backward()
 
     assert_verbose_allclose(loss, ref_loss, atol=1e-5, rtol=1e-4)
     assert_verbose_allclose(input1.grad, input2.grad, atol=1e-5, rtol=1e-4)
     # every sequence keeps a policy gradient
     assert (input1.grad.flatten(1).norm(dim=-1) > 1e-3).all()
+    if dropped:
+        # the dropped token carries no policy gradient, only the KL gradient when beta > 0
+        dropped_grad_norm = input1.grad[0, 3].norm()
+        if beta == 0.0:
+            assert dropped_grad_norm == 0.0
+        else:
+            assert dropped_grad_norm > 1e-3
 
 
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo", "vespo"])
