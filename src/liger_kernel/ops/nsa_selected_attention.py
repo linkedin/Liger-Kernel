@@ -241,25 +241,33 @@ def _selected_bwd_dkdv_kernel(
     q_start = tl.load(QOFF + off_base + j)
     q_end = tl.load(QOFF + off_base + j + 1)
     qlist_base = pid_bkv * seq_len * NUM_SEL
-    for c in range(q_start, q_end, BLOCK_Q):
-        offs_c = c + offs_q0
+    # One flat loop over (query chunk, head of the group). A nested chunk/head loop
+    # makes Triton 3.4's TMEM hoisting pass fail on sm_100.
+    num_iters = tl.cdiv(q_end - q_start, BLOCK_Q) * GROUP
+    for it in range(num_iters):
+        g = it % GROUP
+        offs_c = q_start + (it // GROUP) * BLOCK_Q + offs_q0
         c_valid = offs_c < q_end
         tq = tl.load(QLIST + qlist_base + offs_c, mask=c_valid, other=0)
-        valid = c_valid[:, None] & (offs_n[None, :] <= tq[:, None]) & (offs_n[None, :] < seq_len)
-        qd_mask = c_valid[:, None] & d_mask[None, :]
-        for g in range(GROUP):
-            q_rows = (pid_bkv * GROUP + g) * seq_len + tq.to(tl.int64)
-            q = tl.load(Q + q_rows[:, None] * HEAD_DIM + offs_d[None, :], mask=qd_mask, other=0.0)
-            do = tl.load(DO + q_rows[:, None] * HEAD_DIM + offs_d[None, :], mask=qd_mask, other=0.0)
-            lse = tl.load(LSE + q_rows, mask=c_valid, other=0.0)
-            delta = tl.load(DELTA + q_rows, mask=c_valid, other=0.0)
+        validT = c_valid[None, :] & (offs_n[:, None] <= tq[None, :]) & (offs_n[:, None] < seq_len)
+        q_rows = (pid_bkv * GROUP + g) * seq_len + tq.to(tl.int64)
+        # Key-major formulation (as in the Triton fused-attention tutorial): no dot
+        # operand is a tl.trans of a computed tile.
+        qT = tl.load(
+            Q + q_rows[None, :] * HEAD_DIM + offs_d[:, None], mask=d_mask[:, None] & c_valid[None, :], other=0.0
+        )
+        do = tl.load(
+            DO + q_rows[:, None] * HEAD_DIM + offs_d[None, :], mask=c_valid[:, None] & d_mask[None, :], other=0.0
+        )
+        lse = tl.load(LSE + q_rows, mask=c_valid, other=0.0)
+        delta = tl.load(DELTA + q_rows, mask=c_valid, other=0.0)
 
-            s = tl.dot(q, tl.trans(k), input_precision="ieee") * qk_scale
-            p = tl.where(valid, tl.exp2(s - lse[:, None]), 0.0)
-            dp = tl.dot(do, tl.trans(v), input_precision="ieee")
-            ds = p * (dp - delta[:, None])
-            dv += tl.dot(tl.trans(p).to(do.dtype), do, input_precision="ieee")
-            dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision="ieee")
+        sT = tl.dot(k, qT, input_precision="ieee") * qk_scale
+        pT = tl.where(validT, tl.exp2(sT - lse[None, :]), 0.0)
+        dv += tl.dot(pT.to(do.dtype), do, input_precision="ieee")
+        dpT = tl.dot(v, tl.trans(do), input_precision="ieee")
+        dsT = pT * (dpT - delta[None, :])
+        dk += tl.dot(dsT.to(qT.dtype), tl.trans(qT), input_precision="ieee")
 
     dk = dk * scale
     tl.store(DK + kv_base + offs_n[:, None] * HEAD_DIM + offs_d[None, :], dk.to(DK.dtype.element_ty), mask=n_mask)

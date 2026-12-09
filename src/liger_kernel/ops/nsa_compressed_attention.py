@@ -253,24 +253,30 @@ def _compressed_bwd_dkdv_kernel(
     first_q = n_start * stride + (block_size - 1)
     lo = (first_q // BLOCK_M) * BLOCK_M
 
+    # Key-major formulation (as in the Triton fused-attention tutorial): no tl.dot
+    # operand is a tl.trans of a computed tile. The query-major form
+    # (tl.dot(tl.trans(ds), q)) gives wrong bf16 dK under Triton 3.4 on sm_100.
     for start_m in range(lo, seq_len, BLOCK_M):
         offs_m = start_m + tl.arange(0, BLOCK_M)
-        m_mask = (offs_m[:, None] < seq_len) & d_mask[None, :]
-        q = tl.load(Q + row + offs_m[:, None] * HEAD_DIM + offs_d[None, :], mask=m_mask, other=0.0)
-        do = tl.load(DO + row + offs_m[:, None] * HEAD_DIM + offs_d[None, :], mask=m_mask, other=0.0)
-        lse = tl.load(LSE + lse_row + offs_m, mask=offs_m < seq_len, other=0.0)
-        delta = tl.load(DELTA + lse_row + offs_m, mask=offs_m < seq_len, other=0.0)
+        m_valid = offs_m < seq_len
+        qT = tl.load(
+            Q + row + offs_m[None, :] * HEAD_DIM + offs_d[:, None], mask=d_mask[:, None] & m_valid[None, :], other=0.0
+        )
+        do = tl.load(
+            DO + row + offs_m[:, None] * HEAD_DIM + offs_d[None, :], mask=m_valid[:, None] & d_mask[None, :], other=0.0
+        )
+        lse = tl.load(LSE + lse_row + offs_m, mask=m_valid, other=0.0)
+        delta = tl.load(DELTA + lse_row + offs_m, mask=m_valid, other=0.0)
 
-        qk = tl.dot(q, tl.trans(k), input_precision="ieee") * qk_scale
-        key_last = offs_n[None, :] * stride + (block_size - 1)
-        valid = (key_last <= offs_m[:, None]) & (offs_n[None, :] < num_cmp) & (offs_m[:, None] < seq_len)
-        p = tl.where(valid, exp2(qk - lse[:, None]), 0.0)
+        qkT = tl.dot(k, qT, input_precision="ieee") * qk_scale
+        key_last = offs_n[:, None] * stride + (block_size - 1)
+        validT = (key_last <= offs_m[None, :]) & (offs_n[:, None] < num_cmp) & m_valid[None, :]
+        pT = tl.where(validT, exp2(qkT - lse[None, :]), 0.0)
 
-        dp = tl.dot(do, tl.trans(v), input_precision="ieee")
-        ds = p * (dp - delta[:, None])
-
-        dv += tl.dot(tl.trans(p).to(do.dtype), do, input_precision="ieee")
-        dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision="ieee")
+        dv += tl.dot(pT.to(do.dtype), do, input_precision="ieee")
+        dpT = tl.dot(v, tl.trans(do), input_precision="ieee")
+        dsT = pT * (dpT - delta[None, :])
+        dk += tl.dot(dsT.to(qT.dtype), tl.trans(qT), input_precision="ieee")
 
     dk = dk * scale
     tl.store(DK + cmp_row + offs_n[:, None] * HEAD_DIM + offs_d[None, :], dk.to(DK.dtype.element_ty), mask=n_mask)

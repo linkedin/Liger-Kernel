@@ -237,24 +237,29 @@ def _sliding_bwd_dkdv_kernel(
     lo = (n_start // BLOCK_M) * BLOCK_M
     hi = tl.minimum(n_start + BLOCK_N - 1 + window, seq_len)
 
+    # Key-major formulation (as in the Triton fused-attention tutorial): no tl.dot
+    # operand is a tl.trans of a computed tile, which Triton 3.4 can miscompile on sm_100.
     for start_m in range(lo, hi, BLOCK_M):
         offs_m = start_m + tl.arange(0, BLOCK_M)
-        m_mask = (offs_m[:, None] < seq_len) & d_mask[None, :]
-        q = tl.load(Q + row + offs_m[:, None] * HEAD_DIM + offs_d[None, :], mask=m_mask, other=0.0)
-        do = tl.load(DO + row + offs_m[:, None] * HEAD_DIM + offs_d[None, :], mask=m_mask, other=0.0)
-        lse = tl.load(LSE + lse_row + offs_m, mask=offs_m < seq_len, other=0.0)
-        delta = tl.load(DELTA + lse_row + offs_m, mask=offs_m < seq_len, other=0.0)
+        m_valid = offs_m < seq_len
+        qT = tl.load(
+            Q + row + offs_m[None, :] * HEAD_DIM + offs_d[:, None], mask=d_mask[:, None] & m_valid[None, :], other=0.0
+        )
+        do = tl.load(
+            DO + row + offs_m[:, None] * HEAD_DIM + offs_d[None, :], mask=m_valid[:, None] & d_mask[None, :], other=0.0
+        )
+        lse = tl.load(LSE + lse_row + offs_m, mask=m_valid, other=0.0)
+        delta = tl.load(DELTA + lse_row + offs_m, mask=m_valid, other=0.0)
 
-        qk = tl.dot(q, tl.trans(k), input_precision="ieee") * qk_scale  # [BLOCK_M, BLOCK_N]
-        valid = (offs_n[None, :] <= offs_m[:, None]) & (offs_n[None, :] > offs_m[:, None] - window)
-        valid = valid & (offs_n[None, :] < seq_len) & (offs_m[:, None] < seq_len)
-        p = tl.where(valid, exp2(qk - lse[:, None]), 0.0)  # [BLOCK_M, BLOCK_N]
+        qkT = tl.dot(k, qT, input_precision="ieee") * qk_scale  # [BLOCK_N, BLOCK_M]
+        validT = (offs_n[:, None] <= offs_m[None, :]) & (offs_n[:, None] > offs_m[None, :] - window)
+        validT = validT & (offs_n[:, None] < seq_len) & m_valid[None, :]
+        pT = tl.where(validT, exp2(qkT - lse[None, :]), 0.0)  # [BLOCK_N, BLOCK_M]
 
-        dp = tl.dot(do, tl.trans(v), input_precision="ieee")  # [BLOCK_M, BLOCK_N]
-        ds = p * (dp - delta[:, None])  # [BLOCK_M, BLOCK_N]
-
-        dv += tl.dot(tl.trans(p).to(do.dtype), do, input_precision="ieee")  # [BLOCK_N, D]
-        dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision="ieee")  # [BLOCK_N, D]
+        dv += tl.dot(pT.to(do.dtype), do, input_precision="ieee")  # [BLOCK_N, D]
+        dpT = tl.dot(v, tl.trans(do), input_precision="ieee")  # [BLOCK_N, BLOCK_M]
+        dsT = pT * (dpT - delta[None, :])
+        dk += tl.dot(dsT.to(qT.dtype), tl.trans(qT), input_precision="ieee")  # [BLOCK_N, D]
 
     dk = dk * scale
     tl.store(DK + row + offs_n[:, None] * HEAD_DIM + offs_d[None, :], dk.to(DK.dtype.element_ty), mask=n_mask)
