@@ -60,14 +60,14 @@ def _jsd_kernel(
             Y_max = tl.max(Y, axis=0)
             Y_shifted = Y - Y_max
             Y_prob = tl.exp(Y_shifted) * tl.exp(Y_max)  # Compensate for the shift
-            loss = Y_prob * (Y - X)
+            loss = tl.where(Y_prob > 0.0, Y_prob * (Y - X), 0.0)
             dX = -Y_prob
         elif beta == 1.0:  # reverse KL
             X_max = tl.max(X, axis=0)
             X_shifted = X - X_max
             X_prob = tl.exp(X_shifted) * tl.exp(X_max)  # Compensate for the shift
-            loss = X_prob * (X - Y)
-            dX = loss + X_prob
+            loss = tl.where(X_prob > 0.0, X_prob * (X - Y), 0.0)
+            dX = tl.where(X_prob > 0.0, loss + X_prob, 0.0)
         else:
             max_val = tl.maximum(X, Y)
             X_shifted = X - max_val
@@ -83,8 +83,8 @@ def _jsd_kernel(
             beta_P = beta * P
             one_minus_beta_Q = (1 - beta) * Q
 
-            loss = beta_P * (Y - log_M) + one_minus_beta_Q * (X - log_M)
-            dX = one_minus_beta_Q * (X - log_M)
+            loss = tl.where(beta_P > 0.0, beta_P * (Y - log_M), 0.0) + tl.where(one_minus_beta_Q > 0.0, one_minus_beta_Q * (X - log_M), 0.0)
+            dX = tl.where(one_minus_beta_Q > 0.0, one_minus_beta_Q * (X - log_M), 0.0)
 
         # Pre-compute scaling factor
         scale = 1.0 / n_non_ignore
