@@ -5,6 +5,13 @@ import torch
 
 from torch.nn import functional as F
 
+from liger_kernel.chunked_loss.fp16_deferred_grads import GradCollector
+from liger_kernel.chunked_loss.fp16_deferred_grads import detach
+from liger_kernel.chunked_loss.fp16_deferred_grads import recompute_grads
+from liger_kernel.chunked_loss.fp16_deferred_grads import save_for_deferred_backward
+from liger_kernel.chunked_loss.fp16_deferred_grads import scale_loss
+from liger_kernel.chunked_loss.fp16_deferred_grads import should_defer_grads
+
 
 class LigerFusedLinearPreferenceBase(torch.autograd.Function):
     @abstractmethod
@@ -34,6 +41,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
         ref_weight=None,
         ref_bias=None,
         average_log_prob=True,
+        grad_scale=None,
         **loss_kwargs,
     ):
         """
@@ -65,8 +73,42 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
             ref_weight (torch.Tensor): Reference weight tensor. Shape: (vocab_size, hidden_size).
             ref_bias (torch.Tensor, optional): Reference bias tensor. Shape: (vocab_size,).
             average_log_prob (bool): Whether to average log probabilities or to sum them over the completion.
+            grad_scale (torch.Tensor, optional): Internal. Set when ``backward`` recomputes the gradients under
+                fp16: each chunk loss is multiplied by it (the upstream ``grad_output``) before differentiation.
             loss_kwargs (dict): Other possible arguments that a loss function might need
         """
+        needs_grad = _input.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+        if grad_scale is None and should_defer_grads(_input, weight, needs_grad):
+            # fp16: gradients formed here would be rounded to fp16 before grad_output (the GradScaler scale)
+            # is applied, and underflow. Compute only the loss now and the gradients in backward.
+            forward_kwargs = dict(
+                _input=_input,
+                weight=weight,
+                target=target,
+                bias=bias,
+                chunk_size=chunk_size,
+                ignore_index=ignore_index,
+                alpha=alpha,
+                beta=beta,
+                compute_nll_loss=compute_nll_loss,
+                nll_target=nll_target,
+                compiled=compiled,
+                use_ref_model=use_ref_model,
+                ref_input=ref_input,
+                ref_weight=ref_weight,
+                ref_bias=ref_bias,
+                average_log_prob=average_log_prob,
+                **loss_kwargs,
+            )
+            save_for_deferred_backward(
+                ctx, partial(LigerFusedLinearPreferenceBase.forward, cls), forward_kwargs, _input
+            )
+            return LigerFusedLinearPreferenceBase.forward(
+                cls,
+                ctx=GradCollector(),
+                **{**forward_kwargs, "_input": _input.detach(), "weight": weight.detach(), "bias": detach(bias)},
+            )
+
         # TODO: Tune CHUNK_SIZE to fully utilize the GPU
         CHUNK_SIZE = chunk_size
 
@@ -122,6 +164,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
             average_log_prob=average_log_prob,
             **loss_kwargs,
         )
+        compute_loss = scale_loss(compute_loss, grad_scale)
 
         if len(argnums) == 0:
 
@@ -307,6 +350,9 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_output):
+        if getattr(ctx, "deferred_grads", None) is not None:
+            grad_input, grad_weight, grad_bias = recompute_grads(ctx, grad_output[0][0])
+            return grad_input, grad_weight, None, grad_bias, None, None, None, None
         grad_input, grad_weight, grad_bias = ctx.saved_tensors
         if torch.ne(grad_output[0][0], torch.tensor(1.0, device=grad_output[0][0].device)):
             grad_input = grad_input * grad_output[0][0] if grad_input is not None else None
