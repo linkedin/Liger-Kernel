@@ -60,7 +60,8 @@ def test_qkv_views_out_of_place(seq_len, bsz, n_q, n_kv, head_dim, rotary_dim, s
     grad = torch.autograd.grad((q_out, k_out), qkv, (dq, dk))[0]
     ref_qkv = original.clone().requires_grad_()
     rq, rk, _ = ref_qkv.split([n_q, n_kv, n_kv], dim=2)
-    ref_grad = torch.autograd.grad((_rotate(rq, bcast, rotary_dim), _rotate(rk, bcast, rotary_dim)), ref_qkv, (dq, dk))[0]
+    ref_out = (_rotate(rq, bcast, rotary_dim), _rotate(rk, bcast, rotary_dim))
+    ref_grad = torch.autograd.grad(ref_out, ref_qkv, (dq, dk))[0]
     torch.testing.assert_close(grad, ref_grad, atol=atol, rtol=rtol)
     assert torch.equal(dq, dq_saved) and torch.equal(dk, dk_saved), "incoming gradients must not be modified"
 
