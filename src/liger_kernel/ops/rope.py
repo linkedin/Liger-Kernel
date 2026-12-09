@@ -311,3 +311,174 @@ class LigerRopeFunction(torch.autograd.Function):
         cos, sin = ctx.saved_tensors
         dq, dk = rope_backward(dq, dk, cos, sin, rotary_dim=ctx.rotary_dim)
         return dq, dk, None, None, None, None, None
+
+
+@triton.jit
+def _rope_strided_one(
+    x_ptr,
+    out_ptr,
+    x_off,
+    x_stride_h,
+    out_off,
+    cos_row,
+    sin_row,
+    n_h: tl.constexpr,
+    hd: tl.constexpr,
+    rd: tl.constexpr,
+    pad_h: tl.constexpr,
+    pad_rd: tl.constexpr,
+    pad_tail: tl.constexpr,
+    BACKWARD_PASS: tl.constexpr,
+):
+    h = tl.arange(0, pad_h)[:, None]
+    c = tl.arange(0, pad_rd // 2)[None, :]
+    mask = (h < n_h) & (c < rd // 2)
+    src_1 = x_ptr + x_off + h * x_stride_h + c
+    dst_1 = out_ptr + out_off + h * hd + c
+    x1 = tl.load(src_1, mask=mask, other=0).to(tl.float32)
+    x2 = tl.load(src_1 + rd // 2, mask=mask, other=0).to(tl.float32)
+    if BACKWARD_PASS:
+        y1 = x1 * cos_row + x2 * sin_row
+        y2 = x2 * cos_row - x1 * sin_row
+    else:
+        y1 = x1 * cos_row - x2 * sin_row
+        y2 = x2 * cos_row + x1 * sin_row
+    out_ty = out_ptr.dtype.element_ty
+    tl.store(dst_1, y1.to(out_ty), mask=mask)
+    tl.store(dst_1 + rd // 2, y2.to(out_ty), mask=mask)
+    if rd < hd:
+        # Partial RoPE: the dims past rotary_dim pass through unchanged.
+        t = tl.arange(0, pad_tail)[None, :]
+        tmask = (h < n_h) & (t < hd - rd)
+        tail = tl.load(x_ptr + x_off + h * x_stride_h + rd + t, mask=tmask, other=0)
+        tl.store(out_ptr + out_off + h * hd + rd + t, tail.to(out_ty), mask=tmask)
+
+
+@triton.jit
+def _triton_rope_strided(
+    q_ptr,
+    k_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    cos_ptr,
+    sin_ptr,
+    cos_row_stride,
+    q_stride_0,
+    q_stride_1,
+    q_stride_h,
+    k_stride_0,
+    k_stride_1,
+    k_stride_h,
+    dim1,
+    SEQ_DIM: tl.constexpr,
+    n_qh: tl.constexpr,
+    n_kh: tl.constexpr,
+    hd: tl.constexpr,
+    rd: tl.constexpr,
+    pad_qh: tl.constexpr,
+    pad_kh: tl.constexpr,
+    pad_rd: tl.constexpr,
+    pad_tail: tl.constexpr,
+    BACKWARD_PASS: tl.constexpr,
+):
+    # One program per token. Tokens are the first two dims of q/k ([S, B] or [B, S]),
+    # read through arbitrary strides (e.g. Q/K views of a fused QKV projection) and
+    # written to fresh contiguous outputs, so no input is copied or modified.
+    pid = tl.program_id(0).to(tl.int64)
+    i0 = pid // dim1
+    i1 = pid % dim1
+    if SEQ_DIM == 0:
+        s = i0
+    else:
+        s = i1
+    c = tl.arange(0, pad_rd // 2)
+    cmask = c < rd // 2
+    cos_row = tl.load(cos_ptr + s * cos_row_stride + c, mask=cmask, other=0).to(tl.float32)[None, :]
+    sin_row = tl.load(sin_ptr + s * cos_row_stride + c, mask=cmask, other=0).to(tl.float32)[None, :]
+    _rope_strided_one(
+        q_ptr, q_out_ptr, i0 * q_stride_0 + i1 * q_stride_1, q_stride_h, pid * (n_qh * hd),
+        cos_row, sin_row, n_qh, hd, rd, pad_qh, pad_rd, pad_tail, BACKWARD_PASS,
+    )  # fmt: skip
+    _rope_strided_one(
+        k_ptr, k_out_ptr, i0 * k_stride_0 + i1 * k_stride_1, k_stride_h, pid * (n_kh * hd),
+        cos_row, sin_row, n_kh, hd, rd, pad_kh, pad_rd, pad_tail, BACKWARD_PASS,
+    )  # fmt: skip
+
+
+def _strided_rows(x):
+    """Last dim must be unit-stride; any other layout of the 4 dims is read in place."""
+    return x if x.stride(-1) == 1 else x.contiguous()
+
+
+def _rope_strided(q, k, cos, sin, rotary_dim, seq_dim, backward):
+    if q.ndim != 4 or k.ndim != 4 or q.shape[:2] != k.shape[:2] or q.size(-1) != k.size(-1):
+        raise ValueError("q and k must be 4D with matching token dims and head_dim")
+    if seq_dim not in (0, 1):
+        raise ValueError(f"seq_dim must be 0 ([S, B, H, D]) or 1 ([B, S, H, D]); got {seq_dim}")
+    q, k = _strided_rows(q), _strided_rows(k)
+    head_dim = q.size(-1)
+    seq_len = q.size(seq_dim)
+    if cos.ndim != 2 or cos.shape != sin.shape or cos.size(0) != seq_len:
+        raise ValueError(f"cos/sin must be [seq_len={seq_len}, R] tables; got {tuple(cos.shape)}")
+    if rotary_dim is None:
+        rotary_dim = min(2 * cos.size(-1), head_dim)
+    if rotary_dim % 2 or not 0 < rotary_dim <= head_dim or cos.size(-1) < rotary_dim // 2:
+        raise ValueError(f"invalid rotary_dim={rotary_dim} for head_dim={head_dim}, cos width {cos.size(-1)}")
+    cos = cos if cos.stride(-1) == 1 else cos.contiguous()
+    sin = sin if sin.stride(-1) == 1 and sin.stride(0) == cos.stride(0) else sin.contiguous()
+    if sin.stride(0) != cos.stride(0):
+        cos = cos.contiguous()
+    q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    k_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+    n_tokens = q.size(0) * q.size(1)
+    if n_tokens == 0:
+        return q_out, k_out
+    n_qh, n_kh = q.size(2), k.size(2)
+    tail = head_dim - rotary_dim
+    _triton_rope_strided[(n_tokens,)](
+        q, k, q_out, k_out, cos, sin, cos.stride(0),
+        q.stride(0), q.stride(1), q.stride(2),
+        k.stride(0), k.stride(1), k.stride(2),
+        q.size(1),
+        SEQ_DIM=seq_dim,
+        n_qh=n_qh,
+        n_kh=n_kh,
+        hd=head_dim,
+        rd=rotary_dim,
+        pad_qh=triton.next_power_of_2(n_qh),
+        pad_kh=triton.next_power_of_2(n_kh),
+        pad_rd=triton.next_power_of_2(rotary_dim),
+        pad_tail=triton.next_power_of_2(max(tail, 1)),
+        BACKWARD_PASS=backward,
+        num_warps=4 if n_qh * rotary_dim >= 4096 else 2,
+    )  # fmt: skip
+    return q_out, k_out
+
+
+class LigerStridedRopeFunction(torch.autograd.Function):
+    """
+    Out-of-place split-half RoPE for token-major layouts ([S, B, H, D] or [B, S, H, D]).
+
+    Unlike LigerRopeFunction, it never writes its inputs and reads q/k through their
+    strides, so Q/K views of one fused QKV projection (Megatron-LM's SBHD layout) need
+    no copy. Q and K are rotated in one launch, and the gradients are fresh tensors.
+
+    cos/sin: [seq_len, R] tables holding the first rotary_dim / 2 angles; a duplicated
+    `cat(freqs, freqs)` table of width rotary_dim also works (only its first half is read).
+    Fold any attention scaling (e.g. YaRN mscale) into cos/sin. The rotation is computed
+    in fp32; pass fp32 tables for the most accurate result.
+    """
+
+    @staticmethod
+    def forward(ctx, q, k, cos, sin, rotary_dim=None, seq_dim=0):
+        q_out, k_out = _rope_strided(q, k, cos, sin, rotary_dim, seq_dim, backward=False)
+        ctx.save_for_backward(cos, sin)
+        ctx.rotary_dim = rotary_dim
+        ctx.seq_dim = seq_dim
+        return q_out, k_out
+
+    @staticmethod
+    def backward(ctx, dq, dk):
+        cos, sin = ctx.saved_tensors
+        dq, dk = _rope_strided(dq, dk, cos, sin, ctx.rotary_dim, ctx.seq_dim, backward=True)
+        return dq, dk, None, None, None, None
