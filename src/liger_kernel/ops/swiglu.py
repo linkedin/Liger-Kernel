@@ -329,7 +329,11 @@ def _swiglu_fused_gate_up_forward_kernel(
     # Gate occupies columns [0, ffn_size), up occupies [ffn_size, 2 * ffn_size) of the same row.
     gate = tl.load(y_ptr + col_offsets, mask=mask, other=0).to(tl.float32)
     up = tl.load(y_ptr + ffn_size + col_offsets, mask=mask, other=0)
-    tl.store(c_ptr + col_offsets, silu(gate).cast(up.dtype) * up, mask=mask)
+    # Multiply in fp32 and round once, as Megatron's native and Transformer Engine SwiGLU do.
+    # Rounding silu(gate) to bf16/fp16 first (the HF-parity rule of LigerSiLUMulFunction)
+    # roughly doubles the forward error for low-precision activations.
+    c = silu(gate) * up.to(tl.float32)
+    tl.store(c_ptr + col_offsets, c.to(up.dtype), mask=mask)
 
 
 @triton.jit
