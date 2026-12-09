@@ -165,8 +165,14 @@ def rope_forward(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=
 
     # Kernel indexes [B, S, H, D]. A size-1 sequence needs its token stride
     # rebuilt; contiguous() alone leaves stride(1) == head_dim.
-    q, q_row_stride = _token_row(q.transpose(1, 2))
-    k, k_row_stride = _token_row(k.transpose(1, 2))
+    if unsqueeze_dim == 1:
+        q, q_row_stride = _token_row(q.transpose(1, 2))
+        k, k_row_stride = _token_row(k.transpose(1, 2))
+    elif unsqueeze_dim == 2:
+        q, q_row_stride = _token_row(q)
+        k, k_row_stride = _token_row(k)
+    else:
+        raise ValueError(f'Unsupported unsqueeze_dim={unsqueeze_dim}; expected 1 or 2')
 
     batch_size, seq_len, n_q_head, head_dim = q.shape
     n_kv_head = k.shape[2]
@@ -207,7 +213,7 @@ def rope_forward(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=
         BLOCK_SIZE=BLOCK_SIZE,
         BACKWARD_PASS=False,
     )
-    return q.transpose(1, 2), k.transpose(1, 2), cos, sin
+    return (q.transpose(1, 2), k.transpose(1, 2), cos, sin) if unsqueeze_dim == 1 else (q, k, cos, sin)
 
 
 def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=None):
@@ -225,8 +231,14 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
         cos = cos.unsqueeze(0)
         sin = sin.unsqueeze(0)
 
-    dq, dq_row_stride = _token_row(dq.transpose(1, 2))
-    dk, dk_row_stride = _token_row(dk.transpose(1, 2))
+    if unsqueeze_dim == 1:
+        dq, dq_row_stride = _token_row(dq.transpose(1, 2))
+        dk, dk_row_stride = _token_row(dk.transpose(1, 2))
+    elif unsqueeze_dim == 2:
+        dq, dq_row_stride = _token_row(dq)
+        dk, dk_row_stride = _token_row(dk)
+    else:
+        raise ValueError(f'Unsupported unsqueeze_dim={unsqueeze_dim}; expected 1 or 2')
 
     batch_size, seq_len, n_q_head, head_dim = dq.shape
     cos_batch_size = cos.shape[0]
@@ -268,7 +280,7 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
         BLOCK_SIZE=BLOCK_SIZE,
         BACKWARD_PASS=True,
     )
-    return dq.transpose(1, 2), dk.transpose(1, 2)
+    return (dq.transpose(1, 2), dk.transpose(1, 2)) if unsqueeze_dim == 1 else (dq, dk)
 
 
 class LigerRopeFunction(torch.autograd.Function):
@@ -297,6 +309,7 @@ class LigerRopeFunction(torch.autograd.Function):
         q, k, cos, sin = rope_forward(q, k, cos, sin, position_ids, unsqueeze_dim, rotary_dim)
         ctx.save_for_backward(cos, sin)
         ctx.rotary_dim = rotary_dim
+        ctx.unsqueeze_dim = unsqueeze_dim
         return q, k
 
     @staticmethod
@@ -309,5 +322,5 @@ class LigerRopeFunction(torch.autograd.Function):
         """
 
         cos, sin = ctx.saved_tensors
-        dq, dk = rope_backward(dq, dk, cos, sin, rotary_dim=ctx.rotary_dim)
+        dq, dk = rope_backward(dq, dk, cos, sin, unsqueeze_dim=ctx.unsqueeze_dim, rotary_dim=ctx.rotary_dim)
         return dq, dk, None, None, None, None, None
