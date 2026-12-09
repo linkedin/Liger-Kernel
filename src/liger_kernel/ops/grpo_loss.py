@@ -651,6 +651,8 @@ class GrpoLossFunction(torch.autograd.Function):
 
         B, L_ADD_1, N = logits.shape
         L = L_ADD_1 - 1
+        if completion_ids.shape[1] != L:
+            completion_ids = completion_ids[:, -L:].contiguous()
 
         if advantages.ndim != 1 or advantages.shape[0] != B:
             raise ValueError("advantages must have shape (B,)")
