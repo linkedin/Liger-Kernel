@@ -70,6 +70,7 @@ class TorchMultiTokenAttention(torch.nn.Module):
         (2, 4, 4, 8, 3, 1),
         (1, 2, 2, 5, 1, 1),
         (3, 6, 6, 6, 3, 1),
+        (1, 2, 2, 1100, 3, 1),  # L > 1024: the mask tile must stay under Triton's numel limit
     ],
 )
 @pytest.mark.parametrize("bias", [True, False])
@@ -140,6 +141,7 @@ def test_multi_token_attention_correctness(B, C_in, C_out, L, K, groups, bias, d
         (2, 4, 4, 8, 3, 1),
         (1, 2, 2, 5, 1, 1),
         (3, 6, 6, 6, 3, 1),
+        (1, 2, 2, 1100, 3, 1),  # L > 1024: the mask tile must stay under Triton's numel limit
     ],
 )
 @pytest.mark.parametrize("bias", [True, False])
@@ -235,6 +237,7 @@ class TorchSparseMultiTokenAttention(TorchMultiTokenAttention):
         (2, 4, 4, 8, 3, 1),
         (1, 2, 2, 5, 1, 1),
         (3, 6, 6, 6, 3, 1),
+        (1, 2, 2, 1100, 3, 1),  # L > 1024: the mask tile must stay under Triton's numel limit
     ],
 )
 @pytest.mark.parametrize("bias", [True, False])
@@ -300,6 +303,7 @@ def test_sparse_multi_token_attention_correctness(B, C_in, C_out, L, K, groups, 
         (2, 4, 4, 8, 3, 1),
         (1, 2, 2, 5, 1, 1),
         (3, 6, 6, 6, 3, 1),
+        (1, 2, 2, 1100, 3, 1),  # L > 1024: the mask tile must stay under Triton's numel limit
     ],
 )
 @pytest.mark.parametrize("bias", [True, False])
