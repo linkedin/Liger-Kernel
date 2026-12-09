@@ -129,7 +129,12 @@ def fused_linear_cross_entropy_forward(
 
     # TODO: evaluate how CUDA synchronization caused by .item() affects the speed
     target_mask = target != ignore_index
-    total_n_non_ignore = target_mask.sum().item()
+    oob_mask = target_mask & ((target < 0) | (target >= V))
+    total_n_non_ignore, n_oob = torch.stack([target_mask.sum(), oob_mask.sum()]).tolist()
+    if n_oob > 0:
+        valid_targets = target.masked_select(target_mask)
+        assert valid_targets.max() < V, f"Target {valid_targets.max()} is out of bounds. Expected < {V}"
+        assert valid_targets.min() >= 0, f"Target {valid_targets.min()} is out of bounds. Expected >= 0"
     total_sum_non_ignore_ce_weight = total_n_non_ignore
     ce_weight_sum = 0.0
     if ce_weight is not None:
