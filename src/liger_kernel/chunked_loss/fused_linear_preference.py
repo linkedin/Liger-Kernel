@@ -267,6 +267,12 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
             )
             target_chunk = torch.cat([chosen_target_chunk, rejected_target_chunk], dim=0)
 
+            # chosen_nll_target_chunk is a view of nll_target, which compute_loss also receives as full_nll_target. Handing torch.compile a
+            # tensor and a view of it makes the recompile for a new batch size fail inside Dynamo
+            # (InternalTorchDynamoError: IndexError in produce_guards, seen on torch 2.10 and 2.11).
+            # Copying the small chunk removes the alias.
+            if compiled and chosen_nll_target_chunk is not None:
+                chosen_nll_target_chunk = chosen_nll_target_chunk.clone()
             # mark input_chunk, target_chunk, and target dimension 1 as dynamic to prevent torch.compile recompilation
             torch._dynamo.mark_dynamic(input_chunk, 1)
             torch._dynamo.mark_dynamic(target_chunk, 1)
