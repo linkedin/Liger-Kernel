@@ -292,3 +292,21 @@ def test_orpo_frozen_weight(compiled):
     assert weight_lora.grad is None
     assert_verbose_allclose(loss_full, loss_lora, atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(input_full.grad, input_lora.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_compiled_recompile_for_new_batch_size_with_nll_target():
+    # nll_target chunks are views of a tensor that is also passed whole into the compiled step;
+    # the recompile for a second batch size used to raise InternalTorchDynamoError.
+    torch._dynamo.reset()
+    H, V, T = 64, 128, 16
+    lin = torch.nn.Linear(H, V, bias=False, device=device)
+    loss_fn = LigerFusedLinearORPOLoss(compiled=True)
+    with torch._inductor.config.patch(fx_graph_cache=False), torch._functorch.config.patch(enable_autograd_cache=False):
+        for B in (2, 4):
+            x = torch.randn(B, T, H, device=device, requires_grad=True)
+            y = torch.randint(0, V, (B, T), device=device)
+            nll_target = torch.randint(0, V, (B, T), device=device)
+            loss = loss_fn(lin.weight, x, y, nll_target=nll_target)[0]
+            loss.backward()
+            assert torch.isfinite(loss)
+            assert x.grad is not None and torch.isfinite(x.grad).all()
