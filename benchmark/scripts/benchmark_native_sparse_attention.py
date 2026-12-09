@@ -11,6 +11,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from benchmark_model_configs import MODEL_REGISTRY
 from benchmark_model_configs import build_model_config_sweep
@@ -29,7 +30,9 @@ device = infer_device()
 
 
 class DenseCausalAttention(nn.Module):
-    """Standard dense causal GQA attention — the O(S^2) baseline NSA replaces."""
+    """Dense causal GQA attention via ``F.scaled_dot_product_attention`` (FlashAttention
+    backend where available) — the O(S^2)-compute baseline NSA replaces. Using SDPA keeps
+    the baseline's memory linear in S, so the sweep does not OOM on the torch side."""
 
     def __init__(self, hidden_size, num_heads, num_kv_heads, head_dim, bias=False):
         super().__init__()
@@ -50,10 +53,7 @@ class DenseCausalAttention(nn.Module):
         group = self.num_heads // self.num_kv_heads
         k = k.repeat_interleave(group, dim=1)
         v = v.repeat_interleave(group, dim=1)
-        scores = torch.matmul(q, k.transpose(-1, -2)).float() * self.scale
-        causal = torch.arange(s, device=x.device).view(s, 1) >= torch.arange(s, device=x.device).view(1, s)
-        scores = scores.masked_fill(~causal, float("-inf"))
-        out = torch.matmul(torch.softmax(scores, dim=-1).to(v.dtype), v)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.scale)
         out = out.transpose(1, 2).contiguous().view(b, s, self.num_heads * self.head_dim)
         return self.o_proj(out)
 
