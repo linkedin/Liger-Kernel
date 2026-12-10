@@ -267,6 +267,30 @@ def test_correctness_functional(bsz, seq_len, size, dtype, atol, rtol):
     assert torch.allclose(b1.grad, b2.grad, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_torch_compile_matches_eager(dtype):
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        hidden_size=128,
+        intermediate_size=256,
+        hidden_act="gelu_pytorch_tanh",
+    )
+    model = LigerGEGLUMLP(config).to(device=device, dtype=dtype)
+    compiled = torch.compile(model)
+    x1 = torch.randn(2, 16, 128, device=device, dtype=dtype, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+
+    expected = model(x1)
+    actual = compiled(x2)
+
+    atol, rtol = (1e-5, 1e-5) if dtype == torch.float32 else (1e-2, 1e-2)
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    expected.sum().backward()
+    actual.sum().backward()
+    torch.testing.assert_close(x2.grad, x1.grad, atol=atol, rtol=rtol)
+
+
 # ---------------------------------------------------------------------------
 # Gemma 4 double-wide MLP edge cases
 # ---------------------------------------------------------------------------
