@@ -223,6 +223,10 @@ def fused_ce_tvd_forward(
     target: torch.Tensor,
     ignore_index: int,
 ):
+    student_logits = student_logits.contiguous()
+    teacher_logits = teacher_logits.contiguous()
+    target = target.contiguous()
+
     BT, V = student_logits.shape
 
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
@@ -267,6 +271,16 @@ def fused_ce_tvd_backward(
     sigma: torch.Tensor,
     ignore_index: int,
 ) -> torch.Tensor:
+    grad_ce = grad_ce.contiguous()
+    grad_tvd = grad_tvd.contiguous()
+    student_logits = student_logits.contiguous()
+    teacher_logits = teacher_logits.contiguous()
+    target = target.contiguous()
+    ce = ce.contiguous()
+    student_lse = student_lse.contiguous()
+    teacher_lse = teacher_lse.contiguous()
+    sigma = sigma.contiguous()
+
     BT, V = student_logits.shape
 
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
