@@ -217,3 +217,40 @@ def test_dominant_target_does_not_collapse(dtype, rtol):
     assert_cross_entropy_does_not_collapse(
         lambda x, y, reduction: LigerFusedCETVDFunction.apply(x, torch.randn_like(x), y)[0], dtype, rtol, device
     )
+
+
+def test_fused_ce_tvd_non_contiguous_inputs():
+    from liger_kernel.ops.fused_ce_tvd import fused_ce_tvd_backward
+    from liger_kernel.ops.fused_ce_tvd import fused_ce_tvd_forward
+
+    torch.manual_seed(0)
+    BT, V = 8, 64
+    student = torch.randn(BT, V * 2, device=device, dtype=torch.float32)[:, ::2]
+    teacher = torch.randn(BT, V * 2, device=device, dtype=torch.float32)[:, ::2]
+    target = torch.randint(0, V, (BT * 2,), device=device, dtype=torch.long)[::2]
+    grad_ce = torch.randn(BT * 2, device=device, dtype=torch.float32)[::2]
+    grad_tvd = torch.randn(BT * 2, device=device, dtype=torch.float32)[::2]
+
+    ce, tvd, s_lse, t_lse, sigma = fused_ce_tvd_forward(student, teacher, target, -100)
+    grad_student = fused_ce_tvd_backward(grad_ce, grad_tvd, student, teacher, target, ce, s_lse, t_lse, sigma, -100)
+
+    ce_ref, tvd_ref, s_lse_ref, t_lse_ref, sigma_ref = fused_ce_tvd_forward(
+        student.contiguous(), teacher.contiguous(), target.contiguous(), -100
+    )
+    grad_student_ref = fused_ce_tvd_backward(
+        grad_ce.contiguous(),
+        grad_tvd.contiguous(),
+        student.contiguous(),
+        teacher.contiguous(),
+        target.contiguous(),
+        ce_ref,
+        s_lse_ref,
+        t_lse_ref,
+        sigma_ref,
+        -100,
+    )
+
+    torch.testing.assert_close(ce, ce_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(tvd, tvd_ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(grad_student, grad_student_ref, atol=1e-6, rtol=1e-5)
+
