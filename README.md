@@ -137,20 +137,21 @@ pip3 install torch torchvision --index-url https://download.pytorch.org/whl/rocm
 
 #### Ascend NPU
 
-- `torch == 2.9.0`
-- `torch_npu == 2.9.0`
-- `triton-ascend == 3.2.2` Install from the Ascend PyPI mirror (not on default PyPI).
+- `torch == 2.10.0`
+- `torch_npu == 2.10.0.post7`
+- `torchvision == 0.25.0`
+- `triton-ascend == 3.6.0` Install from the Ascend PyPI mirror (not on default PyPI).
 - `CANN == 9.1.0`
 
 ```bash
-pip install -e ".[dev]" --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple
+pip install -e ".[dev]" --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 ### Optional Dependencies
 
 - `transformers >= 5.0.0`: Required if you plan to use the transformers models patching APIs. The specific model you are working will dictate the minimum version of transformers.
-- `cuda-tile`: Required when enabling the optional cuTile backend on CUDA. Use this when your environment already provides CUDA Toolkit 13.1 or newer, or an existing tileiras compiler installation.
-- `cuda-tile[tileiras]`: Required when enabling the optional cuTile backend with the tileiras compiler installed directly into your Python environment.
+- `cuda-tile >= 1.5.0`: Required when enabling the optional cuTile backend on CUDA with an existing compatible tileiras compiler. Hopper (SM90) requires CUDA Toolkit 13.3 or newer.
+- `cuda-tile[tileiras]`: Required when enabling the optional cuTile backend with the tileiras compiler installed directly into your Python environment. Liger's `cutile-tileiras` extra also requires CUDA Toolkit 13.3 or newer to install matching Hopper-capable compiler tools.
 - `nvidia-cutlass-dsl >= 4.6.0`: Required when enabling the optional CuTe DSL backend on CUDA (the CUDA-only Python DSL shipped with NVIDIA CUTLASS, `import cutlass.cute`). Targets Hopper (SM90) and Blackwell (SM100/SM110).
 - `liger-cute-kernels`: Native CUTLASS + NVSHMEM kernels for Hopper and Blackwell, installed at the exact matching Liger version by the `lck` extra.
 
@@ -170,8 +171,9 @@ $ pip install "liger-kernel[lck]" "liger-cute-kernels[cu12]"
 ```
 
 The native LCK release wheel build remains on **CUDA 12.9** (CUDA Toolkit 12.9.1).
-The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.6.5`; `cu13`
-installs `nvidia-nvshmem-cu13==3.6.5` for CUDA 13 source builds. Plain
+The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.4.5`; `cu13`
+installs `nvidia-nvshmem-cu13==3.4.5` for CUDA 13 source builds, matching
+the NVSHMEM version required by PyTorch 2.13/2.14 CUDA 13 packages. Plain
 `liger-cute-kernels` does not install NVSHMEM. Select only one extra, matching
 the native wheel's build toolkit: extras select dependencies, not a different
 compiled wheel. CUDA 13 source builds currently work for Hopper, but the
@@ -255,7 +257,7 @@ The `cutedsl` extra also pulls in `apache-tvm-ffi`, which lets compiled kernels 
 
 ### Fused Scaled Cross Entropy
 
-`LigerFusedLinearScaledCrossEntropyFunction` is an additional per-token operator, not a replacement for the reduction-oriented Triton `LigerFusedLinearCrossEntropyFunction`. It takes `input[M, H]`, `weight[V, H]`, and `target[M]`, applies `logits / temperature`, and returns FP32 negative log-likelihood `[M]` plus optional differentiable vocabulary entropy `[M]` in the input dtype. Reductions remain in PyTorch, and rows whose target equals `ignore_index` contribute zero outputs and gradients.
+`LigerFusedLinearScaledCrossEntropyFunction` is an additional per-token operator, not a replacement for the reduction-oriented Triton `LigerFusedLinearCrossEntropyFunction`. It takes `input[M, H]`, `weight[V, H]`, and `target[M]`, applies `logits / temperature`, and returns FP32 negative log-likelihood `[M]` plus optional differentiable FP32 vocabulary entropy `[M]`, independent of the input dtype. Reductions remain in PyTorch, and rows whose target equals `ignore_index` contribute zero outputs and gradients.
 
 ```python
 from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
@@ -268,11 +270,14 @@ loss = nll.sum() / (target != -100).sum().clamp_min(1)
 
 The implementations share this public contract but use different schedules:
 
+Both this operator and `LigerFusedLinearScaledCrossEntropyTPFunction` accept a trailing `accum_dtype` argument: `None` (the default), the weight dtype, or `torch.float32`. The default retains weight-dtype accumulation, matching Liger's other fused linear losses. Set `accum_dtype=torch.float32` to keep each `dW` partial and the sum across token chunks/waves in FP32, then cast once to the weight dtype. This improves long-sequence weight-gradient accuracy at the cost of an FP32 weight-sized buffer and a final cast; it does not change forward, `dZ`, `dX`, or TP communication precision. The option is supported by CuTe SM90/SM100, cuTile, native TP, and the PyTorch fallbacks without changing backend selection. Native TP requires a matching `liger_cute_kernels` build with FP32 `dW` support.
+
 - **cuTile** (`LIGER_KERNEL_IMPL=cutile`) supports matching floating-point `input` and `weight` tensors on CUDA and a finite positive scalar `temperature`. The portable temporary-logits budget is 256 MiB. Large FP16/BF16 Blackwell workloads (`M >= 4096`, `V >= 131072`) automatically use 512 MiB to improve GEMM utilization. Set `LIGER_CUTILE_SCALED_CE_WORKSPACE_MB` to another positive MiB value for workload-specific tuning; for example, 1024 can help large combined NLL-plus-entropy workloads but is not universally faster. Backward reuses one workspace and writes `dX` and accumulates `dW` directly into their final tensors. `m_tiles_per_cluster` is accepted for API compatibility but does not change the cuTile schedule.
 - **CuTe SM90** uses `LigerFusedScaledCrossEntropySM90Function` for BF16 inputs on Hopper. Its sole forward uses the fixed cluster-M2 N160 fragment kernel, with a measured split-N lookup for profiled long-sequence shapes, and never writes logits to HBM; `m_tiles_per_cluster` remains accepted for API compatibility but does not change that schedule. Backward runs `dZ`, `dX`, and `dW` in one persistent cluster kernel with a reusable 1024-token `dZ` workspace.
-- **Fallback** uses a 512-token chunked PyTorch implementation adapted from Verl's fused PPO formulas when the default frontend cannot use the SM90 kernel.
+- **CuTe SM100** uses `LigerFusedScaledCrossEntropySM100Function` for BF16 inputs on B200 (SM100) and B300 (SM103). The default frontend selects it automatically when `nvidia-cutlass-dsl>=4.6.0` and `cutlass.cute` are available, without a `LIGER_KERNEL_IMPL` override or cuTile dependency. Set `LIGER_DISABLE_SM100_SCALED_CE=1` to use the PyTorch fallback through this frontend without changing other operators or explicitly selected backends. Forward reduces projection fragments into compact FP32 row statistics without writing logits to HBM. Large projections (padded `H >= 4096`, `V >= 32768`) process at most 4096 tokens per launch to improve L2 reuse; smaller projections retain a single launch. Backward recomputes projection chunks and reuses a 512 MiB BF16 `dZ` workspace (2048 tokens at `V=131072`, or at least one token tile for exceptionally large vocabularies). For suitable long-reduction shapes, wide `dX` tiles reuse `dZ` across adjacent hidden-output tiles and write BF16 directly; other shapes retain the original tile. Native CuTe DSL GEMMs accumulate products in FP32; by default, weight-gradient partials are rounded to BF16 and accumulated across chunks in BF16. This is a non-TP operator: it does not require NVSHMEM or a process group.
+- **Fallback** uses a 512-token chunked PyTorch implementation adapted from Verl's fused PPO formulas when the default frontend does not select a native implementation. Blackwell inputs with unsupported dtypes, or with missing, outdated, or unimportable CuTe DSL, retain this path. Unavailable native dependencies produce a one-time warning.
 
-All three non-TP implementations can additionally return differentiable log-probabilities for a small, shared set of vocabulary IDs:
+All four non-TP implementations can additionally return differentiable log-probabilities for a small, shared set of vocabulary IDs:
 
 ```python
 selected_token_ids = torch.tensor([no_token_id, yes_token_id], device=x.device, dtype=torch.int64)
@@ -281,7 +286,34 @@ nll, entropy, selected_log_probs = LigerFusedLinearScaledCrossEntropyFunction.ap
 )  # [M], [M], [M, 2]
 ```
 
-`selected_token_ids[K]` is optional, must be on the weight's device, and preserves the requested order and duplicates.
+Only the non-TP cuTile implementation also accepts per-token IDs of shape `[M, K]`.
+Row `i` queries the IDs for flattened input token `i`, with the same number of queries `K` in every row.
+The public frontend automatically selects cuTile for these requests with BF16 or FP32 inputs on
+Hopper (SM90) and Blackwell (SM100/SM103); no backend-selection environment variable is needed.
+Install the `cutile-tileiras` extra (Hopper requires tileiras >= 13.3). Missing cuTile/compiler support,
+unsupported devices or dtypes, and an incompatible explicit `LIGER_KERNEL_IMPL` selection raise an error
+rather than selecting an implementation that cannot handle per-token IDs.
+This capability-based routing is temporary until the other DSLs support per-token queries.
+Requests without per-token IDs retain the existing default selection.
+For example:
+
+```python
+import torch
+from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
+
+x = torch.randn(3, 16, device="cuda", dtype=torch.bfloat16)
+weight = torch.randn(32, 16, device=x.device, dtype=x.dtype)
+target = torch.tensor([4, -100, 9], device=x.device)
+ids = torch.tensor([[4, 7], [2, 6], [9, 9]], device=x.device)  # [M=3, K=2]
+
+nll, selected_log_probs = LigerFusedLinearScaledCrossEntropyFunction.apply(
+    x, weight, target, selected_token_ids=ids
+)
+valid_log_probs = selected_log_probs[target != -100]  # mask ignored rows before computing a loss
+```
+
+For either ID shape, `selected_token_ids` is optional and must be an int64 tensor on the weight's device.
+The output preserves the requested order and duplicates. Backward sums the gradient contributions from repeated IDs within a row.
 The additional output is FP32 and uses the same full-vocabulary normalizer and temperature as NLL.
 Targets need not be in the selected set. Ignored rows return zeros and contribute no gradients; consumers must mask these rows before applying their own loss.
 With entropy disabled, the return is `(nll, selected_log_probs)`; omitting the IDs preserves the original return type.
