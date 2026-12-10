@@ -18,12 +18,6 @@ from liger_kernel.utils import infer_device
 
 device = infer_device()
 
-if device == "npu":
-    from liger_kernel.ops.backends._ascend.ops.fused_moe import compute_routing_metadata
-else:
-    from liger_kernel.ops.fused_moe import compute_routing_metadata
-
-
 # ---------------------------------------------------------------------------
 # Reference implementation (original Python loop)
 # ---------------------------------------------------------------------------
@@ -81,6 +75,13 @@ def _make_inputs(T, E, H, intermediate_dim, K, dtype, device, seed=42):
     ],
 )
 def test_routing_metadata_invariants(T, E, K):
+    if LigerFusedMoEFunction.__module__.startswith("liger_kernel.ops.tilelang."):
+        pytest.skip("Routing metadata layout is specific to the Triton implementation")
+    if device == "npu":
+        from liger_kernel.ops.backends._ascend.ops.fused_moe import compute_routing_metadata
+    else:
+        from liger_kernel.ops.fused_moe import compute_routing_metadata
+
     torch.manual_seed(0)
     logits = torch.randn(T, E, device=device)
     top_k_index = torch.topk(logits, K, dim=-1).indices.to(torch.int32)
