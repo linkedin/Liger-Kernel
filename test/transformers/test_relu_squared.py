@@ -6,6 +6,8 @@ from test.utils import set_seed
 from test.utils import supports_bfloat16
 
 from liger_kernel.ops.relu_squared import LigerReLUSquaredFunction
+from liger_kernel.ops.relu_squared import relu_squared_backward
+from liger_kernel.ops.relu_squared import relu_squared_forward
 from liger_kernel.transformers.functional import liger_relu_squared
 from liger_kernel.transformers.relu_squared import LigerReLUSquared
 from liger_kernel.utils import infer_device
@@ -112,3 +114,22 @@ def test_liger_relu_squared_functional(shape, dtype, atol, rtol):
     output1.backward(grad_output)
     output2.backward(grad_output)
     assert_verbose_allclose(x1.grad, x2.grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype, atol, rtol", [(torch.float32, 1e-5, 1e-5)])
+def test_liger_relu_squared_ops_non_contiguous(dtype, atol, rtol):
+    # Column-strided 2D view (stride(-1) == 2)
+    x_col = torch.randn(16, 128, device=device, dtype=dtype)[:, ::2]
+    dy_col = torch.randn(16, 128, device=device, dtype=dtype)[:, ::2]
+    # Transposed 2D view (stride == (1, 16))
+    x_t = torch.randn(64, 16, device=device, dtype=dtype).t()
+    dy_t = torch.randn(64, 16, device=device, dtype=dtype).t()
+    # Transposed 3D view (non-viewable without contiguous())
+    x_3d = torch.randn(4, 8, 64, device=device, dtype=dtype).transpose(0, 1)
+    dy_3d = torch.randn(4, 8, 64, device=device, dtype=dtype).transpose(0, 1)
+
+    for x, dy in [(x_col, dy_col), (x_t, dy_t), (x_3d, dy_3d)]:
+        ref_y = torch.square(torch.nn.functional.relu(x))
+        ref_dx = dy * 2 * torch.nn.functional.relu(x)
+        assert_verbose_allclose(relu_squared_forward(x), ref_y, rtol=rtol, atol=atol)
+        assert_verbose_allclose(relu_squared_backward(x, dy), ref_dx, rtol=rtol, atol=atol)
