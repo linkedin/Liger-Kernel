@@ -178,3 +178,27 @@ class LigerRMSNormForQwen3Next(LigerRMSNorm):
         self, hidden_size, eps=1e-6, offset=1.0, casting_mode="gemma", init_fn="zeros", in_place=False, row_mode=None
     ):
         super().__init__(hidden_size, eps, offset, casting_mode, init_fn, in_place, row_mode)
+
+
+class LigerRMSNormForQwen4(LigerRMSNormForQwen3Next):
+    """
+    Qwen4 / Qwen4-MoE RMSNorm: (1 + w) in fp32, like Qwen3-Next.
+
+    Qwen4's hyper-connection and PLE norms normalize each `group_size` slice of the last dimension
+    separately. The Liger kernel normalizes the whole row, so grouped norms keep the PyTorch
+    implementation.
+    """
+
+    def __init__(self, hidden_size, group_size=None, eps=1e-6):
+        super().__init__(hidden_size, eps=eps)
+        self.group_size = group_size
+
+    def forward(self, hidden_states):
+        if self.group_size is None:
+            return super().forward(hidden_states)
+        x = hidden_states.float().unflatten(-1, (-1, self.group_size))
+        x = (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)).flatten(-2)
+        return (x * (1.0 + self.weight.float())).type_as(hidden_states)
+
+    def extra_repr(self):
+        return f"{super().extra_repr()}, group_size={self.group_size}"
