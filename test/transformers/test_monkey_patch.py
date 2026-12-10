@@ -301,6 +301,24 @@ def is_qwen3_5_moe_available():
         return False
 
 
+def is_qwen4_available():
+    try:
+        import transformers.models.qwen4  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def is_qwen4_moe_available():
+    try:
+        import transformers.models.qwen4_moe  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
 def is_pixtral_available():
     try:
         import transformers.models.pixtral  # noqa: F401
@@ -4282,6 +4300,178 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_for_conditional_generation()
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+def _qwen4_configs(moe):
+    """(text_config, config) for a tiny Qwen4 / Qwen4-MoE: a linear-attention and an indexed-attention layer."""
+    module = (
+        transformers.models.qwen4_moe.configuration_qwen4_moe if moe else transformers.models.qwen4.configuration_qwen4
+    )
+    prefix = "Qwen4Moe" if moe else "Qwen4"
+    text_kwargs = dict(
+        dtype=torch.bfloat16,
+        vocab_size=1024,
+        hidden_size=32,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        hc_count=2,
+        hc_lowrank=8,
+        indexer_n_heads=2,
+        indexer_head_dim=16,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [1, 1, 2],
+            "mrope_interleaved": True,
+        },
+    )
+    if moe:
+        text_kwargs.update(
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_experts=2,
+            num_experts_per_tok=1,
+            ple_layer_ids=[1],
+            ple_embed_dim=16,
+            heads_per_ngram=2,
+            ngram_vocab_size_base=97,
+            make_ngram_vocab_size_divisible_by=1,
+            split_ngram_parts=1,
+        )
+    else:
+        text_kwargs.update(intermediate_size=16)
+    text_config = getattr(module, f"{prefix}TextConfig")(**text_kwargs)
+    vision_config = getattr(module, f"{prefix}VisionConfig")(
+        depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=32
+    )
+    config = getattr(module, f"{prefix}Config")(
+        text_config=text_config.to_dict(), vision_config=vision_config.to_dict()
+    )
+    return text_config, config
+
+
+def _check_qwen4_instance_patch(model, text_model, lce_forward, moe):
+    def per_head_norms():
+        for layer in text_model.layers:
+            if hasattr(layer, "self_attn"):
+                attn = layer.self_attn
+                yield from (attn.q_norm, attn.k_norm, attn.indexer.q_layernorm, attn.indexer.k_layernorm)
+
+    def grouped_norms():
+        yield text_model.hyper_connection_mixer.hc_norm
+        for layer in text_model.layers:
+            yield from (layer.attn_hyper_connection.hc_norm, layer.mlp_hyper_connection.hc_norm)
+
+    def mlps():
+        for layer in text_model.layers:
+            if moe:
+                yield layer.mlp.shared_expert, LigerQwen3MoeSwiGLUMLP
+                yield layer.mlp.experts, LigerExperts
+            else:
+                yield layer.mlp, LigerQwen3MoeSwiGLUMLP
+
+    assert len(list(per_head_norms())) == 4
+    grouped_sources = [inspect.getsource(norm.forward) for norm in grouped_norms()]
+
+    # Check that model instance variables are not yet patched with Liger modules
+    if lce_forward is not None:
+        assert inspect.getsource(model.forward) != inspect.getsource(lce_forward)
+    for norm in per_head_norms():
+        assert inspect.getsource(norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+    for mlp, liger_mlp in mlps():
+        assert inspect.getsource(mlp.forward) != inspect.getsource(liger_mlp.forward)
+
+    # Test applying kernels to the model instance
+    _apply_liger_kernel_to_instance(model=model)
+
+    # Check that the model's instance variables were correctly patched with Liger modules
+    if lce_forward is not None:
+        assert inspect.getsource(model.forward) == inspect.getsource(lce_forward)
+    for norm in per_head_norms():
+        assert inspect.getsource(norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        assert norm.offset == 1.0 and norm.casting_mode == "gemma"
+    # The grouped hyper-connection norms keep their PyTorch forward
+    assert [inspect.getsource(norm.forward) for norm in grouped_norms()] == grouped_sources
+    for mlp, liger_mlp in mlps():
+        assert inspect.getsource(mlp.forward) == inspect.getsource(liger_mlp.forward)
+
+    try:
+        print(model)
+    except Exception as e:
+        pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_qwen4_available(), reason="qwen4 module not available")
+@pytest.mark.parametrize("model_class", ["Qwen4ForCausalLM", "Qwen4ForConditionalGeneration", "Qwen4TextModel"])
+def test_apply_liger_kernel_to_instance_for_qwen4(model_class):
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.qwen4.modeling_qwen4"):
+        from transformers.models.qwen4.modeling_qwen4 import Qwen4ForCausalLM
+        from transformers.models.qwen4.modeling_qwen4 import Qwen4ForConditionalGeneration
+        from transformers.models.qwen4.modeling_qwen4 import Qwen4TextModel
+
+        from liger_kernel.transformers.model.qwen4 import lce_forward
+        from liger_kernel.transformers.model.qwen4 import lce_forward_for_multimodal
+
+        text_config, config = _qwen4_configs(moe=False)
+        cls = {
+            "Qwen4ForCausalLM": Qwen4ForCausalLM,
+            "Qwen4ForConditionalGeneration": Qwen4ForConditionalGeneration,
+            "Qwen4TextModel": Qwen4TextModel,
+        }[model_class]
+        model = cls._from_config(config if model_class == "Qwen4ForConditionalGeneration" else text_config)
+        text_model = {
+            "Qwen4ForCausalLM": lambda: model.model,
+            "Qwen4ForConditionalGeneration": lambda: model.model.language_model,
+            "Qwen4TextModel": lambda: model,
+        }[model_class]()
+        forward = {"Qwen4ForCausalLM": lce_forward, "Qwen4ForConditionalGeneration": lce_forward_for_multimodal}
+        _check_qwen4_instance_patch(model, text_model, forward.get(model_class), moe=False)
+
+
+@pytest.mark.skipif(not is_qwen4_moe_available(), reason="qwen4_moe module not available")
+@pytest.mark.parametrize(
+    "model_class", ["Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration", "Qwen4MoeTextModel"]
+)
+def test_apply_liger_kernel_to_instance_for_qwen4_moe(model_class):
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.qwen4_moe.modeling_qwen4_moe"):
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForConditionalGeneration
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel
+
+        from liger_kernel.transformers.model.qwen4_moe import lce_forward
+        from liger_kernel.transformers.model.qwen4_moe import lce_forward_for_multimodal
+
+        text_config, config = _qwen4_configs(moe=True)
+        cls = {
+            "Qwen4MoeForCausalLM": Qwen4MoeForCausalLM,
+            "Qwen4MoeForConditionalGeneration": Qwen4MoeForConditionalGeneration,
+            "Qwen4MoeTextModel": Qwen4MoeTextModel,
+        }[model_class]
+        model = cls._from_config(config if model_class == "Qwen4MoeForConditionalGeneration" else text_config)
+        text_model = {
+            "Qwen4MoeForCausalLM": lambda: model.model,
+            "Qwen4MoeForConditionalGeneration": lambda: model.model.language_model,
+            "Qwen4MoeTextModel": lambda: model,
+        }[model_class]()
+        forward = {
+            "Qwen4MoeForCausalLM": lce_forward,
+            "Qwen4MoeForConditionalGeneration": lce_forward_for_multimodal,
+        }
+        _check_qwen4_instance_patch(model, text_model, forward.get(model_class), moe=True)
 
 
 @pytest.mark.skipif(not is_hunyuan_v1_available(), reason="hunyuan_v1 module not available")
