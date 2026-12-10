@@ -271,22 +271,25 @@ class LigerFusedLinearDistillationBase(torch.autograd.Function):
         )
         loss_func_to_call = scale_loss(loss_func_to_call, grad_scale)
 
+        # Loss only (no gradients needed, e.g. the loss-only forward of the fp16 path). A separate function from
+        # accumulate_chunk so that, under torch.compile, the two paths do not share one code object's cache entries.
+        def accumulate_chunk_loss(student_input_chunk, teacher_input_chunk, target_chunk):
+            chunk_loss, (chunk_soft_loss, chunk_hard_loss, _, _) = loss_func_to_call(
+                student_input_chunk,
+                student_weight,
+                teacher_input_chunk,
+                teacher_weight,
+                target_chunk,
+                student_bias,
+                teacher_bias,
+            )
+            loss_acc.add_(chunk_loss)
+            if return_soft_hard_loss:
+                soft_loss_acc.add_(chunk_soft_loss)
+                hard_loss_acc.add_(chunk_hard_loss)
+            return None
+
         def accumulate_chunk(student_input_chunk, teacher_input_chunk, target_chunk):
-            if not needs_grad:
-                chunk_loss, (chunk_soft_loss, chunk_hard_loss, _, _) = loss_func_to_call(
-                    student_input_chunk,
-                    student_weight,
-                    teacher_input_chunk,
-                    teacher_weight,
-                    target_chunk,
-                    student_bias,
-                    teacher_bias,
-                )
-                loss_acc.add_(chunk_loss)
-                if return_soft_hard_loss:
-                    soft_loss_acc.add_(chunk_soft_loss)
-                    hard_loss_acc.add_(chunk_hard_loss)
-                return None
             if student_bias is not None:
                 (
                     (chunk_grad_input, chunk_grad_weight, chunk_grad_bias),
@@ -337,6 +340,8 @@ class LigerFusedLinearDistillationBase(torch.autograd.Function):
                 hard_loss_acc.add_(chunk_hard_loss)
             return chunk_grad_input
 
+        if not needs_grad:
+            accumulate_chunk = accumulate_chunk_loss
         if compiled:
             accumulate_chunk = torch.compile(accumulate_chunk)
 
