@@ -572,13 +572,13 @@ def test_liger_fused_neighborhood_attention_functional_parameters(kernel_size, d
     assert not torch.isinf(output).any(), "Output contains Inf values"
 
 
-_MASK_OVERFLOW_SEQ_LEN = 46341  # first seq_len with seq_len * seq_len >= 2**31
+_MASK_OVERFLOW_SEQ_LEN = 46342  # first seq_len whose last row offset (seq_len - 1) * seq_len >= 2**31
 _MASK_MIN_FREE_BYTES = _MASK_OVERFLOW_SEQ_LEN**2 * 4 + 2**30
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < _MASK_MIN_FREE_BYTES,
-    reason="requires 9.6 GB of free CUDA memory for mask rows beyond the int32 offset range",
+    reason="requires 9.7 GB of free CUDA memory for mask rows beyond the int32 offset range",
 )
 def test_neighborhood_mask_large_row_offset():
     """The mask kernel must address rows whose offset row_id * seq_len exceeds 2^31."""
@@ -592,7 +592,7 @@ def test_neighborhood_mask_large_row_offset():
     torch.cuda.synchronize()
 
     half = kernel_size // 2
-    for row in (0, 46340 // 2, seq_len - 1):  # the last row starts at offset > 2**31
+    for row in (0, seq_len // 2, seq_len - 1):  # the last row starts at offset >= 2**31
         expected = torch.zeros(seq_len, device="cuda", dtype=torch.float32)
         expected[max(0, row - half) : min(seq_len, row + half + 1)] = 1.0
         assert torch.equal(mask[row], expected), f"row {row}"
