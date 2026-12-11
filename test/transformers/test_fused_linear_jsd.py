@@ -616,3 +616,188 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+def test_fused_linear_jsd_forward_returns_three_tuple():
+    from liger_kernel.ops import fused_linear_jsd_forward
+
+    set_seed(42)
+    BT, H, V = 8, 16, 32
+    student_input = torch.randn(BT, H, device=device, dtype=torch.bfloat16, requires_grad=True)
+    student_weight = torch.randn(V, H, device=device, dtype=torch.bfloat16, requires_grad=True)
+    teacher_input = torch.randn(BT, H, device=device, dtype=torch.bfloat16)
+    teacher_weight = torch.randn(V, H, device=device, dtype=torch.bfloat16)
+
+    result = fused_linear_jsd_forward(
+        student_input,
+        student_weight,
+        teacher_input,
+        teacher_weight,
+        None,
+        0.5,
+        -100,
+        False,
+        1.0,
+    )
+    assert isinstance(result, tuple) and len(result) == 3
+    loss, grad_input, grad_weight = result
+    assert torch.isfinite(loss)
+    assert grad_input is not None and grad_input.shape == student_input.shape
+    assert grad_weight is not None and grad_weight.shape == student_weight.shape
+
+
+@pytest.mark.skipif(device != "npu", reason="Ascend NPU fallback path test")
+@pytest.mark.parametrize("layout", ["weight", "input"])
+@pytest.mark.parametrize("accum_dtype", [None, torch.float32])
+@pytest.mark.parametrize("dtype, atol, rtol", [(torch.bfloat16, 5e-3, 5e-2), (torch.float32, 1e-5, 5e-4)])
+def test_ascend_chunked_fallback_and_column_stride(monkeypatch, layout, accum_dtype, dtype, atol, rtol):
+    import liger_kernel.ops.backends._ascend.ops.fused_linear_jsd as ascend_jsd
+
+    set_seed(42)
+    BT, H, V = 16, 8, 12
+    monkeypatch.setattr(ascend_jsd, "_get_dlogits_save_limit_bytes", lambda _dev: 0)
+    monkeypatch.setattr(ascend_jsd, "_DEFAULT_CHUNK_BYTES", 2 * V * torch.empty((), dtype=dtype).element_size() * 4)
+
+    x_base = (
+        torch.randn(H, BT, device=device, dtype=dtype).t()
+        if layout == "input"
+        else torch.randn(BT, H, device=device, dtype=dtype)
+    )
+    w_base = (
+        torch.randn(H, V, device=device, dtype=dtype).t()
+        if layout == "weight"
+        else torch.randn(V, H, device=device, dtype=dtype)
+    )
+    assert (x_base.stride(-1) if layout == "input" else w_base.stride(-1)) != 1
+
+    teacher_input = torch.randn(BT, H, device=device, dtype=dtype)
+    teacher_weight = torch.randn(V, H, device=device, dtype=dtype)
+    labels = torch.randint(0, V, (BT,), device=device, dtype=torch.long)
+    labels[::5] = -100
+
+    for scale_factor in (0.0, 2.5):
+        x_liger = x_base.detach().clone().requires_grad_(True)
+        w_liger = w_base.detach().clone().requires_grad_(True)
+        loss_liger = LigerFusedLinearJSDFunction.apply(
+            x_liger, w_liger, teacher_input, teacher_weight, labels, 0.5, -100, 1.0, accum_dtype, None, None
+        )
+        (scale_factor * loss_liger).backward()
+
+        x_ref = x_base.detach().clone().requires_grad_(True)
+        w_ref = w_base.detach().clone().requires_grad_(True)
+        s_logits = (x_ref @ w_ref.t()).to(torch.float32)
+        t_logits = (teacher_input @ teacher_weight.t()).to(torch.float32)
+        loss_ref = TorchJSD(beta=0.5, ignore_index=-100, dtype=dtype)(
+            torch.log_softmax(s_logits, dim=-1),
+            torch.log_softmax(t_logits, dim=-1),
+            labels,
+        )
+        (scale_factor * loss_ref).backward()
+
+        assert_verbose_allclose(loss_liger, loss_ref, atol=atol, rtol=rtol)
+        assert_verbose_allclose(x_liger.grad, x_ref.grad, atol=atol, rtol=rtol)
+        assert_verbose_allclose(w_liger.grad, w_ref.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(device != "npu", reason="Ascend NPU chunked no-grad path test")
+def test_ascend_chunked_fallback_no_grad(monkeypatch):
+    import liger_kernel.ops.backends._ascend.ops.fused_linear_jsd as ascend_jsd
+
+    set_seed(42)
+    BT, H, V = 16, 8, 12
+    monkeypatch.setattr(ascend_jsd, "_get_dlogits_save_limit_bytes", lambda _dev: 0)
+    monkeypatch.setattr(ascend_jsd, "_DEFAULT_CHUNK_BYTES", 2 * V * 2 * 4)
+
+    student_input = torch.randn(BT, H, device=device, dtype=torch.bfloat16)
+    student_weight = torch.randn(V, H, device=device, dtype=torch.bfloat16)
+    teacher_input = torch.randn(BT, H, device=device, dtype=torch.bfloat16)
+    teacher_weight = torch.randn(V, H, device=device, dtype=torch.bfloat16)
+
+    with torch.no_grad():
+        loss_liger = liger_fused_linear_jsd(student_input, student_weight, teacher_input, teacher_weight, jsd_beta=0.5)
+        s_logits = (student_input @ student_weight.t()).to(torch.float32)
+        t_logits = (teacher_input @ teacher_weight.t()).to(torch.float32)
+        loss_ref = TorchJSD(beta=0.5, dtype=torch.bfloat16)(
+            torch.log_softmax(s_logits, dim=-1),
+            torch.log_softmax(t_logits, dim=-1),
+        )
+
+    assert torch.isfinite(loss_liger)
+    assert_verbose_allclose(loss_liger, loss_ref, atol=5e-3, rtol=5e-2)
+
+
+@pytest.mark.skipif(device != "npu", reason="Ascend NPU fast kernel -inf guard test")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
+def test_ascend_fast_kernel_masked_neg_inf_logits(dtype, beta):
+    from liger_kernel.ops.backends._ascend.ops.fused_linear_jsd import _get_optimal_jsd_block_size
+    from liger_kernel.ops.backends._ascend.ops.fused_linear_jsd import _launch_fused_jsd_logits
+    from liger_kernel.ops.utils import get_npu_core_count
+
+    set_seed(42)
+    BT, V = 4, 8192
+    student_logits = torch.randn(BT, V, device=device, dtype=dtype)
+    teacher_logits = torch.randn(BT, V, device=device, dtype=dtype)
+
+    # Row 0: masked teacher (sparse/top-K teacher)
+    teacher_logits[0, :4096] = float("-inf")
+    # Row 1: masked student (masked vocabulary)
+    student_logits[1, :4096] = float("-inf")
+    # Row 2: both masked on the entire first 4096-element block
+    student_logits[2, :4096] = float("-inf")
+    teacher_logits[2, :4096] = float("-inf")
+    # Row 3: disjoint masks with overlapping finite support at the end
+    student_logits[3, :2048] = float("-inf")
+    teacher_logits[3, 2048:4096] = float("-inf")
+
+    # For FKL (beta=0), KL(P || Q) is infinite whenever P > 0 and Q == 0; ensure teacher is also masked where student is masked
+    if beta == 0.0:
+        teacher_logits[1, :4096] = float("-inf")
+        teacher_logits[3, :2048] = float("-inf")
+    # For RKL (beta=1), KL(Q || P) is infinite whenever Q > 0 and P == 0; ensure student is also masked where teacher is masked
+    if beta == 1.0:
+        student_logits[0, :4096] = float("-inf")
+        student_logits[3, 2048:4096] = float("-inf")
+
+    s_fast = student_logits.clone()
+    t_fast = teacher_logits.clone()
+    loss_fast_1d = torch.empty(BT, dtype=torch.float32, device=device)
+    d_fast = _launch_fused_jsd_logits(
+        student_logits=s_fast,
+        teacher_logits=t_fast,
+        loss_1d=loss_fast_1d,
+        shift_labels=None,
+        n_non_ignore=BT,
+        jsd_beta=beta,
+        ignore_index=-100,
+        has_label=False,
+        temperature=1.0,
+        compute_grad=True,
+        block_size=_get_optimal_jsd_block_size(V, exact_fp32=False),
+        num_cores=get_npu_core_count(),
+        use_exact_fp32=False,
+    )
+
+    s_exact = student_logits.float().clone()
+    t_exact = teacher_logits.float().clone()
+    loss_exact_1d = torch.empty(BT, dtype=torch.float32, device=device)
+    d_exact = _launch_fused_jsd_logits(
+        student_logits=s_exact,
+        teacher_logits=t_exact,
+        loss_1d=loss_exact_1d,
+        shift_labels=None,
+        n_non_ignore=BT,
+        jsd_beta=beta,
+        ignore_index=-100,
+        has_label=False,
+        temperature=1.0,
+        compute_grad=True,
+        block_size=_get_optimal_jsd_block_size(V, exact_fp32=True),
+        num_cores=get_npu_core_count(),
+        use_exact_fp32=True,
+    )
+
+    assert torch.isfinite(loss_fast_1d).all()
+    assert torch.isfinite(d_fast).all()
+    assert_verbose_allclose(loss_fast_1d.sum(), loss_exact_1d.sum(), atol=5e-3, rtol=5e-2)
+    assert_verbose_allclose(d_fast.float(), d_exact, atol=5e-3, rtol=5e-2)

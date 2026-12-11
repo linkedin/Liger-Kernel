@@ -140,12 +140,16 @@ def _fast_fused_jsd_logits_kernel(
                 )
                 s_bm = tl.max(zs, axis=0)
                 s_nm = tl.maximum(s_m, s_bm)
-                s_d = s_d * tl.exp(s_m - s_nm) + tl.sum(tl.exp(zs - s_nm), axis=0)
+                s_old_scale = tl.where(s_m == float("-inf"), 0.0, tl.exp(s_m - s_nm))
+                s_block_exp = tl.where(s_nm == float("-inf"), 0.0, tl.exp(zs - s_nm))
+                s_d = s_d * s_old_scale + tl.sum(s_block_exp, axis=0)
                 s_m = s_nm
 
                 t_bm = tl.max(zt, axis=0)
                 t_nm = tl.maximum(t_m, t_bm)
-                t_d = t_d * tl.exp(t_m - t_nm) + tl.sum(tl.exp(zt - t_nm), axis=0)
+                t_old_scale = tl.where(t_m == float("-inf"), 0.0, tl.exp(t_m - t_nm))
+                t_block_exp = tl.where(t_nm == float("-inf"), 0.0, tl.exp(zt - t_nm))
+                t_d = t_d * t_old_scale + tl.sum(t_block_exp, axis=0)
                 t_m = t_nm
 
             s_lse = s_m + tl.log(s_d)
@@ -167,28 +171,34 @@ def _fast_fused_jsd_logits_kernel(
 
                 if MODE == 0:
                     p = tl.exp(lp)
-                    loss += tl.sum(tl.where(mask, p * (lp - lq), 0.0), axis=0)
+                    has_p = mask & (p > 0.0)
+                    loss += tl.sum(tl.where(has_p, p * (lp - lq), 0.0), axis=0)
                     if COMPUTE_GRAD:
                         q = tl.exp(lq)
                         grad = (q - p) * grad_scale
                         tl.store(s_row_ptr + offsets, grad.to(s_ptr.dtype.element_ty), mask=mask)
                 elif MODE == 1:
                     q = tl.exp(lq)
-                    qh = q * (lq - lp)
-                    acc = tl.sum(tl.where(mask, qh, 0.0), axis=0)
+                    has_q = mask & (q > 0.0)
+                    qh = tl.where(has_q, q * (lq - lp), 0.0)
+                    acc = tl.sum(qh, axis=0)
                     loss += acc
                     mean_qh += acc
                 else:
                     d = lp - lq
                     a = d + log_beta
+                    diff = a - log1m_beta
+                    sp = tl.log(1.0 + tl.exp(-tl.abs(diff)))
                     top = tl.maximum(a, log1m_beta)
-                    log_m_minus_lq = top + tl.log(1.0 + tl.exp(-tl.abs(a - log1m_beta)))
+                    log_m_minus_lq = top + sp
                     q = tl.exp(lq)
                     p = tl.exp(lp)
-                    qh = -weight_q * q * log_m_minus_lq
-                    hp = d - log_m_minus_lq
-                    loss += tl.sum(tl.where(mask, weight_p * p * hp + qh, 0.0), axis=0)
-                    mean_qh += tl.sum(tl.where(mask, qh, 0.0), axis=0)
+                    has_q = mask & (q > 0.0)
+                    has_p = mask & (p > 0.0)
+                    qh = tl.where(has_q, -weight_q * q * log_m_minus_lq, 0.0)
+                    hp = tl.minimum(diff, 0.0) - log_beta - sp
+                    loss += tl.sum(tl.where(has_p, weight_p * p * hp, 0.0) + qh, axis=0)
+                    mean_qh += tl.sum(qh, axis=0)
 
             tl.store(loss_ptr + row_idx, loss * scale)
 
@@ -205,13 +215,14 @@ def _fast_fused_jsd_logits_kernel(
                     lq = zs - s_lse
                     lp = zt - t_lse
                     q = tl.exp(lq)
+                    has_q = mask & (q > 0.0)
                     if MODE == 1:
-                        grad = q * ((lq - lp) - mean_qh) * grad_scale
+                        grad = tl.where(has_q, q * ((lq - lp) - mean_qh) * grad_scale, 0.0)
                     else:
                         a = (lp - lq) + log_beta
                         top = tl.maximum(a, log1m_beta)
                         log_m_minus_lq = top + tl.log(1.0 + tl.exp(-tl.abs(a - log1m_beta)))
-                        grad = (-weight_q * q * log_m_minus_lq - q * mean_qh) * grad_scale
+                        grad = tl.where(has_q, (-weight_q * q * log_m_minus_lq - q * mean_qh) * grad_scale, 0.0)
                     tl.store(s_row_ptr + offsets, grad.to(s_ptr.dtype.element_ty), mask=mask)
 
 
@@ -479,8 +490,7 @@ def _launch_fused_jsd_logits(
     use_exact_fp32: bool,
 ):
     n_rows, n_cols = student_logits.shape
-    if not student_logits.is_contiguous():
-        student_logits = student_logits.contiguous()
+    assert student_logits.is_contiguous(), "student_logits must be contiguous for in-place JSD kernel"
     if not teacher_logits.is_contiguous():
         teacher_logits = teacher_logits.contiguous()
 
@@ -526,7 +536,7 @@ def _mm_compat(a: torch.Tensor, b: torch.Tensor, out: Optional[torch.Tensor] = N
     return res
 
 
-def fused_linear_jsd_forward(
+def _fused_linear_jsd_forward_impl(
     student_input,
     student_weight,
     teacher_input,
@@ -544,23 +554,23 @@ def fused_linear_jsd_forward(
     BT, _ = student_input.shape
     V = student_weight.shape[0]
 
+    if needs_grad is None:
+        needs_grad = bool(student_input.requires_grad or student_weight.requires_grad)
+
     if has_label:
         n_non_ignore = int((shift_labels != ignore_index).sum().item())
     else:
         n_non_ignore = BT
 
     if n_non_ignore == 0:
-        grad_input = torch.zeros_like(student_input)
-        grad_weight = torch.zeros_like(student_weight) if student_weight.requires_grad else None
+        grad_input = torch.zeros_like(student_input) if needs_grad else None
+        grad_weight = torch.zeros_like(student_weight) if (needs_grad and student_weight.requires_grad) else None
         return torch.tensor(0.0, device=device, dtype=dtype), grad_input, grad_weight, None
-
-    if needs_grad is None:
-        needs_grad = bool(student_input.requires_grad or student_weight.requires_grad)
 
     num_cores = get_npu_core_count()
     elem_bytes = student_input.element_size()
     save_limit = _get_dlogits_save_limit_bytes(device)
-    use_decoupled = (not needs_grad) or (BT * V * elem_bytes <= save_limit)
+    use_decoupled = BT * V * elem_bytes <= save_limit
 
     loss_1d = torch.empty(BT, dtype=torch.float32, device=device)
 
@@ -575,7 +585,7 @@ def fused_linear_jsd_forward(
         teacher_chunk_rows = max(1, min(BT, (1024 * 1024 * 1024) // max(1, V * student_logits.element_size())))
         if teacher_chunk_rows >= BT:
             teacher_logits = teacher_input @ teacher_weight.t()
-            _launch_fused_jsd_logits(
+            student_logits = _launch_fused_jsd_logits(
                 student_logits=student_logits,
                 teacher_logits=teacher_logits,
                 loss_1d=loss_1d,
@@ -622,8 +632,8 @@ def fused_linear_jsd_forward(
     chunk_size = min(BT, triton.next_power_of_2(chunk_size))
     num_chunks = triton.cdiv(BT, chunk_size)
 
-    grad_input = torch.empty_like(student_input)
-    if student_weight.requires_grad:
+    grad_input = torch.empty_like(student_input) if needs_grad else None
+    if needs_grad and student_weight.requires_grad:
         gw_dtype = accum_dtype if accum_dtype is not None else student_weight.dtype
         grad_weight = torch.empty_like(student_weight, dtype=gw_dtype, device=device)
     else:
@@ -640,6 +650,8 @@ def fused_linear_jsd_forward(
         teacher_input_chunk = teacher_input[start_idx:end_idx]
 
         student_logits_chunk = student_input_chunk @ student_weight.t()
+        if not student_logits_chunk.is_contiguous():
+            student_logits_chunk = student_logits_chunk.contiguous()
         teacher_logits_chunk = teacher_input_chunk @ teacher_weight.t()
 
         if block_size is None:
@@ -656,35 +668,72 @@ def fused_linear_jsd_forward(
             ignore_index=ignore_index,
             has_label=has_label,
             temperature=temperature,
-            compute_grad=True,
+            compute_grad=needs_grad,
             block_size=block_size,
             num_cores=num_cores,
             use_exact_fp32=use_exact_fp32,
         )
         del teacher_logits_chunk
 
-        _mm_compat(d_logits_chunk, student_weight, out=grad_input[start_idx:end_idx])
+        if needs_grad:
+            _mm_compat(d_logits_chunk, student_weight, out=grad_input[start_idx:end_idx])
 
-        if grad_weight is not None:
-            d_logits_t = d_logits_chunk.t()
-            if d_logits_t.dtype == student_input_chunk.dtype == grad_weight.dtype:
-                if chunk_id == 0:
-                    torch.mm(d_logits_t, student_input_chunk, out=grad_weight)
+            if grad_weight is not None:
+                d_logits_t = d_logits_chunk.t()
+                if grad_weight.is_contiguous() and d_logits_t.dtype == student_input_chunk.dtype == grad_weight.dtype:
+                    if chunk_id == 0:
+                        torch.mm(d_logits_t, student_input_chunk, out=grad_weight)
+                    else:
+                        grad_weight.addmm_(d_logits_t, student_input_chunk)
                 else:
-                    grad_weight.addmm_(d_logits_t, student_input_chunk)
-            else:
-                gw_chunk = d_logits_t @ student_input_chunk
-                if gw_chunk.dtype != grad_weight.dtype:
-                    gw_chunk = gw_chunk.to(grad_weight.dtype)
-                if chunk_id == 0:
-                    grad_weight.copy_(gw_chunk)
-                else:
-                    grad_weight.add_(gw_chunk)
+                    gw_chunk = d_logits_t @ student_input_chunk
+                    if gw_chunk.dtype != grad_weight.dtype:
+                        gw_chunk = gw_chunk.to(grad_weight.dtype)
+                    if chunk_id == 0:
+                        grad_weight.copy_(gw_chunk)
+                    else:
+                        grad_weight.add_(gw_chunk)
 
     loss = torch.sum(loss_1d)
     if grad_weight is not None and accum_dtype is not None and grad_weight.dtype != student_weight.dtype:
         grad_weight = grad_weight.to(student_weight.dtype)
     return loss, grad_input, grad_weight, None
+
+
+def fused_linear_jsd_forward(
+    student_input,
+    student_weight,
+    teacher_input,
+    teacher_weight,
+    shift_labels,
+    jsd_beta,
+    ignore_index,
+    has_label,
+    temperature,
+    accum_dtype=None,
+):
+    loss, grad_input, grad_weight, d_logits = _fused_linear_jsd_forward_impl(
+        student_input=student_input,
+        student_weight=student_weight,
+        teacher_input=teacher_input,
+        teacher_weight=teacher_weight,
+        shift_labels=shift_labels,
+        jsd_beta=jsd_beta,
+        ignore_index=ignore_index,
+        has_label=has_label,
+        temperature=temperature,
+        accum_dtype=accum_dtype,
+        needs_grad=True,
+    )
+    if d_logits is not None:
+        grad_input = _mm_compat(d_logits, student_weight)
+        if student_weight.requires_grad:
+            grad_weight = _mm_compat(d_logits.t(), student_input)
+            if accum_dtype is not None and grad_weight.dtype != accum_dtype:
+                grad_weight = grad_weight.to(accum_dtype)
+            if grad_weight.dtype != student_weight.dtype:
+                grad_weight = grad_weight.to(student_weight.dtype)
+    return loss, grad_input, grad_weight
 
 
 def _scale_tensor_inplace(tensor: torch.Tensor, grad_output: torch.Tensor):
@@ -747,7 +796,7 @@ class LigerFusedLinearJSDFunction(torch.autograd.Function):
             has_label = True
 
         needs_grad = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1])
-        loss, grad_input, grad_weight, d_logits = fused_linear_jsd_forward(
+        loss, grad_input, grad_weight, d_logits = _fused_linear_jsd_forward_impl(
             student_input,
             student_weight,
             teacher_input,
