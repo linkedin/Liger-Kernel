@@ -2082,6 +2082,128 @@ def apply_liger_kernel_to_qwen2_vl(
                     _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
 
 
+def apply_liger_kernel_to_qwen2_5_omni(
+    rope: bool = True,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    rms_norm: bool = True,
+    swiglu: bool = True,
+    layer_norm: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to replace original implementation in HuggingFace Qwen2.5-Omni models.
+
+    Only the Thinker (text LM, vision encoder, audio encoder) is a training target. Fused linear cross entropy is
+    applied to `Qwen2_5OmniThinkerForConditionalGeneration` only; the Talker and Token2Wav are not patched at the
+    instance level. At the class level, RMSNorm, SwiGLU and RoPE are module-level symbols shared with the Talker,
+    and RoPE is also shared with the Token2Wav DiT. This is safe on transformers >= 5.24.0 because the DiT reorders
+    q/k into the standard layout before calling the shared function.
+
+    Requires transformers >= 5.24.0 (the Thinker layout whose forward takes `cache` and returns
+    `MultimodalCausalLMOutputWithPast`). On older versions a warning is logged and nothing is patched.
+
+    Args:
+        rope (bool): Whether to apply Liger's rotary position embedding to the text attention. Default is True.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+        rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
+        swiglu (bool): Whether to apply Liger's SwiGLU MLP to the text decoder. The vision MLP has biases and is not
+            patched. Default is True.
+        layer_norm (bool): Whether to apply Liger's LayerNorm to the audio encoder. The audio encoder uses
+            `nn.LayerNorm`, so this only takes effect when `model` is given. Default is True.
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
+        loaded. Default is None.
+    """
+    if transformer_version < version.parse("5.24.0"):
+        logger.warning(
+            f"Qwen2.5-Omni Liger support requires transformers >= 5.24.0, got {transformers.__version__}. "
+            "Skipping Liger kernels for Qwen2.5-Omni."
+        )
+        return
+
+    assert not (cross_entropy and fused_linear_cross_entropy), (
+        "cross_entropy and fused_linear_cross_entropy cannot both be True."
+    )
+
+    from transformers.models.qwen2_5_omni import modeling_qwen2_5_omni
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniForConditionalGeneration
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerForConditionalGeneration
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerModel
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerTextModel
+
+    from liger_kernel.transformers.model.qwen2_5_omni import lce_forward as qwen2_5_omni_lce_forward
+
+    if rope:
+        modeling_qwen2_5_omni.apply_rotary_pos_emb = liger_rotary_pos_emb
+    if rms_norm:
+        modeling_qwen2_5_omni.Qwen2_5OmniRMSNorm = LigerRMSNorm
+    if cross_entropy:
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
+    if fused_linear_cross_entropy and model is None:
+        modeling_qwen2_5_omni.Qwen2_5OmniThinkerForConditionalGeneration.forward = qwen2_5_omni_lce_forward
+    if swiglu:
+        modeling_qwen2_5_omni.Qwen2MLP = LigerSwiGLUMLP
+
+    if model is not None:
+        # The model instance already exists, so we need to additionally patch the
+        # instance variables that reference already-instantiated modules
+        thinker = None
+        if isinstance(model, Qwen2_5OmniForConditionalGeneration):
+            thinker = model.thinker
+        elif isinstance(model, Qwen2_5OmniThinkerForConditionalGeneration):
+            thinker = model
+
+        if thinker is not None:
+            if fused_linear_cross_entropy:
+                thinker.forward = MethodType(qwen2_5_omni_lce_forward, thinker)
+            thinker_model: Qwen2_5OmniThinkerModel = thinker.model
+            text_model: Qwen2_5OmniThinkerTextModel = thinker_model.language_model
+            vision_model = thinker_model.visual
+            audio_model = thinker_model.audio_tower
+        elif isinstance(model, Qwen2_5OmniThinkerModel):
+            text_model = model.language_model
+            vision_model = model.visual
+            audio_model = model.audio_tower
+        elif isinstance(model, Qwen2_5OmniThinkerTextModel):
+            text_model = model
+            vision_model = None
+            audio_model = None
+        else:
+            # Note: Currently there's no support for patching the Talker or Token2Wav modules.
+            raise TypeError(
+                "Unsupported Qwen2.5-Omni model type. `model` must be `Qwen2_5OmniForConditionalGeneration`, "
+                "`Qwen2_5OmniThinkerForConditionalGeneration`, `Qwen2_5OmniThinkerModel` or "
+                f"`Qwen2_5OmniThinkerTextModel`. Got: {type(model)}"
+            )
+
+        if vision_model is not None and rms_norm:
+            for vision_block in vision_model.blocks:
+                _patch_rms_norm_module(vision_block.norm1)
+                _patch_rms_norm_module(vision_block.norm2)
+            _patch_rms_norm_module(vision_model.merger.ln_q)
+
+        if audio_model is not None and layer_norm:
+            for audio_layer in audio_model.layers:
+                _patch_layer_norm_module(audio_layer.self_attn_layer_norm)
+                _patch_layer_norm_module(audio_layer.final_layer_norm)
+            _patch_layer_norm_module(audio_model.ln_post)
+
+        if rms_norm:
+            _patch_rms_norm_module(text_model.norm)
+        for decoder_layer in text_model.layers:
+            if swiglu:
+                _patch_swiglu_module(decoder_layer.mlp, LigerSwiGLUMLP)
+            if rms_norm:
+                _patch_rms_norm_module(decoder_layer.input_layernorm)
+                _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+
+
 def apply_liger_kernel_to_qwen2_5_vl(
     rope: bool = True,
     cross_entropy: bool = False,
@@ -3875,6 +3997,9 @@ MODEL_TYPE_TO_APPLY_LIGER_FN = {
     "qwen3_moe": apply_liger_kernel_to_qwen3_moe,
     "qwen2_vl": apply_liger_kernel_to_qwen2_vl,
     "qwen2_vl_text": apply_liger_kernel_to_qwen2_vl,
+    "qwen2_5_omni": apply_liger_kernel_to_qwen2_5_omni,
+    "qwen2_5_omni_text": apply_liger_kernel_to_qwen2_5_omni,
+    "qwen2_5_omni_thinker": apply_liger_kernel_to_qwen2_5_omni,
     "qwen2_5_vl": apply_liger_kernel_to_qwen2_5_vl,
     "qwen2_5_vl_text": apply_liger_kernel_to_qwen2_5_vl,
     "qwen3_next": apply_liger_kernel_to_qwen3_next,
