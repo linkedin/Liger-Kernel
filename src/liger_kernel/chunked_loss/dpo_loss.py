@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 
@@ -174,6 +176,7 @@ class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
         label_smoothing=0.0,
         discopop_tau=0.05,
         alpha=1.0,
+        softcap=None,
     ):
         """
         Fused linear layer with DPO loss.
@@ -196,6 +199,7 @@ class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
             label_smoothing (float): Label smoothing for "robust" / "exo_pair" / cDPO.
             discopop_tau (float): Temperature for the DiscoPOP modulation term.
             alpha (float): Weight for the NLL loss component
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         Returns:
             torch.Tensor: Computed loss
         """
@@ -220,12 +224,13 @@ class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
             loss_type=loss_type,
             label_smoothing=label_smoothing,
             discopop_tau=discopop_tau,
+            softcap=softcap,
         )
 
     @staticmethod
     def backward(ctx, *grad_output):
         grads = LigerFusedLinearPreferenceBase.backward(ctx, grad_output)[:4]
-        return *grads, None, None, None, None, None, None, None, None, None, None, None, None, None, None
+        return *grads, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class LigerFusedLinearDPOLoss(torch.nn.Module):
@@ -259,6 +264,7 @@ class LigerFusedLinearDPOLoss(torch.nn.Module):
         loss_type: str = "sigmoid",
         label_smoothing: float = 0.0,
         discopop_tau: float = 0.05,
+        softcap: Optional[float] = None,
     ):
         """
         Args:
@@ -275,6 +281,7 @@ class LigerFusedLinearDPOLoss(torch.nn.Module):
                 "sppo_hard", "apo_zero", "apo_down", "discopop".
             label_smoothing (float): Label smoothing for "robust" / "exo_pair" / cDPO.
             discopop_tau (float): Temperature for the DiscoPOP modulation term.
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         """
         super().__init__()
         self.ignore_index = ignore_index
@@ -288,6 +295,8 @@ class LigerFusedLinearDPOLoss(torch.nn.Module):
         self.loss_type = loss_type
         self.label_smoothing = label_smoothing
         self.discopop_tau = discopop_tau
+        assert softcap is None or softcap > 0, f"softcap must greater than 0.0 or None. Got: {softcap}"
+        self.softcap = softcap
         if self.loss_type not in self._SUPPORTED_LOSS_TYPES:
             raise ValueError(
                 f"Unsupported loss_type: {self.loss_type}. Supported types are: {self._SUPPORTED_LOSS_TYPES}"
@@ -328,4 +337,5 @@ class LigerFusedLinearDPOLoss(torch.nn.Module):
             self.label_smoothing,
             self.discopop_tau,
             self.alpha,
+            self.softcap,
         )

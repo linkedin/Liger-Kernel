@@ -1,3 +1,5 @@
+from typing import Optional
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -29,12 +31,14 @@ class HFDPOLoss(HFAlignmentLoss):
         beta: float = 0.1,
         use_ref_model: bool = True,
         compute_nll_loss: bool = False,
+        softcap: Optional[float] = None,
     ):
         super().__init__(
             beta=beta,
             ignore_index=ignore_index,
             use_ref_model=use_ref_model,
             compute_nll_loss=compute_nll_loss,
+            softcap=softcap,
         )
 
     def alignment_loss(
@@ -428,6 +432,7 @@ class TorchLMHeadDPO(torch.nn.Module):
         compute_nll_loss: bool = False,
         ignore_index: int = -100,
         beta: float = 0.1,
+        softcap: Optional[float] = None,
     ):
         super().__init__()
         self.lin = torch.nn.Linear(in_features=H, out_features=V, bias=bias, dtype=dtype)
@@ -437,6 +442,7 @@ class TorchLMHeadDPO(torch.nn.Module):
             beta=beta,
             use_ref_model=True,
             compute_nll_loss=compute_nll_loss,
+            softcap=softcap,
         ).get_batch_loss_metrics
 
     def forward(self, x, ref_x, y):
@@ -646,6 +652,7 @@ class LigerLMHeadDPO(torch.nn.Module):
         loss_type: str = "sigmoid",
         label_smoothing: float = 0.0,
         discopop_tau: float = 0.05,
+        softcap: Optional[float] = None,
     ):
         super().__init__()
         self.lin = torch.nn.Linear(in_features=H, out_features=V, bias=bias, dtype=dtype)
@@ -659,6 +666,7 @@ class LigerLMHeadDPO(torch.nn.Module):
             loss_type=loss_type,
             label_smoothing=label_smoothing,
             discopop_tau=discopop_tau,
+            softcap=softcap,
         )
 
     def forward(self, x, ref_x, y):
@@ -1506,3 +1514,58 @@ def test_dpo_mixed_requires_grad(compiled):
     assert_verbose_allclose(loss_ref, loss_mixed, atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(input_ref.grad, input_mixed.grad, atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(bias_ref.grad, bias_mixed.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_correctness_softcap(bias):
+    torch.compiler.reset()
+    B, T, H, V, softcap = 4, 16, 64, 128, 5.0
+    dtype, atol, rtol = torch.float32, 1e-5, 5e-4
+    torch_head = TorchLMHeadDPO(H=H, V=V, dtype=dtype, bias=bias, ref_bias=bias, softcap=softcap)
+    liger_head = LigerLMHeadDPO(H=H, V=V, dtype=dtype, bias=bias, ref_bias=bias, softcap=softcap)
+    weight = torch.randn(V, H, device=device, dtype=dtype)
+    torch_head.lin.weight.data = liger_head.lin.weight.data = weight
+    if bias:
+        torch_head.lin.bias.data = liger_head.lin.bias.data = torch.randn(V, device=device, dtype=dtype)
+    ref_weight = torch.randn(V, H, device=device, dtype=dtype)
+    torch_head.ref_lin.weight.data = liger_head.ref_lin.weight.data = ref_weight
+    if bias:
+        torch_head.ref_lin.bias.data = liger_head.ref_lin.bias.data = torch.randn(V, device=device, dtype=dtype)
+    ref_input = torch.randn(B, T, H, device=device, dtype=dtype)
+
+    _input = torch.randn(B, T, H, device=device, dtype=dtype)
+    input1 = _input.detach().clone().requires_grad_(True)
+    input2 = _input.detach().clone().requires_grad_(True)
+    target = torch.randint(0, V, (B, T), device=device, dtype=torch.long)
+    target[:, -3:] = -100
+
+    loss1, aux1 = torch_head(input1, ref_input, target)
+    loss2, aux2 = liger_head(input2, ref_input, target)
+    raw_logits = _input @ weight.t() + (liger_head.lin.bias.data if bias else 0)
+    # The cap must actually bite: logits exceed it and the capped loss differs from the uncapped one.
+    assert (raw_logits.abs() > softcap).float().mean() > 0.5
+    uncapped_head = LigerLMHeadDPO(H=H, V=V, dtype=dtype, bias=bias, ref_bias=bias, softcap=None)
+    uncapped_head.lin.weight.data = weight
+    uncapped_head.ref_lin.weight.data = ref_weight
+    if bias:
+        uncapped_head.lin.bias.data = liger_head.lin.bias.data
+        uncapped_head.ref_lin.bias.data = liger_head.ref_lin.bias.data
+    loss_uncapped, _ = uncapped_head(_input.detach().clone(), ref_input, target)
+    assert (loss2 - loss_uncapped).abs() > 0.05 * loss_uncapped.abs()
+
+    for a, b in zip(aux1, aux2):
+        assert_verbose_allclose(a, b, atol=atol, rtol=rtol)
+    assert_verbose_allclose(loss1, loss2, atol=atol, rtol=rtol)
+
+    loss1.backward()
+    loss2.backward()
+    assert_verbose_allclose(input1.grad, input2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(torch_head.lin.weight.grad, liger_head.lin.weight.grad, atol=atol, rtol=rtol)
+    if bias:
+        assert_verbose_allclose(torch_head.lin.bias.grad, liger_head.lin.bias.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("softcap", [0.0, -1.0])
+def test_softcap_validation(softcap):
+    with pytest.raises(AssertionError):
+        LigerFusedLinearDPOLoss(softcap=softcap)
