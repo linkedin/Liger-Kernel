@@ -6,6 +6,12 @@ from functools import partial
 import torch
 import torch._dynamo.config
 
+from liger_kernel.chunked_loss.fp16_deferred_grads import GradCollector
+from liger_kernel.chunked_loss.fp16_deferred_grads import detach
+from liger_kernel.chunked_loss.fp16_deferred_grads import recompute_grads
+from liger_kernel.chunked_loss.fp16_deferred_grads import save_for_deferred_backward
+from liger_kernel.chunked_loss.fp16_deferred_grads import should_defer_grads
+
 _SELECTIVE_LOGPROB_VOCAB_CHUNK_SIZE = 4096
 _SELECTIVE_LOGPROB_SEQ_CHUNK_SIZE = 2048
 
@@ -219,12 +225,60 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
         vespo_k_neg=3.0,
         vespo_lambda_neg=2.0,
         num_items_in_batch=None,
+        grad_scale=None,
     ):
         """Chunked forward pass for PPO loss computation.
 
         Hybrid approach: chunk_forward (custom autograd, memory-efficient) runs OUTSIDE
         torch.compile; only the loss math (ppo_loss_fn) is compiled.
+
+        ``grad_scale`` is internal: it is set when ``backward`` recomputes the gradients for fp16 inputs, and
+        multiplies each chunk loss (by the upstream ``grad_output``) before differentiation.
         """
+        input_requires_grad = _input.requires_grad
+        needs_grad = input_requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+        if grad_scale is None and should_defer_grads(_input, weight, needs_grad):
+            # fp16: gradients formed here would be rounded to fp16 before grad_output (the GradScaler scale)
+            # is applied, and underflow. Compute only the loss now and the gradients in backward.
+            forward_kwargs = dict(
+                _input=_input,
+                weight=weight,
+                selected_token_ids=selected_token_ids,
+                attention_mask=attention_mask,
+                advantages=advantages,
+                bias=bias,
+                ref_per_token_logps=ref_per_token_logps,
+                old_per_token_logps=old_per_token_logps,
+                ref_input=ref_input,
+                ref_weight=ref_weight,
+                ref_bias=ref_bias,
+                epsilon_low=epsilon_low,
+                epsilon_high=epsilon_high,
+                beta=beta,
+                loss_type=loss_type,
+                max_completion_length=max_completion_length,
+                importance_sampling_level=importance_sampling_level,
+                temperature=temperature,
+                compiled=compiled,
+                use_ref_model=use_ref_model,
+                chunk_size=chunk_size,
+                sapo_temperature_pos=sapo_temperature_pos,
+                sapo_temperature_neg=sapo_temperature_neg,
+                vllm_is_ratio=vllm_is_ratio,
+                delta=delta,
+                use_bias_correction_kl=use_bias_correction_kl,
+                vespo_k_pos=vespo_k_pos,
+                vespo_lambda_pos=vespo_lambda_pos,
+                vespo_k_neg=vespo_k_neg,
+                vespo_lambda_neg=vespo_lambda_neg,
+                num_items_in_batch=num_items_in_batch,
+            )
+            save_for_deferred_backward(ctx, partial(LigerFusedLinearPPOBase.forward, cls), forward_kwargs, _input)
+            return LigerFusedLinearPPOBase.forward(
+                cls,
+                ctx=GradCollector(),
+                **{**forward_kwargs, "_input": _input.detach(), "weight": weight.detach(), "bias": detach(bias)},
+            )
         if use_ref_model:
             assert ref_per_token_logps is not None or ref_input is not None, (
                 "If use_ref_model is True, ref_per_token_logps or ref_input must be provided"
@@ -292,7 +346,7 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
         ):
             """Fused forward and backward for a chunk."""
             with torch.enable_grad():
-                input_chunk = input_chunk.detach().requires_grad_(True)
+                input_chunk = input_chunk.detach().requires_grad_(input_requires_grad)
                 weight_local = weight.detach().requires_grad_(weight_requires_grad)
                 bias_local = bias.detach().requires_grad_(bias_requires_grad) if bias is not None else None
 
@@ -326,12 +380,14 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
                     vllm_is_ratio_chunk=vllm_is_ratio_chunk,
                 )
 
-                grad_targets = [input_chunk]
+                grad_targets = [input_chunk] if input_requires_grad else []
                 if weight_requires_grad:
                     grad_targets.append(weight_local)
                 if bias_requires_grad:
                     grad_targets.append(bias_local)
-                grads = torch.autograd.grad(chunk_loss, grad_targets)
+                if grad_scale is not None:
+                    chunk_loss = chunk_loss * grad_scale.to(chunk_loss.dtype)
+                grads = torch.autograd.grad(chunk_loss, grad_targets) if grad_targets else ()
             return grads, (chunk_loss.detach(), tuple(metric.detach() for metric in chunk_metrics))
 
         def accumulate_chunk(
@@ -344,7 +400,7 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
             ref_input_chunk=None,
             vllm_is_ratio_chunk=None,
         ):
-            (chunk_grad_input, *chunk_grad_params), (chunk_loss, chunk_metrics) = fused_fwd_bwd(
+            chunk_grads, (chunk_loss, chunk_metrics) = fused_fwd_bwd(
                 input_chunk,
                 selected_token_ids_chunk,
                 attention_mask_chunk,
@@ -354,13 +410,15 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
                 ref_input_chunk,
                 vllm_is_ratio_chunk,
             )
-            # Accumulate gradients and loss (weight and bias gradients follow the input's, in that order,
-            # for whichever of them require grad)
+            # Accumulate gradients and loss (input, weight and bias gradients, in that order, for whichever of
+            # them require grad)
+            chunk_grads = list(chunk_grads)
+            if input_requires_grad:
+                grad_inputs.append(chunk_grads.pop(0))
             if weight_requires_grad:
-                grad_weight.add_(chunk_grad_params.pop(0))
+                grad_weight.add_(chunk_grads.pop(0))
             if bias_requires_grad:
-                grad_bias.add_(chunk_grad_params.pop(0))
-            grad_inputs.append(chunk_grad_input)
+                grad_bias.add_(chunk_grads.pop(0))
             loss_acc.add_(chunk_loss)
             # Initialize storage for metrics on first chunk
             if len(aggregated_metrics) == 0:
@@ -443,7 +501,7 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
             )
 
         # Combine gradients
-        grad_input = torch.cat(grad_inputs, dim=0)
+        grad_input = torch.cat(grad_inputs, dim=0) if input_requires_grad else None
 
         # Save for backward
         ctx.save_for_backward(grad_input, grad_weight, grad_bias)
@@ -571,14 +629,18 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, *grad_metrics):
         """Backward pass for PPO loss."""
-        grad_input, grad_weight, grad_bias = ctx.saved_tensors
-
-        if grad_output != 1.0:
-            grad_input = grad_input * grad_output
-            if grad_weight is not None:
-                grad_weight = grad_weight * grad_output
-            if grad_bias is not None:
-                grad_bias = grad_bias * grad_output
+        if getattr(ctx, "deferred_grads", None) is not None:
+            # fp16: the gradients are recomputed with grad_output already applied to each chunk loss.
+            grad_input, grad_weight, grad_bias = recompute_grads(ctx, grad_output)
+        else:
+            grad_input, grad_weight, grad_bias = ctx.saved_tensors
+            if grad_output != 1.0:
+                if grad_input is not None:
+                    grad_input = grad_input * grad_output
+                if grad_weight is not None:
+                    grad_weight = grad_weight * grad_output
+                if grad_bias is not None:
+                    grad_bias = grad_bias * grad_output
 
         return (
             grad_input,
