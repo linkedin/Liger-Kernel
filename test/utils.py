@@ -1167,6 +1167,28 @@ def revert_liger_kernel_to_deepseek_v4(model_config: MiniModelConfig):
     print("Liger kernel patches have been reverted.")
 
 
+def revert_liger_kernel_to_cohere(model_config: MiniModelConfig):
+    """
+    Revert all Liger kernel patches applied to Cohere.
+    """
+    from transformers.models.cohere import modeling_cohere
+
+    importlib.reload(modeling_cohere)
+    model_config.model_class = modeling_cohere.CohereForCausalLM
+    print("Liger kernel patches have been reverted.")
+
+
+def revert_liger_kernel_to_cohere2(model_config: MiniModelConfig):
+    """
+    Revert all Liger kernel patches applied to Cohere2.
+    """
+    from transformers.models.cohere2 import modeling_cohere2
+
+    importlib.reload(modeling_cohere2)
+    model_config.model_class = modeling_cohere2.Cohere2ForCausalLM
+    print("Liger kernel patches have been reverted.")
+
+
 def revert_liger_kernel_to_exaone4(model_config: MiniModelConfig):
     """
     Revert all Liger kernel patches applied to EXAONE4.

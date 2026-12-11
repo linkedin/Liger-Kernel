@@ -24,6 +24,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import LigerSwiGLUMLP
 from liger_kernel.transformers import monkey_patch
 from liger_kernel.transformers.layer_norm import LigerLayerNorm
+from liger_kernel.transformers.layer_norm import LigerLayerNormForCohere
 from liger_kernel.transformers.model.falcon_h1 import lce_forward as falcon_h1_lce_forward
 from liger_kernel.transformers.model.gemma import lce_forward as gemma_lce_forward
 from liger_kernel.transformers.model.gemma2 import lce_forward as gemma2_lce_forward
@@ -331,6 +332,8 @@ def is_nemotron_available():
 def test_import_from_root():
     try:
         from liger_kernel.transformers import AutoLigerKernelForCausalLM  # noqa: F401
+        from liger_kernel.transformers import apply_liger_kernel_to_cohere  # noqa: F401
+        from liger_kernel.transformers import apply_liger_kernel_to_cohere2  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_gemma  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_gemma2  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_gemma3  # noqa: F401
@@ -4408,6 +4411,129 @@ def test_apply_liger_kernel_to_instance_for_nemotron():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+def _get_tiny_cohere_config(model_type, use_qk_norm=False):
+    if model_type == "cohere":
+        from transformers.models.cohere.configuration_cohere import CohereConfig
+
+        extra = {"use_qk_norm": use_qk_norm}
+        config_class = CohereConfig
+    else:
+        from transformers.models.cohere2.configuration_cohere2 import Cohere2Config
+
+        extra = {"sliding_window": 8}
+        config_class = Cohere2Config
+
+    return config_class(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        hidden_act="silu",
+        layer_norm_eps=1e-5,
+        logit_scale=0.3,
+        pad_token_id=0,
+        **extra,
+    )
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("5.24.0"),
+    reason="Cohere support requires transformers >= 5.24.0",
+)
+@pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
+def test_apply_liger_kernel_to_instance_for_cohere(model_type):
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
+        import importlib
+
+        modeling = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+        model_class = modeling.CohereForCausalLM if model_type == "cohere" else modeling.Cohere2ForCausalLM
+
+        from liger_kernel.transformers.model.cohere import lce_forward as cohere_lce_forward
+
+        # use_qk_norm adds per-head norms with 2D weights that must stay on the torch path
+        config = _get_tiny_cohere_config(model_type, use_qk_norm=True)
+        dummy_model_instance = model_class._from_config(config)
+        assert isinstance(dummy_model_instance, model_class)
+
+        # Check that model instance variables are not yet patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(cohere_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(
+            LigerLayerNormForCohere.forward
+        )
+        for layer in dummy_model_instance.model.layers:
+            assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerSwiGLUMLP.forward)
+            assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(
+                LigerLayerNormForCohere.forward
+            )
+
+        # Test applying kernels to the model instance
+        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+
+        # Check that the model's instance variables were correctly patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(cohere_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(
+            LigerLayerNormForCohere.forward
+        )
+        for layer in dummy_model_instance.model.layers:
+            assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
+            assert layer.mlp._get_name() == LigerSwiGLUMLP.__name__
+            assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(
+                LigerLayerNormForCohere.forward
+            )
+            assert layer.input_layernorm._get_name() == LigerLayerNormForCohere.__name__
+            if model_type == "cohere":
+                assert inspect.getsource(layer.self_attn.q_norm.forward) != inspect.getsource(
+                    LigerLayerNormForCohere.forward
+                )
+                assert inspect.getsource(layer.self_attn.k_norm.forward) != inspect.getsource(
+                    LigerLayerNormForCohere.forward
+                )
+
+        try:
+            print(dummy_model_instance)
+        except Exception as e:
+            pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("5.24.0"),
+    reason="Cohere support requires transformers >= 5.24.0",
+)
+@pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
+def test_cohere_lce_forward_materialized_logits_match_hf(model_type):
+    # The materialized-logits path must still apply logit_scale like the HF forward
+    with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
+        import importlib
+
+        modeling = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+        model_class = modeling.CohereForCausalLM if model_type == "cohere" else modeling.Cohere2ForCausalLM
+        apply_fn = (
+            monkey_patch.apply_liger_kernel_to_cohere
+            if model_type == "cohere"
+            else monkey_patch.apply_liger_kernel_to_cohere2
+        )
+
+        torch.manual_seed(0)
+        model = model_class._from_config(_get_tiny_cohere_config(model_type)).eval()
+        input_ids = torch.randint(1, 128, (2, 6))
+        labels = input_ids.clone()
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, labels=labels)
+        assert not torch.allclose(expected.logits, model.lm_head(model.model(input_ids=input_ids)[0]))
+
+        # Kernels need a GPU, so only the forward is swapped here
+        apply_fn(model=model, layer_norm=False, swiglu=False)
+        with torch.no_grad():
+            actual = model(input_ids=input_ids, labels=labels)
+
+        torch.testing.assert_close(actual.logits, expected.logits)
+        torch.testing.assert_close(actual.loss, expected.loss)
 
 
 @pytest.mark.skipif(not is_exaone4_available(), reason="exaone4 module not available")

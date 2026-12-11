@@ -17,6 +17,7 @@ from liger_kernel.transformers.functional import liger_cross_entropy
 from liger_kernel.transformers.geglu import LigerGEGLUMLP
 from liger_kernel.transformers.geglu import LigerGEGLUMLPForGemma4
 from liger_kernel.transformers.layer_norm import LigerLayerNorm
+from liger_kernel.transformers.layer_norm import LigerLayerNormForCohere
 from liger_kernel.transformers.model.falcon_h1 import lce_forward as falcon_h1_lce_forward
 from liger_kernel.transformers.model.gemma import lce_forward as gemma_lce_forward
 from liger_kernel.transformers.model.gemma2 import lce_forward as gemma2_lce_forward
@@ -3839,8 +3840,191 @@ def apply_liger_kernel_to_exaone4(
                 _patch_rms_norm_module(decoder_layer.self_attn.k_norm, in_place=False)
 
 
+def _patch_cohere_layer_norm_module(module):
+    module.impl = None
+    module.mode = None
+    _bind_method_to_module(module, "forward", LigerLayerNormForCohere.forward)
+    _bind_method_to_module(module, "extra_repr", LigerLayerNormForCohere.extra_repr)
+    _bind_method_to_module(module, "_get_name", lambda self: LigerLayerNormForCohere.__name__)
+
+
+def apply_liger_kernel_to_cohere(
+    rope: bool = False,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    layer_norm: bool = True,
+    swiglu: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to replace original implementation in HuggingFace Cohere (Command-R) models.
+
+    Requires transformers >= 5.24.0 (the layout whose forward takes `cache`). On older versions a warning is
+    logged and nothing is patched.
+
+    NOTE: RoPE is not supported for Cohere. Cohere uses an interleaved `rotate_half` that is incompatible with
+    `liger_rotary_pos_emb`. Passing `rope=True` emits a warning and skips the kernel swap.
+
+    NOTE: With `use_qk_norm=True` the per-head q/k norms have 2D weights and keep the torch implementation.
+
+    Args:
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is False.
+            Currently unsupported; emits a warning and is a no-op.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+            The fused path scales the hidden states by `logit_scale`, which is mathematically equivalent because the projection is linear.
+        layer_norm (bool): Whether to apply Liger's bias-free LayerNorm to the decoder and final norms.
+            Default is True.
+        swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
+        loaded. Default is None.
+    """
+    if transformer_version < version.parse("5.24.0"):
+        logger.warning(
+            f"Cohere Liger support requires transformers >= 5.24.0, got {transformers.__version__}. "
+            "Skipping Liger kernels for Cohere."
+        )
+        return
+
+    assert not (cross_entropy and fused_linear_cross_entropy), (
+        "cross_entropy and fused_linear_cross_entropy cannot both be True."
+    )
+
+    from transformers.models.cohere import modeling_cohere
+    from transformers.models.cohere.modeling_cohere import CohereModel
+
+    from liger_kernel.transformers.model.cohere import lce_forward as cohere_lce_forward
+
+    if rope:
+        logger.warning_once(
+            "rope=True is not supported for Cohere: interleaved rotate_half is incompatible with "
+            "liger_rotary_pos_emb. Skipping rope kernel swap."
+        )
+
+    if layer_norm:
+        modeling_cohere.CohereLayerNorm = LigerLayerNormForCohere
+
+    if cross_entropy:
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
+
+    if fused_linear_cross_entropy:
+        if model is not None:
+            model.forward = MethodType(cohere_lce_forward, model)
+        else:
+            modeling_cohere.CohereForCausalLM.forward = cohere_lce_forward
+
+    if swiglu:
+        modeling_cohere.CohereMLP = LigerSwiGLUMLP
+
+    if model is not None:
+        # The model instance already exists, so we need to additionally patch the
+        # instance variables that reference already-instantiated modules
+        base_model: CohereModel = getattr(model, model.base_model_prefix, model)
+
+        if layer_norm:
+            _patch_cohere_layer_norm_module(base_model.norm)
+        for decoder_layer in base_model.layers:
+            if swiglu:
+                _patch_swiglu_module(decoder_layer.mlp, LigerSwiGLUMLP)
+            if layer_norm:
+                _patch_cohere_layer_norm_module(decoder_layer.input_layernorm)
+
+
+def apply_liger_kernel_to_cohere2(
+    rope: bool = False,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    layer_norm: bool = True,
+    swiglu: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to replace original implementation in HuggingFace Cohere2 (Command R7B / Command A) models.
+
+    Requires transformers >= 5.24.0 (the layout whose forward takes `cache`). On older versions a warning is
+    logged and nothing is patched.
+
+    NOTE: RoPE is not supported for Cohere2. Cohere2 uses an interleaved `rotate_half` (applied on sliding-window
+    layers only) that is incompatible with `liger_rotary_pos_emb`. Passing `rope=True` emits a warning and skips the
+    kernel swap.
+
+    Args:
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is False.
+            Currently unsupported; emits a warning and is a no-op.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+            The fused path scales the hidden states by `logit_scale`, which is mathematically equivalent because the projection is linear.
+        layer_norm (bool): Whether to apply Liger's bias-free LayerNorm to the decoder and final norms.
+            Default is True.
+        swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
+        loaded. Default is None.
+    """
+    if transformer_version < version.parse("5.24.0"):
+        logger.warning(
+            f"Cohere2 Liger support requires transformers >= 5.24.0, got {transformers.__version__}. "
+            "Skipping Liger kernels for Cohere2."
+        )
+        return
+
+    assert not (cross_entropy and fused_linear_cross_entropy), (
+        "cross_entropy and fused_linear_cross_entropy cannot both be True."
+    )
+
+    from transformers.models.cohere2 import modeling_cohere2
+    from transformers.models.cohere2.modeling_cohere2 import Cohere2Model
+
+    from liger_kernel.transformers.model.cohere import lce_forward as cohere_lce_forward
+
+    if rope:
+        logger.warning_once(
+            "rope=True is not supported for Cohere2: interleaved rotate_half is incompatible with "
+            "liger_rotary_pos_emb. Skipping rope kernel swap."
+        )
+
+    if layer_norm:
+        modeling_cohere2.Cohere2LayerNorm = LigerLayerNormForCohere
+
+    if cross_entropy:
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
+
+    if fused_linear_cross_entropy:
+        if model is not None:
+            model.forward = MethodType(cohere_lce_forward, model)
+        else:
+            modeling_cohere2.Cohere2ForCausalLM.forward = cohere_lce_forward
+
+    if swiglu:
+        modeling_cohere2.Cohere2MLP = LigerSwiGLUMLP
+
+    if model is not None:
+        # The model instance already exists, so we need to additionally patch the
+        # instance variables that reference already-instantiated modules
+        base_model: Cohere2Model = getattr(model, model.base_model_prefix, model)
+
+        if layer_norm:
+            _patch_cohere_layer_norm_module(base_model.norm)
+        for decoder_layer in base_model.layers:
+            if swiglu:
+                _patch_swiglu_module(decoder_layer.mlp, LigerSwiGLUMLP)
+            if layer_norm:
+                _patch_cohere_layer_norm_module(decoder_layer.input_layernorm)
+
+
 # Model type corresponds to the keys defined in transformers/models/auto/modeling_auto.py
 MODEL_TYPE_TO_APPLY_LIGER_FN = {
+    "cohere": apply_liger_kernel_to_cohere,
+    "cohere2": apply_liger_kernel_to_cohere2,
     "deepseek_v2": apply_liger_kernel_to_deepseek_v2,
     "deepseek_v3": apply_liger_kernel_to_deepseek_v3,
     "deepseek_v4": apply_liger_kernel_to_deepseek_v4,
