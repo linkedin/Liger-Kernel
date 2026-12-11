@@ -43,7 +43,11 @@ def _accumulate_fp32_grad_weight(grad_weight, grad_logits, hidden_states):
             # FP32-output addmm bypasses autocast's operand conversion.
             if hidden_states.dtype != grad_logits.dtype:
                 hidden_states = hidden_states.to(grad_logits.dtype)
-            torch.addmm(grad_weight, grad_logits.t(), hidden_states, out_dtype=torch.float32, out=grad_weight)
+            if torch.compiler.is_compiling():
+                # Inductor can't lower addmm.dtype_out (#1327); mm.dtype keeps fp32 accumulation.
+                grad_weight += torch.mm(grad_logits.t(), hidden_states, out_dtype=torch.float32)
+            else:
+                torch.addmm(grad_weight, grad_logits.t(), hidden_states, out_dtype=torch.float32, out=grad_weight)
         else:
             grad_weight.addmm_(grad_logits.float().t(), hidden_states.float())
 
