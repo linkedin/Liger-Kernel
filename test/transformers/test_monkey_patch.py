@@ -3815,6 +3815,60 @@ def test_apply_liger_kernel_to_instance_for_glm4v_moe_respects_rms_norm_false():
             assert inspect.getsource(vision_block.norm2.forward) != inspect.getsource(LigerRMSNormForGlm4.forward)
 
 
+@pytest.mark.skipif(not is_glm4v_moe_available(), reason="glm4v_moe module not available")
+def test_apply_liger_kernel_to_glm4v_moe_patches_experts_class():
+    # The routed experts class was renamed from Glm4vMoeTextNaiveMoe to Glm4vMoeTextExperts in transformers 5.13.
+    # Patching before the model is instantiated has to replace whichever one the installed transformers uses.
+    from transformers.models.glm4v_moe import modeling_glm4v_moe
+
+    from liger_kernel.transformers import apply_liger_kernel_to_glm4v_moe
+
+    # Keep the real classes in place and let patch.multiple restore them (or drop the names that did not exist) on exit
+    experts_classes = {
+        name: getattr(modeling_glm4v_moe, name, None) for name in ("Glm4vMoeTextNaiveMoe", "Glm4vMoeTextExperts")
+    }
+    with patch.multiple(modeling_glm4v_moe, create=True, **experts_classes):
+        apply_liger_kernel_to_glm4v_moe(
+            rope=False,
+            cross_entropy=False,
+            fused_linear_cross_entropy=False,
+            rms_norm=False,
+            swiglu=True,
+        )
+
+        config = transformers.models.glm4v_moe.configuration_glm4v_moe.Glm4vMoeConfig(
+            dtype=torch.bfloat16,
+            hidden_size=32,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            text_config={
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "rms_norm_eps": 1e-5,
+                "hidden_act": "silu",
+                "n_routed_experts": 1,
+            },
+            vision_config={
+                "num_hidden_layers": 2,
+                "rms_norm_eps": 1e-5,
+                "hidden_size": 48,
+                "intermediate_size": 64,
+            },
+        )
+        dummy_model_instance = modeling_glm4v_moe.Glm4vMoeForConditionalGeneration(config)
+
+        moe_layers = [
+            decoder_layer.mlp
+            for decoder_layer in dummy_model_instance.model.language_model.layers
+            if hasattr(decoder_layer.mlp, "experts")
+        ]
+        assert moe_layers, "expected at least one MoE decoder layer"
+        for moe_layer in moe_layers:
+            assert isinstance(moe_layer.experts, LigerExperts)
+
+
 @pytest.mark.skipif(not is_smollm3_available(), reason="smollm3 module not available")
 def test_apply_liger_kernel_to_instance_for_smollm3():
     # Ensure any monkey patching is cleaned up for subsequent tests
