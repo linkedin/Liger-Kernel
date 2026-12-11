@@ -16,6 +16,7 @@ from liger_kernel.transformers.geglu import LigerGEGLUMLP  # noqa: F401
 from liger_kernel.transformers.jsd import LigerJSD  # noqa: F401
 from liger_kernel.transformers.kl_div import LigerKLDIVLoss  # noqa: F401
 from liger_kernel.transformers.layer_norm import LigerLayerNorm  # noqa: F401
+from liger_kernel.transformers.layer_norm import LigerLayerNormForCohere  # noqa: F401
 from liger_kernel.transformers.llama4_rope import liger_llama4_text_rotary_pos_emb  # noqa: F401
 from liger_kernel.transformers.llama4_rope import liger_llama4_vision_rotary_pos_emb  # noqa: F401
 from liger_kernel.transformers.mhc import LigerMHC  # noqa: F401
@@ -48,6 +49,8 @@ if TYPE_CHECKING:
     from liger_kernel.transformers.auto_model import AutoLigerKernelForCausalLM  # noqa: F401
     from liger_kernel.transformers.monkey_patch import _apply_liger_kernel  # noqa: F401
     from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance  # noqa: F401
+    from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_cohere  # noqa: F401
+    from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_cohere2  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_deepseek_v2  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_deepseek_v3  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_deepseek_v4  # noqa: F401
@@ -175,6 +178,8 @@ def __getattr__(name: str):
         "apply_liger_kernel_to_deepseek_v3",
         "apply_liger_kernel_to_deepseek_v4",
         "apply_liger_kernel_to_exaone4",
+        "apply_liger_kernel_to_cohere",
+        "apply_liger_kernel_to_cohere2",
     }
 
     if name in monkey_patch_symbols:
@@ -198,6 +203,7 @@ __all__ = [
     "LigerGEGLUMLP",
     "LigerJSD",
     "LigerLayerNorm",
+    "LigerLayerNormForCohere",
     "LigerFusedAddRMSNorm",
     "LigerModulatedRMSNorm",
     "LigerPolyNorm",
@@ -278,5 +284,7 @@ if _TRANSFORMERS_AVAILABLE:
             "apply_liger_kernel_to_deepseek_v3",
             "apply_liger_kernel_to_deepseek_v4",
             "apply_liger_kernel_to_exaone4",
+            "apply_liger_kernel_to_cohere",
+            "apply_liger_kernel_to_cohere2",
         ]
     )
