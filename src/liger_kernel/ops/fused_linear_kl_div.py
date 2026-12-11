@@ -8,6 +8,7 @@ import triton.language as tl
 from packaging.version import Version
 
 from liger_kernel.backends import dispatch
+from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
@@ -268,13 +269,17 @@ def fused_linear_kl_div_forward(
                 chunk_input = input_chunk
                 if chunk_input.dtype != grad_logits_t.dtype:
                     chunk_input = chunk_input.to(grad_logits_t.dtype)
-                torch.addmm(
-                    grad_weight,
-                    grad_logits_t,
-                    chunk_input,
-                    out_dtype=torch.float32,
-                    out=grad_weight,
-                )
+                if _is_compiling():
+                    # Inductor can't lower addmm.dtype_out (#1327); mm.dtype keeps fp32 accumulation.
+                    grad_weight += torch.mm(grad_logits_t, chunk_input, out_dtype=torch.float32)
+                else:
+                    torch.addmm(
+                        grad_weight,
+                        grad_logits_t,
+                        chunk_input,
+                        out_dtype=torch.float32,
+                        out=grad_weight,
+                    )
             elif (
                 grad_weight.device.type == "cuda"
                 and torch.cuda.get_device_capability(grad_weight.device)[0] >= 8

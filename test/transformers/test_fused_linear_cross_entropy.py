@@ -10,6 +10,7 @@ from test.utils import assert_verbose_allclose
 from test.utils import set_seed
 
 from liger_kernel.ops import LigerFusedLinearCrossEntropyFunction
+from liger_kernel.ops.fused_linear_cross_entropy import _ADDMM_SUPPORTS_OUT_DTYPE
 from liger_kernel.transformers.functional import CrossEntropyOutput
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
@@ -430,6 +431,37 @@ def test_correctness_functional(B, T, H, V, scalar, dtype, bias, ce_weight, atol
     y2.backward(grad_output)
 
     assert torch.allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(
+    not _ADDMM_SUPPORTS_OUT_DTYPE or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="Requires torch >= 2.8 and a CUDA device with compute capability >= 8.0",
+)
+def test_compile_bf16_fp32_accum():
+    # Regression test for #1327: compile must not crash, and fp32 dW accumulation must not round chunk
+    # products to bf16 (reduction="sum" makes dW entries O(10), so such rounding fails the tight dW tolerance).
+    B, H, V = 4096, 256, 1024
+    x = torch.randn(B, H, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(V, H, device=device, dtype=torch.bfloat16)
+    target = torch.randint(0, V, (B,), device=device)
+
+    def step(x, weight, target):
+        return liger_fused_linear_cross_entropy(x, weight, target, reduction="sum", accum_dtype=torch.float32)
+
+    def run(fn):
+        x_, w_ = x.clone().requires_grad_(True), weight.clone().requires_grad_(True)
+        loss = fn(x_, w_, target)
+        loss.backward()
+        return loss, x_.grad, w_.grad
+
+    expected = run(step)
+    with torch._dynamo.config.patch(capture_scalar_outputs=True):
+        actual = run(torch.compile(step))
+
+    assert expected[2].abs().max() > 5, "dW must be large enough for bf16 rounding to be visible"
+    assert_verbose_allclose(actual[0], expected[0], atol=1e-2, rtol=1e-3)
+    assert_verbose_allclose(actual[1], expected[1], atol=5e-2, rtol=5e-2)
+    assert_verbose_allclose(actual[2], expected[2], atol=5e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize(
