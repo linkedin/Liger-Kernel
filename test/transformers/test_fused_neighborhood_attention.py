@@ -7,6 +7,8 @@ import torch.nn as nn
 from test.utils import assert_verbose_allclose
 from test.utils import set_seed
 
+from liger_kernel.ops.fused_neighborhood_attention import _neighborhood_mask_kernel
+from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.transformers.functional import liger_fused_neighborhood_attention
 from liger_kernel.transformers.fused_neighborhood_attention import LigerFusedNeighborhoodAttention
 from liger_kernel.transformers.fused_neighborhood_attention import LigerFusedNeighborhoodAttentionLayer
@@ -14,6 +16,10 @@ from liger_kernel.utils import infer_device
 
 device = infer_device()
 set_seed()
+
+# (L - 1) * L first exceeds 2**31 at L = 46342
+_MASK_OVERFLOW_SEQ_LEN = 46342
+_MASK_MIN_FREE_BYTES = _MASK_OVERFLOW_SEQ_LEN**2 * 4
 
 
 class TorchNeighborhoodAttention(nn.Module):
@@ -570,3 +576,21 @@ def test_liger_fused_neighborhood_attention_functional_parameters(kernel_size, d
 
     assert not torch.isnan(output).any(), "Output contains NaN values"
     assert not torch.isinf(output).any(), "Output contains Inf values"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < _MASK_MIN_FREE_BYTES,
+    reason="requires 8.6 GB of free CUDA memory for a mask whose row offsets exceed the int32 range",
+)
+def test_neighborhood_mask_large_row_offset():
+    """The mask kernel must address rows whose flat offset exceeds 2**31."""
+    seq_len, kernel_size = _MASK_OVERFLOW_SEQ_LEN, 7
+    mask = torch.zeros(seq_len, seq_len, device="cuda", dtype=torch.float32)
+    BLOCK_SIZE, num_warps = calculate_settings(seq_len)
+
+    _neighborhood_mask_kernel[(seq_len,)](mask, seq_len, kernel_size, 1, BLOCK_SIZE, 2, num_warps)
+
+    half = kernel_size // 2
+    first, last = mask[0], mask[-1]
+    assert first[: half + 1].sum().item() == half + 1 and first[half + 1 :].sum().item() == 0
+    assert last[-(half + 1) :].sum().item() == half + 1 and last[: -(half + 1)].sum().item() == 0
