@@ -2742,7 +2742,9 @@ def apply_liger_kernel_to_glm4v_moe(
         else:
             modeling_glm4v_moe.Glm4vMoeForConditionalGeneration.forward = glm4v_moe_lce_forward
     if swiglu:
+        # transformers < 5.13 names the experts class Glm4vMoeTextNaiveMoe, transformers >= 5.13 Glm4vMoeTextExperts
         modeling_glm4v_moe.Glm4vMoeTextNaiveMoe = LigerExperts
+        modeling_glm4v_moe.Glm4vMoeTextExperts = LigerExperts
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
