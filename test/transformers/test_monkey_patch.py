@@ -347,6 +347,7 @@ def test_import_from_root():
         from liger_kernel.transformers import apply_liger_kernel_to_mllama  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_phi3  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_qwen2  # noqa: F401
+        from liger_kernel.transformers import apply_liger_kernel_to_qwen2_5_omni  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_qwen2_5_vl  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_qwen2_vl  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_qwen3  # noqa: F401
@@ -3021,6 +3022,123 @@ def test_apply_liger_kernel_to_instance_for_qwen2_vl_text():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+def _get_tiny_qwen2_5_omni_thinker_config():
+    from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import Qwen2_5OmniThinkerConfig
+
+    return Qwen2_5OmniThinkerConfig(
+        vision_start_token_id=151652,
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 48,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "vocab_size": 1000,
+            "max_position_embeddings": 128,
+            "rope_parameters": {"mrope_section": [2, 3, 3]},
+        },
+        vision_config={
+            "depth": 2,
+            "hidden_size": 32,
+            "intermediate_size": 48,
+            "num_heads": 2,
+            "out_hidden_size": 32,
+            "fullatt_block_indexes": [1],
+        },
+        audio_config={
+            "encoder_layers": 2,
+            "encoder_attention_heads": 2,
+            "encoder_ffn_dim": 48,
+            "d_model": 32,
+            "output_dim": 32,
+        },
+    )
+
+
+def _assert_qwen2_5_omni_thinker_patch_state(thinker, patched):
+    from liger_kernel.transformers.model.qwen2_5_omni import lce_forward as qwen2_5_omni_lce_forward
+
+    cmp = (lambda a, b: a == b) if patched else (lambda a, b: a != b)
+    src = inspect.getsource
+    assert cmp(src(thinker.forward), src(qwen2_5_omni_lce_forward))
+    text_model = thinker.model.language_model
+    assert cmp(src(text_model.norm.forward), src(LigerRMSNorm.forward))
+    for layer in text_model.layers:
+        assert cmp(src(layer.mlp.forward), src(LigerSwiGLUMLP.forward))
+        assert cmp(src(layer.input_layernorm.forward), src(LigerRMSNorm.forward))
+        assert cmp(src(layer.post_attention_layernorm.forward), src(LigerRMSNorm.forward))
+    vision_model = thinker.model.visual
+    for block in vision_model.blocks:
+        assert cmp(src(block.norm1.forward), src(LigerRMSNorm.forward))
+        assert cmp(src(block.norm2.forward), src(LigerRMSNorm.forward))
+    assert cmp(src(vision_model.merger.ln_q.forward), src(LigerRMSNorm.forward))
+    audio_model = thinker.model.audio_tower
+    for layer in audio_model.layers:
+        assert cmp(src(layer.self_attn_layer_norm.forward), src(LigerLayerNorm.forward))
+        assert cmp(src(layer.final_layer_norm.forward), src(LigerLayerNorm.forward))
+    assert cmp(src(audio_model.ln_post.forward), src(LigerLayerNorm.forward))
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("5.24.0"),
+    reason="Qwen2.5-Omni support requires transformers >= 5.24.0",
+)
+def test_apply_liger_kernel_to_instance_for_qwen2_5_omni_thinker():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.qwen2_5_omni.modeling_qwen2_5_omni"):
+        from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerForConditionalGeneration
+
+        thinker = Qwen2_5OmniThinkerForConditionalGeneration._from_config(_get_tiny_qwen2_5_omni_thinker_config())
+        _assert_qwen2_5_omni_thinker_patch_state(thinker, patched=False)
+
+        _apply_liger_kernel_to_instance(model=thinker)
+
+        _assert_qwen2_5_omni_thinker_patch_state(thinker, patched=True)
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("5.24.0"),
+    reason="Qwen2.5-Omni support requires transformers >= 5.24.0",
+)
+def test_apply_liger_kernel_to_instance_for_qwen2_5_omni_for_conditional_generation():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.qwen2_5_omni.modeling_qwen2_5_omni"):
+        from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import Qwen2_5OmniConfig
+        from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniForConditionalGeneration
+
+        config = Qwen2_5OmniConfig(
+            thinker_config=_get_tiny_qwen2_5_omni_thinker_config().to_dict(),
+            enable_audio_output=False,
+        )
+        model = Qwen2_5OmniForConditionalGeneration._from_config(config)
+        _assert_qwen2_5_omni_thinker_patch_state(model.thinker, patched=False)
+
+        _apply_liger_kernel_to_instance(model=model)
+
+        _assert_qwen2_5_omni_thinker_patch_state(model.thinker, patched=True)
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("5.24.0"),
+    reason="Qwen2.5-Omni support requires transformers >= 5.24.0",
+)
+def test_apply_liger_kernel_to_instance_for_qwen2_5_omni_text():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.qwen2_5_omni.modeling_qwen2_5_omni"):
+        from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerTextModel
+
+        text_model = Qwen2_5OmniThinkerTextModel._from_config(_get_tiny_qwen2_5_omni_thinker_config().text_config)
+        assert inspect.getsource(text_model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+
+        _apply_liger_kernel_to_instance(model=text_model)
+
+        assert inspect.getsource(text_model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
+            assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
+            assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
 
 @pytest.mark.skipif(
