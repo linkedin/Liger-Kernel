@@ -1198,6 +1198,7 @@ class HFAlignmentLoss:
         use_ref_model: bool = False,
         unpaired: bool = False,
         compute_nll_loss: bool = True,
+        softcap: Optional[float] = None,
         **kwargs,
     ):
         self.alpha = alpha
@@ -1206,6 +1207,7 @@ class HFAlignmentLoss:
         self.use_ref_model = use_ref_model
         self.unpaired = unpaired
         self.compute_nll_loss = compute_nll_loss
+        self.softcap = softcap
 
     @abstractmethod
     def alignment_loss(self):
@@ -1257,6 +1259,8 @@ class HFAlignmentLoss:
             ref_logits = ref_input @ ref_weight.t()
             if ref_bias is not None:
                 ref_logits = ref_logits + ref_bias
+            if self.softcap is not None:
+                ref_logits = self.softcap * torch.tanh(ref_logits / self.softcap)
             ref_all_logps = self.get_batch_logps(ref_logits, target, average_log_prob=average_log_prob)
 
             if self.unpaired and preference_labels is not None:
@@ -1291,6 +1295,8 @@ class HFAlignmentLoss:
         outputs = _input @ weight.t()
         if bias is not None:
             outputs = outputs + bias
+        if self.softcap is not None:
+            outputs = self.softcap * torch.tanh(outputs / self.softcap)
         all_logits = outputs.float()
 
         def cross_entropy_loss(logits, labels):

@@ -34,6 +34,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
         ref_weight=None,
         ref_bias=None,
         average_log_prob=True,
+        softcap=None,
         **loss_kwargs,
     ):
         """
@@ -65,6 +66,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
             ref_weight (torch.Tensor): Reference weight tensor. Shape: (vocab_size, hidden_size).
             ref_bias (torch.Tensor, optional): Reference bias tensor. Shape: (vocab_size,).
             average_log_prob (bool): Whether to average log probabilities or to sum them over the completion.
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
             loss_kwargs (dict): Other possible arguments that a loss function might need
         """
         # TODO: Tune CHUNK_SIZE to fully utilize the GPU
@@ -120,6 +122,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
             ref_bias=ref_bias,
             full_nll_target=nll_target,
             average_log_prob=average_log_prob,
+            softcap=softcap,
             **loss_kwargs,
         )
 
@@ -325,12 +328,16 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
         compute_nll_loss=True,
         chosen_nll_target_chunk=None,
         average_log_prob=True,
+        softcap=None,
     ):
         len_chosen_chunk = target_chunk.shape[0] // 2
         logits_chunk = input_chunk @ weight.t()
         if bias is not None:
             logits_chunk = logits_chunk + bias
-        log_probs_chunk = F.log_softmax(logits_chunk.float(), dim=-1)
+        logits_chunk = logits_chunk.float()
+        if softcap is not None:
+            logits_chunk = softcap * torch.tanh(logits_chunk / softcap)
+        log_probs_chunk = F.log_softmax(logits_chunk, dim=-1)
 
         chosen_nll_loss = 0.0
         if compute_nll_loss:
@@ -386,6 +393,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
         full_nll_target=None,
         chosen_nll_target_chunk=None,
         average_log_prob=True,
+        softcap=None,
         **loss_kwargs,
     ):
         """
@@ -407,6 +415,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
             full_nll_target (torch.Tensor, optional): Full target tensor for NLL loss. Shape: (batch_size, sequence_length).
             chosen_nll_target_chunk (torch.Tensor, optional): Target tensor for NLL loss. Shape: (chunk_size, sequence_length) If not provided the target_chunk is used.
             average_log_prob (bool): Whether to average log probabilities or the sum.
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
             loss_kwargs (dict): Additional arguments for the loss function.
         """
         (
@@ -424,6 +433,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
             compute_nll_loss=compute_nll_loss,
             chosen_nll_target_chunk=chosen_nll_target_chunk,
             average_log_prob=average_log_prob,
+            softcap=softcap,
         )
         if full_nll_target is not None:
             chosen_nll_loss = chosen_nll_loss / (full_nll_target[: full_nll_target.shape[0] // 2] != ignore_index).sum()
@@ -452,6 +462,7 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
                     compute_nll_loss=False,  # We don't need NLL loss for the reference model
                     chosen_nll_target_chunk=None,
                     average_log_prob=average_log_prob,
+                    softcap=softcap,
                 )
             loss_kwargs["ref_chosen_logps"] = ref_chosen_logps
             loss_kwargs["ref_rejected_logps"] = ref_rejected_logps
