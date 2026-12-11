@@ -641,6 +641,9 @@ def apply_liger_kernel_to_mllama(
                 if rms_norm:
                     _patch_rms_norm_module(decoder_layer.input_layernorm)
                     _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+                    if hasattr(decoder_layer, "cross_attn"):
+                        _patch_rms_norm_module(decoder_layer.cross_attn.q_norm)
+                        _patch_rms_norm_module(decoder_layer.cross_attn.k_norm)
 
         if vision_model and layer_norm:
             _patch_layer_norm_module(vision_model.layernorm_pre)
@@ -2463,6 +2466,8 @@ def apply_liger_kernel_to_olmo2(
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm, in_place=False)
                 _patch_rms_norm_module(decoder_layer.post_feedforward_layernorm, in_place=False)
+                _patch_rms_norm_module(decoder_layer.self_attn.q_norm, in_place=False)
+                _patch_rms_norm_module(decoder_layer.self_attn.k_norm, in_place=False)
 
 
 def apply_liger_kernel_to_olmo3(
@@ -2531,6 +2536,8 @@ def apply_liger_kernel_to_olmo3(
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm, in_place=False)
                 _patch_rms_norm_module(decoder_layer.post_feedforward_layernorm, in_place=False)
+                _patch_rms_norm_module(decoder_layer.self_attn.q_norm, in_place=False)
+                _patch_rms_norm_module(decoder_layer.self_attn.k_norm, in_place=False)
 
 
 def apply_liger_kernel_to_glm4(
@@ -3443,6 +3450,8 @@ def apply_liger_kernel_to_hunyuan_v1_dense(
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.query_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.key_layernorm)
 
 
 def apply_liger_kernel_to_hunyuan_v1_moe(
@@ -3500,6 +3509,8 @@ def apply_liger_kernel_to_hunyuan_v1_moe(
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.query_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.key_layernorm)
 
 
 def apply_liger_kernel_to_deepseek_v2(
