@@ -9,7 +9,9 @@ import torch
 from liger_kernel.ops.cutile.ops.utils import LOG2E
 from liger_kernel.ops.cutile.ops.utils import _next_power_of_2
 from liger_kernel.ops.cutile.ops.utils import _select_cross_entropy_block_size
+from liger_kernel.ops.fused_linear_scaled_cross_entropy import _accumulate_fp32_grad_weight
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import _scaled_ce_outputs
+from liger_kernel.ops.fused_linear_scaled_cross_entropy import _validate_accum_dtype
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import _validate_selected_token_ids
 from liger_kernel.utils import infer_device_arch
 
@@ -99,6 +101,16 @@ def _calculate_token_chunk_size(
     return power_of_two_chunk
 
 
+def _load_selected_id(ids, row, k):
+    if ids.ndim == 2:
+        return ct.gather(ids, (row, k), check_bounds=False)
+    return ct.load(ids, k, shape=())
+
+
+def _chunk_selected_ids(ids, start, end):
+    return ids[start:end] if ids.ndim == 2 else ids
+
+
 @ct.kernel(occupancy=4)
 def _fused_scaled_cross_entropy_forward_kernel_ct(
     logits,
@@ -171,7 +183,7 @@ def _fused_scaled_cross_entropy_forward_kernel_ct(
         entropy_value = logsumexp - running_weighted_sum / running_sum
         ct.scatter(entropy, row_idx, ct.astype(entropy_value, entropy.dtype))
     for k in range(NUM_SELECTED):
-        selected_id = ct.load(selected_token_ids, k, shape=())
+        selected_id = _load_selected_id(selected_token_ids, row_idx, k)
         selected_logit = ct.astype(ct.gather(logits, (row_idx, selected_id), check_bounds=False), ct.float32)
         ct.scatter(selected_log_probs, (row_idx, k), selected_logit * inv_temperature - logsumexp)
 
@@ -188,12 +200,12 @@ def fused_scaled_cross_entropy_forward(
 ):
     """Compute per-token NLL and optional entropy in token chunks.
 
-    Returns per-token NLL, optional entropy, and log-sum-exp. When selected
+    Returns FP32 per-token NLL, optional entropy, and log-sum-exp. When selected
     IDs are supplied, appends FP32 selected log-probabilities ``[M,K]``.
     """
     _validate_inputs(_input, weight, target, ignore_index)
     _validate_temperature(temperature)
-    selected_token_ids = _validate_selected_token_ids(selected_token_ids, weight)
+    selected_token_ids = _validate_selected_token_ids(selected_token_ids, weight, token_count=_input.shape[0])
     if not isinstance(m_tiles_per_cluster, int) or isinstance(m_tiles_per_cluster, bool):
         raise TypeError("m_tiles_per_cluster must be an int")
     if m_tiles_per_cluster < 1:
@@ -209,16 +221,17 @@ def fused_scaled_cross_entropy_forward(
     block_size = _select_cross_entropy_block_size(V)
 
     nll = torch.empty(BT, dtype=torch.float32, device=_input.device)
-    entropy = torch.empty(BT, dtype=_input.dtype, device=_input.device) if return_entropy else None
+    entropy = torch.empty(BT, dtype=torch.float32, device=_input.device) if return_entropy else None
     lse = torch.empty(BT, dtype=torch.float32, device=_input.device)
-    num_selected = selected_token_ids.numel() if selected_token_ids is not None else 0
+    num_selected = selected_token_ids.shape[-1] if selected_token_ids is not None else 0
     selected = nll.new_empty(BT, num_selected) if selected_token_ids is not None else None
     selected_arg = selected if num_selected else nll.view(BT, 1)
-    dummy_entropy = torch.empty(1, dtype=_input.dtype, device=_input.device)
+    dummy_entropy = nll.new_empty(1)
     target = target.contiguous()
 
     for start in range(0, BT, chunk_size):
         end = min(start + chunk_size, BT)
+        chunk_ids = _chunk_selected_ids(selected_token_ids, start, end) if num_selected else target
         logits_chunk = (_input[start:end] @ weight.t()).contiguous()
         entropy_arg = entropy[start:end] if return_entropy else dummy_entropy
 
@@ -232,7 +245,7 @@ def fused_scaled_cross_entropy_forward(
                 nll[start:end],
                 entropy_arg,
                 lse[start:end],
-                selected_token_ids if num_selected else target,
+                chunk_ids,
                 selected_arg[start:end],
                 int(V),
                 float(1.0 / temperature),
@@ -309,7 +322,7 @@ def _fused_scaled_cross_entropy_backward_kernel_ct(
         if NUM_SELECTED:
             grad_scaled_logits -= row_selected_sum * probabilities
             for k in range(NUM_SELECTED):
-                selected_id = ct.load(selected_token_ids, k, shape=())
+                selected_id = _load_selected_id(selected_token_ids, row_idx, k)
                 selected_grad = ct.load(grad_selected, (row_idx, k), shape=())
                 grad_scaled_logits += ct.where(ct.equal(col_idx, selected_id), selected_grad, 0.0)
         grad_raw_logits = grad_scaled_logits * inv_temperature
@@ -335,6 +348,7 @@ def fused_scaled_cross_entropy_backward(
     grad_entropy=None,
     selected_token_ids=None,
     grad_selected=None,
+    accum_dtype=None,
 ):
     """Compute gradients for per-token NLL and optional entropy outputs.
 
@@ -343,6 +357,7 @@ def fused_scaled_cross_entropy_backward(
     ``grad_entropy`` are needed only when entropy contributes to the gradient.
     """
     _validate_input_metadata(_input, weight, target)
+    accum_dtype = _validate_accum_dtype(accum_dtype, weight.dtype)
     _validate_temperature(temperature)
     if grad_nll is None and grad_entropy is None and grad_selected is None:
         raise ValueError("at least one output gradient must be provided")
@@ -359,8 +374,8 @@ def fused_scaled_cross_entropy_backward(
                 f"got {tuple(entropy.shape)} and {tuple(grad_entropy.shape)}"
             )
     if grad_selected is not None:
-        if selected_token_ids is None or grad_selected.shape != (_input.shape[0], selected_token_ids.numel()):
-            raise ValueError("grad_selected must have shape [tokens, selected_token_ids.numel()]")
+        if selected_token_ids is None or grad_selected.shape != (_input.shape[0], selected_token_ids.shape[-1]):
+            raise ValueError("grad_selected must have shape [tokens, K]")
 
     BT = _input.shape[0]
     V = weight.shape[0]
@@ -370,7 +385,9 @@ def fused_scaled_cross_entropy_backward(
     block_size = _select_cross_entropy_block_size(V)
 
     grad_input = torch.empty_like(_input) if _input.requires_grad else None
-    grad_weight = torch.empty_like(weight) if weight.requires_grad else None
+    grad_weight = torch.empty_like(weight, dtype=accum_dtype) if weight.requires_grad else None
+    if grad_weight is not None and accum_dtype != weight.dtype:
+        grad_weight.zero_()
     grad_logits_workspace = torch.empty(
         min(BT, chunk_size),
         V,
@@ -385,12 +402,13 @@ def fused_scaled_cross_entropy_backward(
     grad_nll = grad_nll.contiguous() if grad_nll is not None else None
     entropy = entropy.contiguous() if entropy is not None else None
     grad_entropy = grad_entropy.contiguous() if grad_entropy is not None else None
-    num_selected = selected_token_ids.numel() if grad_selected is not None else 0
+    num_selected = selected_token_ids.shape[-1] if grad_selected is not None else 0
     grad_selected = grad_selected.float().contiguous() if num_selected else None
     selected_grad_sum = grad_selected.sum(-1) if num_selected else None
 
     for start in range(0, BT, chunk_size):
         end = min(start + chunk_size, BT)
+        chunk_ids = _chunk_selected_ids(selected_token_ids, start, end) if num_selected else target
         input_chunk = _input[start:end]
         grad_logits_chunk = grad_logits_workspace[: end - start]
         torch.mm(input_chunk, weight.t(), out=grad_logits_chunk)
@@ -406,7 +424,7 @@ def fused_scaled_cross_entropy_backward(
                 entropy[start:end] if entropy is not None else dummy_input_dtype,
                 grad_nll[start:end] if grad_nll is not None else dummy_f32,
                 grad_entropy[start:end] if grad_entropy is not None else dummy_input_dtype,
-                selected_token_ids if num_selected else target,
+                chunk_ids,
                 grad_selected[start:end] if num_selected else dummy_f32.view(1, 1),
                 selected_grad_sum[start:end] if num_selected else dummy_f32,
                 int(V),
@@ -422,19 +440,32 @@ def fused_scaled_cross_entropy_backward(
         if grad_input is not None:
             torch.mm(grad_logits_chunk, weight, out=grad_input[start:end])
         if grad_weight is not None:
-            if start == 0:
+            if grad_weight.dtype != grad_logits_chunk.dtype:
+                _accumulate_fp32_grad_weight(grad_weight, grad_logits_chunk, input_chunk)
+            elif start == 0:
                 torch.mm(grad_logits_chunk.t(), input_chunk, out=grad_weight)
             else:
                 # Accumulate the GEMM directly into grad_weight instead of
                 # materializing a full V x H temporary for every token chunk.
                 torch.addmm(grad_weight, grad_logits_chunk.t(), input_chunk, out=grad_weight)
 
-    return grad_input, grad_weight
+    return grad_input, grad_weight.to(weight.dtype) if grad_weight is not None else None
 
 
 class _LigerFusedLinearScaledCrossEntropyCuTileFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, _input, weight, target, temperature, ignore_index, return_entropy, selected_token_ids=None):
+    def forward(
+        ctx,
+        _input,
+        weight,
+        target,
+        temperature,
+        ignore_index,
+        return_entropy,
+        selected_token_ids=None,
+        accum_dtype=None,
+    ):
+        ctx.accum_dtype = _validate_accum_dtype(accum_dtype, weight.dtype)
         ctx.set_materialize_grads(False)
         outputs = fused_scaled_cross_entropy_forward(
             _input,
@@ -449,7 +480,7 @@ class _LigerFusedLinearScaledCrossEntropyCuTileFunction(torch.autograd.Function)
         selected = outputs[3] if selected_token_ids is not None else None
         selected_token_ids = selected_token_ids.contiguous() if selected_token_ids is not None else None
 
-        saved_entropy = entropy if entropy is not None else _input.new_empty(0)
+        saved_entropy = entropy if entropy is not None else nll.new_empty(0)
         ctx.save_for_backward(_input, weight, target, lse, saved_entropy, selected_token_ids)
         ctx.temperature = temperature
         ctx.ignore_index = ignore_index
@@ -473,15 +504,16 @@ class _LigerFusedLinearScaledCrossEntropyCuTileFunction(torch.autograd.Function)
             grad_entropy=grad_entropy,
             selected_token_ids=selected_token_ids,
             grad_selected=grad_selected,
+            accum_dtype=ctx.accum_dtype,
         )
-        return grad_input, grad_weight, None, None, None, None, None
+        return grad_input, grad_weight, None, None, None, None, None, None
 
 
 class LigerFusedLinearScaledCrossEntropyFunction:
     """Compute per-token scaled NLL and optional vocabulary entropy.
 
     ``m_tiles_per_cluster`` is accepted for API compatibility but does not
-    change the cuTile schedule. Supplying int64 ``selected_token_ids[K]``
+    change the cuTile schedule. Supplying shared ``[K]`` or per-token ``[M,K]`` int64 IDs
     appends differentiable FP32 full-vocabulary log-probabilities ``[M,K]``.
     """
 
@@ -495,6 +527,7 @@ class LigerFusedLinearScaledCrossEntropyFunction:
         m_tiles_per_cluster=1,
         return_entropy=False,
         selected_token_ids=None,
+        accum_dtype=None,
     ):
         if not isinstance(m_tiles_per_cluster, int) or isinstance(m_tiles_per_cluster, bool):
             raise TypeError("m_tiles_per_cluster must be an int")
@@ -511,4 +544,5 @@ class LigerFusedLinearScaledCrossEntropyFunction:
             ignore_index,
             return_entropy,
             selected_token_ids,
+            accum_dtype,
         )

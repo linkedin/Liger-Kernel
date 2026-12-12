@@ -47,7 +47,7 @@ def reference(name, x, weight, target, ids, temperature, entropy):
     selected = log_probs[:, ids].masked_fill(~valid[:, None], 0)
     outputs = (nll.masked_fill(~valid, 0),)
     if entropy:
-        ent = -(log_probs.exp() * log_probs).sum(-1).to(x.dtype).masked_fill(~valid, 0)
+        ent = -(log_probs.exp() * log_probs).sum(-1).masked_fill(~valid, 0)
         outputs += (ent,)
     return outputs + (selected,)
 
@@ -293,8 +293,14 @@ def test_invalid_selection(backend, selection, error, message):
         apply(backend, x, weight, target, selection)
 
 
-def test_frontend_forwards_selection_and_preserves_default_contract(monkeypatch):
+@pytest.mark.parametrize("rowwise", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_frontend_forwards_selection_and_preserves_default_contract(monkeypatch, rowwise, empty):
     ids = torch.tensor([1, 0])
+    if empty:
+        ids = ids[:0]
+    if rowwise:
+        ids = ids.expand(2, -1)
     calls = []
 
     class Stub:
@@ -302,13 +308,93 @@ def test_frontend_forwards_selection_and_preserves_default_contract(monkeypatch)
         def apply(*args):
             calls.append(args)
 
-    monkeypatch.setattr(_FRONTEND, "_resolve_implementation", lambda _: Stub)
+    def resolve_implementation(device, dtype, *, per_token_selected_ids=False):
+        assert device == x.device
+        assert dtype == x.dtype
+        assert per_token_selected_ids == (rowwise and bool(calls))
+        return Stub
+
+    monkeypatch.setattr(_FRONTEND, "_resolve_implementation", resolve_implementation)
     x, weight, target = torch.randn(2, 3), torch.randn(4, 3), torch.tensor([0, 1])
     _FRONTEND.LigerFusedLinearScaledCrossEntropyFunction.apply(x, weight, target)
     _FRONTEND.LigerFusedLinearScaledCrossEntropyFunction.apply(x, weight, target, selected_token_ids=ids)
     assert len(calls[0]) == 7
     assert len(calls[1]) == 8
     assert calls[1][-1] is ids
+
+
+@pytest.mark.parametrize(
+    ("ids", "error", "message"),
+    [
+        ([0], TypeError, "int64 tensor"),
+        (torch.zeros(2, 1), TypeError, "int64 tensor"),
+        (torch.zeros(3, 1, dtype=torch.int64), ValueError, "one row per token"),
+        (torch.zeros(2, 1, 1, dtype=torch.int64), ValueError, "one row per token"),
+        (torch.empty(2, 1, dtype=torch.int64, device="meta"), ValueError, "same device"),
+    ],
+)
+def test_frontend_rejects_invalid_selection_metadata_before_dispatch(monkeypatch, ids, error, message):
+    monkeypatch.setattr(_FRONTEND, "_resolve_implementation", lambda *args, **kwargs: pytest.fail("invalid metadata"))
+    with pytest.raises(error, match=message):
+        _FRONTEND.LigerFusedLinearScaledCrossEntropyFunction.apply(
+            torch.randn(2, 3), torch.randn(4, 3), torch.tensor([0, 1]), selected_token_ids=ids
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("objective", ["selected", "combined", "empty"])
+@pytest.mark.parametrize("entrypoint", ["package", "frontend"])
+def test_per_token_queries_automatically_use_cutile(monkeypatch, dtype, objective, entrypoint):
+    if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)):
+        pytest.skip("requires SM90, SM100 or SM103")
+    pytest.importorskip("cuda.tile")
+    monkeypatch.delenv("LIGER_KERNEL_IMPL", raising=False)
+    monkeypatch.delenv("LIGER_ENABLE_CUTILE_SCALED_CE", raising=False)
+
+    from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction as public_function
+    from liger_kernel.ops.cutile.ops import fused_linear_scaled_cross_entropy as cutile
+    from liger_kernel.ops.fused_linear_scaled_cross_entropy import (
+        LigerFusedLinearScaledCrossEntropyFunction as frontend_function,
+    )
+
+    function = public_function if entrypoint == "package" else frontend_function
+    monkeypatch.setattr(cutile, "_calculate_token_chunk_size", lambda *args: 3)
+    x, weight, target = inputs(("cutile", function, "cuda", dtype), (7, 16, 37))
+    ids = torch.tensor([[0, 0, 5, 0, 5, 0, 36, 0]], device="cuda").expand(7, -1)[:, ::2]
+    ids = (ids + torch.arange(7, device="cuda")[:, None]).remainder(37)
+    ids = ids.t().contiguous().t()
+    if objective == "empty":
+        ids = ids[:, :0]
+    combined = objective == "combined"
+    actual = function.apply(
+        x,
+        weight,
+        target,
+        temperature=1.3,
+        return_entropy=combined,
+        selected_token_ids=ids,
+        accum_dtype=torch.float32 if combined else None,
+    )
+
+    assert isinstance(actual[-1].grad_fn, cutile._LigerFusedLinearScaledCrossEntropyCuTileFunction._backward_cls)
+    lp = ((x @ weight.t()).float() / 1.3).log_softmax(-1)
+    ignored = target == -100
+    selected = lp.gather(1, ids).masked_fill(ignored[:, None], 0)
+    nll = -lp.gather(1, target.masked_fill(ignored, 0)[:, None]).flatten().masked_fill(ignored, 0)
+    entropy = -(lp.exp() * lp).sum(-1).masked_fill(ignored, 0)
+    expected = (nll, entropy, selected) if combined else (nll, selected)
+    atol, rtol = (4e-3, 4e-2) if dtype == torch.bfloat16 else (6e-5, 6e-5)
+    for value, reference_value in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value, reference_value, atol=atol, rtol=rtol)
+        assert torch.count_nonzero(value[ignored]) == 0
+    used = actual if combined else actual[-1:]
+    expected_used = expected if combined else expected[-1:]
+    upstream = tuple(torch.randn_like(value) for value in used)
+    actual_gradients = torch.autograd.grad(used, (x, weight), upstream)
+    expected_gradients = torch.autograd.grad(expected_used, (x, weight), upstream)
+    for actual_gradient, expected_gradient in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(actual_gradient, expected_gradient, atol=atol, rtol=rtol)
 
 
 def test_frontend_cpu_selected_output():
