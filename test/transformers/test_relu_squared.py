@@ -112,3 +112,38 @@ def test_liger_relu_squared_functional(shape, dtype, atol, rtol):
     output1.backward(grad_output)
     output2.backward(grad_output)
     assert_verbose_allclose(x1.grad, x2.grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float16,
+        pytest.param(
+            torch.bfloat16,
+            marks=pytest.mark.skipif(
+                not supports_bfloat16(),
+                reason="bfloat16 not supported on this device",
+            ),
+        ),
+    ],
+)
+def test_liger_relu_squared_nan_propagation(dtype):
+    """Ensure NaN and Inf inputs match PyTorch in both forward and backward."""
+    _input = torch.tensor(
+        [[1.0, -1.0, 0.0, float("nan"), float("inf"), float("-inf")]],
+        device=device,
+        dtype=dtype,
+    )
+    grad_output = torch.ones_like(_input)
+
+    x_ref = _input.clone().requires_grad_(True)
+    y_ref = TorchReLUSquared()(x_ref)
+    y_ref.backward(grad_output)
+
+    x_liger = _input.clone().requires_grad_(True)
+    y_liger = liger_relu_squared(x_liger)
+    y_liger.backward(grad_output)
+
+    torch.testing.assert_close(y_liger, y_ref, equal_nan=True)
+    torch.testing.assert_close(x_liger.grad, x_ref.grad, equal_nan=True)
