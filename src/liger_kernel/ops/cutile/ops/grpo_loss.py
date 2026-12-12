@@ -598,7 +598,7 @@ def _grpo_loss_fwd_seq_ct(
     completion_mask,  # (B, L) int32 or dummy (1,)
     advantages,  # (B,) float32
     coef_1,  # (B,) per-sequence importance weight, post delta-clamp
-    coef_1_raw,  # (B,) per-sequence importance weight, pre delta-clamp (for bias-corrected KL)
+    old_logp_input,  # (B, L) or dummy (1,)
     coef_2,  # (B,) clipped coef
     is_clipped_seq,  # (B,) clipping indicator
     vllm_is_ratio,  # (B, L)/(B, 1) or dummy (1,)
@@ -614,6 +614,7 @@ def _grpo_loss_fwd_seq_ct(
     beta: ct.Constant[float],
     use_bias_correction_kl: ct.Constant[int],
     HAS_COMPLETION_MASK: ct.Constant[int],
+    HAS_OLD_LOGP: ct.Constant[int],
     HAS_VLLM_IS_RATIO: ct.Constant[int],
     vllm_is_ratio_stride,
 ):
@@ -680,7 +681,12 @@ def _grpo_loss_fwd_seq_ct(
         ref_logp = ct.astype(ct.load(ref_logp_input, (off_b, off_l), shape=()), ct.float32)
         kl = _exp_excess(ref_logp - logp)
         if use_bias_correction_kl:
-            kl = kl * ct.astype(ct.load(coef_1_raw, off_b, shape=()), ct.float32)
+            # TRL weights the KL by the per-token ratio, also at sequence level.
+            if HAS_OLD_LOGP:
+                old_logp = ct.astype(ct.load(old_logp_input, (off_b, off_l), shape=()), ct.float32)
+            else:
+                old_logp = logp
+            kl = kl * ct.exp(logp - old_logp)
         per_token_loss = per_token_loss + beta * kl
         ct.scatter(kl_output, (off_b, off_l), ct.astype(kl, kl_output.dtype))
 
@@ -695,6 +701,7 @@ def _grpo_loss_bwd_seq_ct(
     dloss_sum_input,  # (B,) per-sequence sum of dloss (for policy grad)
     dlogits_output,  # (B*(L+1), N)
     logits_input,  # (B*(L+1), N)
+    old_logp_input,  # (B, L) or dummy (1,)
     ref_logp_input,  # (B, L) or dummy (1,)
     input_ids,  # (B, L) int64
     advantages,  # (B,) float32
@@ -713,6 +720,7 @@ def _grpo_loss_bwd_seq_ct(
     eps_high,
     delta,
     HAS_COMPLETION_MASK: ct.Constant[int],
+    HAS_OLD_LOGP: ct.Constant[int],
 ):
     """Sequence-level GRPO backward. Grid: (B, L)."""
     off_b = ct.bid(0)
@@ -767,7 +775,12 @@ def _grpo_loss_bwd_seq_ct(
     if beta != 0.0:
         ref_logp = ct.astype(ct.load(ref_logp_input, (off_b, off_l), shape=()), ct.float32)
         if use_bias_correction_kl:
-            dlogp = dlogp + beta * coef_1_v * (logp - ref_logp) * dloss
+            # The KL weight exp(logp - old_logp) is not detached, so d(kl * w)/d(logp) = w * (logp - ref_logp).
+            if HAS_OLD_LOGP:
+                old_logp = ct.astype(ct.load(old_logp_input, (off_b, off_l), shape=()), ct.float32)
+            else:
+                old_logp = logp
+            dlogp = dlogp + beta * ct.exp(logp - old_logp) * (logp - ref_logp) * dloss
         else:
             dlogp = dlogp + beta * (-_expm1(ref_logp - logp)) * dloss
 
@@ -879,6 +892,7 @@ def _grpo_loss_forward_seq_ct(
 
     dummy_f = torch.zeros(1, device=device, dtype=torch.float32)
     dummy_i = torch.zeros(1, device=device, dtype=torch.int32)
+    old_arg = old_logp.contiguous() if old_logp is not None else dummy_f
     ref_arg = ref_logp.contiguous() if ref_logp is not None else dummy_f
     mask_arg = completion_mask.to(torch.int32).contiguous() if completion_mask is not None else dummy_i
     kl_arg = kl if kl is not None else dummy_f
@@ -886,6 +900,7 @@ def _grpo_loss_forward_seq_ct(
     # array must be rank-1 (strict tileiras rejects a rank-2 array with a 1-tuple index).
     vllm_arg = vllm_is_ratio.contiguous().view(-1) if vllm_is_ratio is not None else dummy_f
     has_mask = int(completion_mask is not None)
+    has_old_logp = int(old_logp is not None)
     has_vllm = int(vllm_is_ratio is not None)
 
     ct.launch(
@@ -899,7 +914,7 @@ def _grpo_loss_forward_seq_ct(
             mask_arg,
             advantages.contiguous(),
             coef_1_for_loss.contiguous(),
-            coef_1.contiguous(),
+            old_arg,
             coef_2.contiguous(),
             is_clipped_seq.contiguous(),
             vllm_arg,
@@ -915,6 +930,7 @@ def _grpo_loss_forward_seq_ct(
             float(beta),
             int(use_bias_correction_kl),
             has_mask,
+            has_old_logp,
             has_vllm,
             int(vllm_is_ratio_stride),
         ),
@@ -925,6 +941,7 @@ def _grpo_loss_forward_seq_ct(
 def _grpo_loss_backward_seq_ct(
     dloss,
     logits,
+    old_logp,
     ref_logp,
     completion_ids,
     advantages,
@@ -954,9 +971,11 @@ def _grpo_loss_backward_seq_ct(
     dlogits_2d = logits.data.reshape(B * L_ADD_1, N) if inplace else torch.empty_like(logits_2d)
     dummy_f = torch.zeros(1, device=logits.device, dtype=torch.float32)
     dummy_i = torch.zeros(1, device=logits.device, dtype=torch.int32)
+    old_arg = old_logp.contiguous() if old_logp is not None else dummy_f
     ref_arg = ref_logp.contiguous() if ref_logp is not None else dummy_f
     mask_arg = completion_mask.to(torch.int32).contiguous() if completion_mask is not None else dummy_i
     has_mask = int(completion_mask is not None)
+    has_old_logp = int(old_logp is not None)
 
     bwd_kernel = _bwd_seq_occ_small if B <= 2 else _bwd_seq_occ_large
     ct.launch(
@@ -968,6 +987,7 @@ def _grpo_loss_backward_seq_ct(
             dloss_sum,
             dlogits_2d,
             logits_2d,
+            old_arg,
             ref_arg,
             completion_ids.contiguous(),
             advantages.contiguous(),
@@ -986,6 +1006,7 @@ def _grpo_loss_backward_seq_ct(
             float(eps_high),
             float(delta_val),
             has_mask,
+            has_old_logp,
         ),
     )
     dlogits = dlogits_2d.reshape(B, L_ADD_1, N)
@@ -1085,7 +1106,7 @@ class GrpoLossFunction(torch.autograd.Function):
                 vllm_is_ratio_stride,
             )
             ctx.save_for_backward(
-                logits, ref_logp, completion_ids, advantages, completion_mask, logp_cache, coef_1, seq_lens
+                logits, old_logp, ref_logp, completion_ids, advantages, completion_mask, logp_cache, coef_1, seq_lens
             )
         else:
             loss, logp_cache, is_clipped, kl = _grpo_loss_forward_ct(
@@ -1152,10 +1173,9 @@ class GrpoLossFunction(torch.autograd.Function):
         dloss_input = args[0]
         level = ctx.importance_sampling_level
         if level == "sequence":
-            logits, ref_logp, completion_ids, advantages, completion_mask, logp_cache, coef_1, seq_lens = (
+            logits, old_logp, ref_logp, completion_ids, advantages, completion_mask, logp_cache, coef_1, seq_lens = (
                 ctx.saved_tensors
             )
-            old_logp = None
         else:
             logits, old_logp, ref_logp, completion_ids, advantages, completion_mask, logp_cache = ctx.saved_tensors
         (
@@ -1209,6 +1229,7 @@ class GrpoLossFunction(torch.autograd.Function):
             dlogits = _grpo_loss_backward_seq_ct(
                 dloss,
                 logits,
+                old_logp,
                 ref_logp,
                 completion_ids,
                 advantages,

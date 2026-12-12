@@ -312,7 +312,6 @@ def _grpo_loss_fwd_kernel_seq(
     COMPLETION_MASK,
     ADVANTAGES,
     COEF_1,
-    COEF_1_RAW,
     COEF_2,
     IS_CLIPPED_SEQ,
     VLLM_IS_RATIO,
@@ -355,7 +354,6 @@ def _grpo_loss_fwd_kernel_seq(
             INPUT_IDS_local = INPUT_IDS + off_b * L + off_l
             ADVANTAGES_local = ADVANTAGES + off_b
             COEF_1_local = COEF_1 + off_b
-            COEF_1_RAW_local = COEF_1_RAW + off_b
             COEF_2_local = COEF_2 + off_b
             IS_CLIPPED_SEQ_local = IS_CLIPPED_SEQ + off_b
             LOSS_local = LOSS + token_idx
@@ -380,7 +378,6 @@ def _grpo_loss_fwd_kernel_seq(
             logp = x - lse
 
             coef_1_for_loss = tl.load(COEF_1_local).to(tl.float32)
-            coef_1_raw = tl.load(COEF_1_RAW_local).to(tl.float32)
             coef_2 = tl.load(COEF_2_local).to(tl.float32)
             is_clipped_seq = tl.load(IS_CLIPPED_SEQ_local)
 
@@ -399,7 +396,12 @@ def _grpo_loss_fwd_kernel_seq(
                 ref_logp = tl.load(REF_LOGP_local).to(tl.float32)
                 kl = tl.exp(ref_logp - logp) - (ref_logp - logp) - 1
                 if USE_BIAS_CORRECTION_KL:
-                    kl = kl * coef_1_raw
+                    # TRL weights the KL by the per-token ratio, also at sequence level.
+                    if OLD_LOGP is None:
+                        old_logp = logp
+                    else:
+                        old_logp = tl.load(OLD_LOGP + token_idx).to(tl.float32)
+                    kl = kl * tl.exp(logp - old_logp)
                 per_token_loss += BETA * kl
                 tl.store(KL_local, kl)
 
@@ -500,7 +502,12 @@ def _grpo_loss_bwd_kernel_seq(
                 REF_LOGP_local = REF_LOGP + token_idx
                 ref_logp = tl.load(REF_LOGP_local).to(tl.float32)
                 if USE_BIAS_CORRECTION_KL:
-                    dlogp += BETA * coef_1 * (logp - ref_logp) * dloss
+                    # The KL weight exp(logp - old_logp) is not detached, so d(kl * w)/d(logp) = w * (logp - ref_logp).
+                    if OLD_LOGP is None:
+                        old_logp = logp
+                    else:
+                        old_logp = tl.load(OLD_LOGP + token_idx).to(tl.float32)
+                    dlogp += BETA * tl.exp(logp - old_logp) * (logp - ref_logp) * dloss
                 else:
                     dlogp += BETA * (1 - tl.exp(ref_logp - logp)) * dloss
 
@@ -842,7 +849,6 @@ def grpo_loss_forward_triton(
             completion_mask,
             advantages,
             coef_1_for_loss.contiguous(),
-            coef_1.contiguous(),
             coef_2.contiguous(),
             is_clipped_seq.contiguous(),
             vllm_is_ratio_ptr,

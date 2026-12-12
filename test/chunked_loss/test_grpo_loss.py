@@ -55,6 +55,7 @@ class TorchLMHeadGRPO(torch.nn.Module):
         vespo_lambda_pos: float = 3.0,
         vespo_k_neg: float = 3.0,
         vespo_lambda_neg: float = 2.0,
+        legacy_sequence_kl_weight: bool = False,
     ):
         super().__init__()
         self.lin = torch.nn.Linear(in_features=H, out_features=V, bias=bias, dtype=dtype)
@@ -71,6 +72,7 @@ class TorchLMHeadGRPO(torch.nn.Module):
         self.sapo_temperature_neg = sapo_temperature_neg
         self.delta = delta
         self.use_bias_correction_kl = use_bias_correction_kl
+        self.legacy_sequence_kl_weight = legacy_sequence_kl_weight
         self.vespo_k_pos = vespo_k_pos
         self.vespo_lambda_pos = vespo_lambda_pos
         self.vespo_k_neg = vespo_k_neg
@@ -99,6 +101,7 @@ class TorchLMHeadGRPO(torch.nn.Module):
         vespo_lambda_pos: float = 3.0,
         vespo_k_neg: float = 3.0,
         vespo_lambda_neg: float = 2.0,
+        legacy_sequence_kl_weight: bool = False,
     ):
         attention_mask = attention_mask.to(per_token_logps.dtype)
         old_per_token_logps = (
@@ -188,8 +191,9 @@ class TorchLMHeadGRPO(torch.nn.Module):
             ref_per_token_logps = ref_per_token_logps.float()
             kl_div = torch.exp(ref_per_token_logps - per_token_logps) - (ref_per_token_logps - per_token_logps) - 1.0
             if use_bias_correction_kl:
-                # TRL: per_token_kl *= coef_1 with coef_1 reflecting importance_sampling_level.
-                kl_div = kl_div * torch.exp(log_importance_weights)
+                # TRL (#8664): the KL is weighted by the per-token ratio at every importance_sampling_level.
+                # legacy_sequence_kl_weight reproduces the pre-#8664 sequence-mean weight, for discrimination tests only.
+                kl_div = kl_div * torch.exp(log_importance_weights if legacy_sequence_kl_weight else log_ratio)
             per_token_loss = per_token_loss + beta * kl_div
 
         # Adjust clipping metric calculation based on importance sampling level
@@ -259,6 +263,7 @@ class TorchLMHeadGRPO(torch.nn.Module):
             vespo_lambda_pos=self.vespo_lambda_pos,
             vespo_k_neg=self.vespo_k_neg,
             vespo_lambda_neg=self.vespo_lambda_neg,
+            legacy_sequence_kl_weight=self.legacy_sequence_kl_weight,
         )
 
         # Apply masking and calculate loss based on loss_type
@@ -659,11 +664,9 @@ def test_correctness(
 def test_correctness_with_bias_correction_kl(loss_type, importance_sampling_level, dtype, atol, rtol):
     """Test use_bias_correction_kl (importance-sampling-corrected KL from DeepSeek-V3.2).
 
-    Covers both ``importance_sampling_level`` values: TRL multiplies ``per_token_kl``
-    by ``coef_1`` whose shape mirrors the importance-sampling level (token: (B, T);
-    sequence: (B, 1)). Liger must do the same — historically it always recomputed a
-    token-level ratio, which silently miscomputed the bias-corrected KL when
-    sequence-level importance sampling was selected.
+    Covers both ``importance_sampling_level`` values: TRL (#8664) multiplies ``per_token_kl``
+    by the per-token ratio ``exp(logp - old_logp)`` at either level. The regime is weak, so
+    the discriminating check is ``test_sequence_bias_correction_kl_discriminates_per_token_ratio``.
     """
     set_seed()
     B, T, H, V = 3, 47, 31, 123
@@ -733,6 +736,68 @@ def test_correctness_with_bias_correction_kl(loss_type, importance_sampling_leve
         atol=atol,
         rtol=rtol,
     )
+
+
+@pytest.mark.parametrize("loss_type", ["grpo", "dapo"])
+def test_sequence_bias_correction_kl_discriminates_per_token_ratio(loss_type):
+    """Strong-KL regime where the per-token and the old sequence-mean KL weights give clearly different results."""
+    set_seed()
+    B, T, H, V = 3, 47, 31, 123
+    beta, atol, rtol = 1.0, 1e-5, 5e-4
+    dtype = torch.float32
+    torch.compiler.reset()
+    kwargs = dict(
+        H=H,
+        V=V,
+        dtype=dtype,
+        beta=beta,
+        loss_type=loss_type,
+        importance_sampling_level="sequence",
+        use_bias_correction_kl=True,
+    )
+    torch_new = TorchLMHeadGRPO(**kwargs)
+    torch_old = TorchLMHeadGRPO(**kwargs, legacy_sequence_kl_weight=True)
+    liger = LigerLMHeadGRPO(**kwargs)
+
+    weight = torch.randn(V, H, device=device, dtype=dtype)
+    ref_weight = weight + torch.randn(V, H, device=device, dtype=dtype)
+    for m in (torch_new, torch_old, liger):
+        m.lin.weight.data = weight.clone()
+        m.ref_lin.weight.data = ref_weight.clone()
+
+    _input = torch.randn(B, T, H, device=device, dtype=dtype)
+    selected_token_ids = torch.randint(0, V, (B, T), device=device)
+    attention_mask = torch.ones(B, T, device=device, dtype=dtype)
+    attention_mask[:, -10:] = 0
+    advantages = torch.randn(B, device=device, dtype=torch.float32)
+    # The per-token log-ratio has std ~1.5 inside each sequence
+    old_per_token_logps = torch.randn(B, T, device=device, dtype=torch.float32) * 1.5
+
+    def run(module):
+        x = _input.detach().clone().requires_grad_(True)
+        loss, _ = module(
+            x,
+            selected_token_ids,
+            attention_mask,
+            advantages,
+            old_per_token_logps=old_per_token_logps,
+            ref_input=x.detach(),
+        )
+        loss.backward()
+        return loss.detach(), x.grad, module.lin.weight.grad
+
+    loss_new, dx_new, dw_new = run(torch_new)
+    loss_old, dx_old, dw_old = run(torch_old)
+    loss_liger, dx_liger, dw_liger = run(liger)
+
+    assert_verbose_allclose(loss_liger, loss_new, atol=atol, rtol=rtol)
+    assert_verbose_allclose(dx_liger, dx_new, atol=atol, rtol=rtol)
+    assert_verbose_allclose(dw_liger, dw_new, atol=atol, rtol=rtol)
+
+    # The old-formula reference must be far outside the tolerance, otherwise this test cannot fail on the old code.
+    assert (loss_old - loss_new).abs() > 20 * (atol + rtol * loss_new.abs())
+    assert (dx_old - dx_new).abs().max() > 20 * (atol + rtol * dx_new.abs().max())
+    assert (dw_old - dw_new).abs().max() > 20 * (atol + rtol * dw_new.abs().max())
 
 
 @pytest.mark.parametrize("loss_type", ["bnpo", "grpo", "dapo", "cispo", "sapo", "luspo", "vespo"])

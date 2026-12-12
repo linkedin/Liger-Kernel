@@ -505,6 +505,7 @@ def trl_reference_grpo_loss(
     vespo_lambda_pos=3.0,
     vespo_k_neg=3.0,
     vespo_lambda_neg=2.0,
+    legacy_sequence_kl_weight=False,
 ):
     """TRL reference implementation from grpo_trainer.py"""
     from liger_kernel.chunked_loss.grpo_loss import get_gamma_weights
@@ -557,9 +558,9 @@ def trl_reference_grpo_loss(
     if beta != 0.0:
         kl = torch.exp(ref_logp - per_token_logps) - (ref_logp - per_token_logps) - 1.0
         if use_bias_correction_kl:
-            # TRL: kl *= coef_1 with shape matching importance_sampling_level
-            # (token: (B, T); sequence: (B, 1)).
-            kl = kl * torch.exp(log_importance_weights)
+            # TRL (#8664): the KL is weighted by the per-token ratio at every importance_sampling_level.
+            # legacy_sequence_kl_weight reproduces the old sequence-mean weight, for discrimination tests only.
+            kl = kl * torch.exp(log_importance_weights if legacy_sequence_kl_weight else log_ratio)
         per_token_loss = per_token_loss + beta * kl
 
     # Loss reduction
@@ -770,9 +771,8 @@ def trl_reference_grpo_loss_with_vllm_is(
     if beta != 0.0:
         kl = torch.exp(ref_logp - per_token_logps) - (ref_logp - per_token_logps) - 1.0
         if use_bias_correction_kl:
-            # TRL: kl *= coef_1 with shape matching importance_sampling_level
-            # (token: (B, T); sequence: (B, 1)).
-            kl = kl * torch.exp(log_importance_weights)
+            # TRL (#8664): the KL is weighted by the per-token ratio at every importance_sampling_level.
+            kl = kl * torch.exp(log_ratio)
         per_token_loss = per_token_loss + beta * kl
 
     # Loss reduction
@@ -1177,8 +1177,9 @@ def test_grpo_loss_with_vllm_is_ratio(
     assert_verbose_allclose(logits_1d.grad, logits_2d.grad, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("beta", [0.0, 0.04])
-def test_grpo_loss_sequence_backward_matches_reference(beta):
+@pytest.mark.parametrize("use_old_logp", [True, False])
+@pytest.mark.parametrize("beta,use_bias_correction_kl", [(0.0, False), (0.04, False), (0.04, True)])
+def test_grpo_loss_sequence_backward_matches_reference(beta, use_bias_correction_kl, use_old_logp):
     """Sequence-level importance sampling should match reference gradients."""
     pytest.importorskip("triton")
     torch.manual_seed(0)
@@ -1192,7 +1193,8 @@ def test_grpo_loss_sequence_backward_matches_reference(beta):
     with torch.no_grad():
         log_probs = torch.log_softmax(logits[:, :-1, :] / 1.1, dim=-1)
         current_logp = log_probs.gather(-1, completion_ids.unsqueeze(-1)).squeeze(-1)
-        old_logp = current_logp + torch.randn_like(current_logp) * 0.2
+        # old_logp=None means old = logp.detach(), so the bias-correction weight is 1 but still carries gradient
+        old_logp = current_logp + torch.randn_like(current_logp) * 0.2 if use_old_logp else None
         ref_logp = current_logp + torch.randn_like(current_logp) * 0.1 if beta != 0.0 else None
 
     temperature = 1.1
@@ -1214,6 +1216,7 @@ def test_grpo_loss_sequence_backward_matches_reference(beta):
         loss_type="grpo",
         max_completion_length=T,
         reduce=True,
+        use_bias_correction_kl=use_bias_correction_kl,
     )
     triton_loss.backward()
 
@@ -1231,11 +1234,86 @@ def test_grpo_loss_sequence_backward_matches_reference(beta):
         eps_high,
         loss_type="grpo",
         importance_sampling_level="sequence",
+        use_bias_correction_kl=use_bias_correction_kl,
     )
     reference_loss.backward()
 
     torch.testing.assert_close(triton_loss, reference_loss, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(logits_triton.grad, logits_ref.grad, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("use_old_logp", [True, False])
+@pytest.mark.parametrize("loss_type", ["grpo", "dapo"])
+def test_grpo_loss_sequence_bias_correction_kl_discriminates_per_token_ratio(loss_type, use_old_logp):
+    """Strong-KL regime where the per-token and the old sequence-mean KL weights give clearly different results."""
+    pytest.importorskip("triton")
+    torch.manual_seed(0)
+
+    B, T, V, beta = 2, 16, 64, 1.0
+    temperature, eps_low, eps_high = 1.1, 0.2, 0.4
+    logits = torch.randn(B, T + 1, V, device=device, dtype=torch.float32)
+    completion_ids = torch.randint(0, V, (B, T), device=device)
+    completion_mask = torch.ones(B, T, device=device, dtype=torch.float32)
+    advantages = torch.randn(B, device=device, dtype=torch.float32)
+
+    with torch.no_grad():
+        log_probs = torch.log_softmax(logits[:, :-1, :] / temperature, dim=-1)
+        current_logp = log_probs.gather(-1, completion_ids.unsqueeze(-1)).squeeze(-1)
+        old_logp = current_logp + torch.randn_like(current_logp) if use_old_logp else None
+        ref_logp = current_logp + torch.randn_like(current_logp)
+
+    def reference(legacy):
+        logits_ref = logits.clone().requires_grad_(True)
+        loss = trl_reference_grpo_loss(
+            logits_ref,
+            old_logp,
+            ref_logp,
+            completion_ids,
+            advantages,
+            completion_mask,
+            temperature,
+            beta,
+            eps_low,
+            eps_high,
+            loss_type=loss_type,
+            importance_sampling_level="sequence",
+            use_bias_correction_kl=True,
+            legacy_sequence_kl_weight=legacy,
+        )
+        loss.backward()
+        return loss.detach(), logits_ref.grad
+
+    logits_triton = logits.clone().requires_grad_(True)
+    triton_loss, _ = triton_grpo_loss(
+        logits_triton,
+        old_logp,
+        ref_logp,
+        completion_ids,
+        advantages,
+        completion_mask,
+        temperature=temperature,
+        beta=beta,
+        eps_low=eps_low,
+        eps_high=eps_high,
+        importance_sampling_level="sequence",
+        loss_type=loss_type,
+        max_completion_length=T,
+        reduce=True,
+        use_bias_correction_kl=True,
+    )
+    triton_loss.backward()
+
+    new_loss, new_grad = reference(legacy=False)
+    old_loss, old_grad = reference(legacy=True)
+
+    torch.testing.assert_close(triton_loss.detach(), new_loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(logits_triton.grad, new_grad, rtol=1e-4, atol=1e-4)
+
+    # The old-formula reference must be far outside the tolerance, otherwise this test cannot fail on the old code.
+    # With old_logp=None the ratio is 1 in value, so only the gradient differs.
+    if use_old_logp:
+        assert (old_loss - new_loss).abs() > 100 * (1e-5 + 1e-5 * new_loss.abs())
+    assert (old_grad - new_grad).abs().max() > 100 * (1e-4 + 1e-4 * new_grad.abs().max())
 
 
 @pytest.mark.parametrize("padded", [False, True])
