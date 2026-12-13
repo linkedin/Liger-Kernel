@@ -586,7 +586,7 @@ def test_disjoint_distributions_near_endpoint_beta(beta):
     weight = torch.eye(2, device=device)
     loss = liger_fused_linear_jsd(student, weight, -student, weight, jsd_beta=beta)
     expected = -beta * math.log(beta) - (1 - beta) * math.log1p(-beta)
-    torch.testing.assert_close(loss.double().cpu(), torch.tensor(expected, dtype=torch.float64), rtol=1e-5, atol=0)
+    torch.testing.assert_close(loss.cpu().double(), torch.tensor(expected, dtype=torch.float64), rtol=1e-5, atol=0)
 
 
 @pytest.mark.parametrize("layout", ["weight", "input"])
