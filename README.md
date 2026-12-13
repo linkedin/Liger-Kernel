@@ -171,8 +171,9 @@ $ pip install "liger-kernel[lck]" "liger-cute-kernels[cu12]"
 ```
 
 The native LCK release wheel build remains on **CUDA 12.9** (CUDA Toolkit 12.9.1).
-The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.6.5`; `cu13`
-installs `nvidia-nvshmem-cu13==3.6.5` for CUDA 13 source builds. Plain
+The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.4.5`; `cu13`
+installs `nvidia-nvshmem-cu13==3.4.5` for CUDA 13 source builds, matching
+the NVSHMEM version required by PyTorch 2.13/2.14 CUDA 13 packages. Plain
 `liger-cute-kernels` does not install NVSHMEM. Select only one extra, matching
 the native wheel's build toolkit: extras select dependencies, not a different
 compiled wheel. CUDA 13 source builds currently work for Hopper, but the
@@ -256,7 +257,7 @@ The `cutedsl` extra also pulls in `apache-tvm-ffi`, which lets compiled kernels 
 
 ### Fused Scaled Cross Entropy
 
-`LigerFusedLinearScaledCrossEntropyFunction` is an additional per-token operator, not a replacement for the reduction-oriented Triton `LigerFusedLinearCrossEntropyFunction`. It takes `input[M, H]`, `weight[V, H]`, and `target[M]`, applies `logits / temperature`, and returns FP32 negative log-likelihood `[M]` plus optional differentiable vocabulary entropy `[M]` in the input dtype. Reductions remain in PyTorch, and rows whose target equals `ignore_index` contribute zero outputs and gradients.
+`LigerFusedLinearScaledCrossEntropyFunction` is an additional per-token operator, not a replacement for the reduction-oriented Triton `LigerFusedLinearCrossEntropyFunction`. It takes `input[M, H]`, `weight[V, H]`, and `target[M]`, applies `logits / temperature`, and returns FP32 negative log-likelihood `[M]` plus optional differentiable FP32 vocabulary entropy `[M]`, independent of the input dtype. Reductions remain in PyTorch, and rows whose target equals `ignore_index` contribute zero outputs and gradients.
 
 ```python
 from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
@@ -285,7 +286,34 @@ nll, entropy, selected_log_probs = LigerFusedLinearScaledCrossEntropyFunction.ap
 )  # [M], [M], [M, 2]
 ```
 
-`selected_token_ids[K]` is optional, must be on the weight's device, and preserves the requested order and duplicates.
+Only the non-TP cuTile implementation also accepts per-token IDs of shape `[M, K]`.
+Row `i` queries the IDs for flattened input token `i`, with the same number of queries `K` in every row.
+The public frontend automatically selects cuTile for these requests with BF16 or FP32 inputs on
+Hopper (SM90) and Blackwell (SM100/SM103); no backend-selection environment variable is needed.
+Install the `cutile-tileiras` extra (Hopper requires tileiras >= 13.3). Missing cuTile/compiler support,
+unsupported devices or dtypes, and an incompatible explicit `LIGER_KERNEL_IMPL` selection raise an error
+rather than selecting an implementation that cannot handle per-token IDs.
+This capability-based routing is temporary until the other DSLs support per-token queries.
+Requests without per-token IDs retain the existing default selection.
+For example:
+
+```python
+import torch
+from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyFunction
+
+x = torch.randn(3, 16, device="cuda", dtype=torch.bfloat16)
+weight = torch.randn(32, 16, device=x.device, dtype=x.dtype)
+target = torch.tensor([4, -100, 9], device=x.device)
+ids = torch.tensor([[4, 7], [2, 6], [9, 9]], device=x.device)  # [M=3, K=2]
+
+nll, selected_log_probs = LigerFusedLinearScaledCrossEntropyFunction.apply(
+    x, weight, target, selected_token_ids=ids
+)
+valid_log_probs = selected_log_probs[target != -100]  # mask ignored rows before computing a loss
+```
+
+For either ID shape, `selected_token_ids` is optional and must be an int64 tensor on the weight's device.
+The output preserves the requested order and duplicates. Backward sums the gradient contributions from repeated IDs within a row.
 The additional output is FP32 and uses the same full-vocabulary normalizer and temperature as NLL.
 Targets need not be in the selected set. Ignored rows return zeros and contribute no gradients; consumers must mask these rows before applying their own loss.
 With entropy disabled, the return is `(nll, selected_log_probs)`; omitting the IDs preserves the original return type.

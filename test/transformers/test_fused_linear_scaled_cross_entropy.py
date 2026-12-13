@@ -2,7 +2,6 @@ import builtins
 import importlib.util
 import inspect
 import logging
-import os
 
 from contextlib import nullcontext
 from importlib.metadata import PackageNotFoundError
@@ -35,7 +34,6 @@ assert _NATIVE_SPEC is not None and _NATIVE_SPEC.loader is not None
 _NATIVE_FRONTEND = importlib.util.module_from_spec(_NATIVE_SPEC)
 _NATIVE_SPEC.loader.exec_module(_NATIVE_FRONTEND)
 
-_CUTILE_ENABLED = os.environ.get("LIGER_KERNEL_IMPL", "").strip().lower() == "cutile"
 _SM100_MODULE = "liger_kernel.ops.cutedsl.ops.fused_scaled_cross_entropy_sm100"
 
 
@@ -186,6 +184,164 @@ def test_cutile_loader_falls_back_on_import_error_once(monkeypatch, caplog, cuti
     assert "cuTile scaled cross entropy is unavailable" in messages[0]
 
 
+def test_required_cutile_loader_reports_missing_runtime_without_fallback(monkeypatch, caplog, cutile_loader):
+    original_import = builtins.__import__
+
+    def fail_import(name, *args, **kwargs):
+        if name == _CUTILE_MODULE:
+            raise ImportError("cuda-tile is not installed")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_import)
+
+    with pytest.raises(RuntimeError, match=r"requires cuTile.*cuda-tile is not installed") as exc:
+        cutile_loader(required=True)
+    assert isinstance(exc.value.__cause__, ImportError)
+    assert not caplog.records
+
+
+def test_required_cutile_loader_does_not_hide_unexpected_errors(monkeypatch, cutile_loader):
+    original_import = builtins.__import__
+
+    def fail_import(name, *args, **kwargs):
+        if name == _CUTILE_MODULE:
+            raise RuntimeError("unexpected native initialization error")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_import)
+
+    with pytest.raises(RuntimeError, match="unexpected native initialization error"):
+        cutile_loader(required=True)
+
+
+@pytest.mark.parametrize("compiler_available", [False, True])
+def test_required_cutile_loader_checks_compiler(monkeypatch, cutile_loader, compiler_available):
+    native = object()
+    original_import = builtins.__import__
+
+    def stub_import(name, *args, **kwargs):
+        if name == _CUTILE_MODULE:
+            return SimpleNamespace(LigerFusedLinearScaledCrossEntropyFunction=native)
+        if name == "liger_kernel.ops._nvidia_shared":
+            return SimpleNamespace(cutile_compiler_available=lambda: compiler_available)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", stub_import)
+
+    if compiler_available:
+        assert cutile_loader(required=True) is native
+    else:
+        with pytest.raises(RuntimeError, match="tileiras compiler is unavailable"):
+            cutile_loader(required=True)
+
+
+@pytest.fixture
+def cuda_frontend(monkeypatch):
+    monkeypatch.delenv("LIGER_KERNEL_IMPL", raising=False)
+    monkeypatch.delenv("LIGER_ENABLE_CUTILE_SCALED_CE", raising=False)
+    monkeypatch.setattr(_FRONTEND.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(_FRONTEND.torch.version, "hip", None)
+    monkeypatch.setattr(_FRONTEND.torch.cuda, "get_device_capability", lambda _: (10, 0))
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("opt_in", [None, "0"])
+def test_per_token_queries_select_cutile_without_opt_in(monkeypatch, cuda_frontend, capability, dtype, opt_in):
+    native = object()
+    device = torch.device("cuda:2")
+
+    def load_cutile(*, required=False):
+        assert required
+        return native
+
+    def get_capability(actual):
+        assert actual == device
+        return capability
+
+    monkeypatch.setattr(_FRONTEND, "_load_cutile_function", load_cutile)
+    monkeypatch.setattr(_FRONTEND.torch.cuda, "get_device_capability", get_capability)
+    monkeypatch.setattr(_FRONTEND, "_load_sm90_function", lambda: pytest.fail("SM90 cannot handle per-token IDs"))
+    monkeypatch.setattr(_FRONTEND, "_load_sm100_function", lambda: pytest.fail("SM100 cannot handle per-token IDs"))
+    monkeypatch.setenv("LIGER_DISABLE_SM100_SCALED_CE", "1")
+    if opt_in is not None:
+        monkeypatch.setenv("LIGER_ENABLE_CUTILE_SCALED_CE", opt_in)
+
+    assert _FRONTEND._resolve_implementation(device, dtype, per_token_selected_ids=True) is native
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype", "cuda_available", "hip_version", "capability"),
+    [
+        ("cpu", torch.float32, True, None, (10, 0)),
+        ("cuda:0", torch.bfloat16, False, None, (10, 0)),
+        ("cuda:0", torch.bfloat16, True, "6.0", (10, 0)),
+        ("cuda:0", torch.float16, True, None, (10, 0)),
+        ("cuda:0", torch.bfloat16, True, None, (8, 9)),
+    ],
+)
+def test_per_token_queries_reject_unsupported_devices_and_dtypes(
+    monkeypatch, cuda_frontend, device, dtype, cuda_available, hip_version, capability
+):
+    monkeypatch.setattr(_FRONTEND.torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.setattr(_FRONTEND.torch.version, "hip", hip_version)
+    monkeypatch.setattr(_FRONTEND.torch.cuda, "get_device_capability", lambda _: capability)
+    monkeypatch.setattr(_FRONTEND, "_load_cutile_function", lambda **kwargs: pytest.fail("unsupported request"))
+
+    with pytest.raises(RuntimeError, match="Per-token selected_token_ids.*require cuTile"):
+        _FRONTEND._resolve_implementation(torch.device(device), dtype, per_token_selected_ids=True)
+
+
+def test_per_token_queries_do_not_fall_back_when_cutile_is_missing(monkeypatch, cuda_frontend, cutile_loader):
+    original_import = builtins.__import__
+
+    def fail_import(name, *args, **kwargs):
+        if name == _CUTILE_MODULE:
+            raise ImportError("cuda-tile is not installed")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_import)
+    with pytest.raises(RuntimeError, match="requires cuTile"):
+        _FRONTEND._resolve_implementation(torch.device("cuda:0"), torch.bfloat16, per_token_selected_ids=True)
+
+
+def test_per_token_queries_reject_incompatible_explicit_impl(monkeypatch, cuda_frontend):
+    monkeypatch.setenv("LIGER_KERNEL_IMPL", "cutedsl")
+    monkeypatch.setenv("LIGER_ENABLE_CUTILE_SCALED_CE", "1")
+    monkeypatch.setattr(_FRONTEND, "_load_cutile_function", lambda **kwargs: pytest.fail("must honor explicit pin"))
+
+    with pytest.raises(RuntimeError, match="cutedsl.*does not support per-token"):
+        _FRONTEND._resolve_implementation(torch.device("cuda:0"), torch.bfloat16, per_token_selected_ids=True)
+
+
+@pytest.mark.parametrize("per_token_selected_ids", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_frontend_honors_explicit_cutile(monkeypatch, cuda_frontend, per_token_selected_ids, dtype):
+    native = object()
+
+    def load_cutile(*, required=False):
+        assert required
+        return native
+
+    monkeypatch.setenv("LIGER_KERNEL_IMPL", " cuTile ")
+    monkeypatch.setattr(_FRONTEND, "_load_cutile_function", load_cutile)
+    assert (
+        _FRONTEND._resolve_implementation(torch.device("cuda:0"), dtype, per_token_selected_ids=per_token_selected_ids)
+        is native
+    )
+
+
+def test_frontend_explicit_cutedsl_precedes_cutile_preference(monkeypatch, cuda_frontend):
+    native = object()
+    monkeypatch.setenv("LIGER_KERNEL_IMPL", "cutedsl")
+    monkeypatch.setenv("LIGER_ENABLE_CUTILE_SCALED_CE", "1")
+    monkeypatch.delenv("LIGER_DISABLE_SM100_SCALED_CE", raising=False)
+    monkeypatch.setattr(_FRONTEND, "_load_sm100_function", lambda: native)
+    monkeypatch.setattr(_FRONTEND, "_load_cutile_function", lambda **kwargs: pytest.fail("must honor explicit pin"))
+
+    assert _FRONTEND._resolve_implementation(torch.device("cuda:0"), torch.bfloat16) is native
+
+
 @pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3)])
 def test_frontend_prefers_cutile_when_enabled(monkeypatch, capability):
     cutile = object()
@@ -319,9 +475,10 @@ def test_frontend_dispatches_sm90_and_forwards_arguments(monkeypatch):
 @pytest.mark.parametrize("accum_dtype", [None, torch.float32])
 def test_frontend_dispatches_blackwell_without_global_override(monkeypatch, capability, accum_dtype):
     device = torch.device("cuda:2")
-    x = SimpleNamespace(device=device, dtype=torch.bfloat16)
-    weight = SimpleNamespace(dtype=torch.bfloat16)
-    target, selected_ids = object(), object()
+    x = SimpleNamespace(device=device, dtype=torch.bfloat16, shape=(2, 4))
+    selected_ids = torch.tensor([1, 0])
+    weight = SimpleNamespace(dtype=torch.bfloat16, device=selected_ids.device)
+    target = object()
     calls = []
     seen_devices = []
 
@@ -464,6 +621,32 @@ def test_frontend_fallback_returns_only_nll_when_entropy_is_disabled():
     output.sum().backward()
     assert _input.grad is not None
     assert weight.grad is not None
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("all_ignored", [False, True])
+def test_frontend_fallback_preserves_fp32_entropy(dtype, all_ignored):
+    torch.manual_seed(43)
+    tokens, hidden, vocab = 521, 8, 17
+    x = (torch.randn(tokens, hidden).to(dtype) * 0.25).requires_grad_()
+    weight = (torch.randn(vocab, hidden).to(dtype) * 0.25).requires_grad_()
+    target = torch.arange(tokens) % vocab
+    target[:: 1 if all_ignored else 7] = -100
+
+    nll, entropy = _FRONTEND.LigerFusedLinearScaledCrossEntropyFunction.apply(x, weight, target, 0.7, -100, 1, True)
+    logits = ((x.detach() @ weight.detach().t()) / 0.7).float()
+    log_probs = logits.log_softmax(-1)
+    expected = -(log_probs.exp() * log_probs).sum(-1)
+    expected.masked_fill_(target == -100, 0)
+
+    assert nll.dtype == entropy.dtype == torch.float32
+    torch.testing.assert_close(entropy, expected, atol=1e-6, rtol=1e-6)
+    entropy.sum().backward()
+    assert x.grad.dtype == weight.grad.dtype == dtype
+    assert torch.isfinite(x.grad).all() and torch.isfinite(weight.grad).all()
+    assert x.grad[target == -100].count_nonzero() == 0
+    if all_ignored:
+        assert weight.grad.count_nonzero() == 0
 
 
 def test_frontend_fallback_supports_entropy_only_backward():
@@ -848,12 +1031,9 @@ def test_frontend_is_exported_from_ops_root():
             raise
         pytest.skip("root ops package requires Triton")
 
-    expected_module = (
-        "liger_kernel.ops.cutile.ops.fused_linear_scaled_cross_entropy"
-        if _CUTILE_ENABLED
-        else "liger_kernel.ops.fused_linear_scaled_cross_entropy"
-    )
-    assert ops.LigerFusedLinearScaledCrossEntropyFunction.__module__ == expected_module
+    from liger_kernel.ops.fused_linear_scaled_cross_entropy import LigerFusedLinearScaledCrossEntropyFunction
+
+    assert ops.LigerFusedLinearScaledCrossEntropyFunction is LigerFusedLinearScaledCrossEntropyFunction
     assert ops.LigerFusedLinearScaledCrossEntropyTPFunction.__module__ == (
         "liger_kernel.ops.fused_linear_scaled_cross_entropy"
     )

@@ -70,7 +70,6 @@ TEST(TensorParallelRemoteRing, ModelsTheTwoHostTp16Topology) {
 		2,
 		8,
 		8,
-		0,
 		17};
 	liger_cute::detail::RemoteReduceView rank_one = rank_zero;
 	rank_one.rank = 1;

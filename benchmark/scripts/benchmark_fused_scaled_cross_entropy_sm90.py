@@ -136,7 +136,7 @@ class SelectedLMHeadScaledCE(torch.nn.Module):
             nll = -log_probs.gather(1, target.masked_fill(~valid, 0)[:, None]).squeeze(1)
             outputs = (nll.masked_fill(~valid, 0),)
             if self.return_entropy:
-                entropy = -(log_probs.exp() * log_probs).sum(-1).to(x.dtype)
+                entropy = -(log_probs.exp() * log_probs).sum(-1)
                 outputs += (entropy.masked_fill(~valid, 0),)
             if ids is not None:
                 selected = log_probs[:: self.label_stride].index_select(1, ids)
@@ -309,7 +309,7 @@ def setup_fused_scaled_cross_entropy_sm90(input: SingleBenchmarkRunInput):
         grads = (grad_output,)
         generator = torch.Generator(device=device).manual_seed(GRAD_SEED)
         if cfg.get("return_entropy", False):
-            grads += (torch.randn(total_tokens, device=device, dtype=dtype, generator=generator),)
+            grads += (torch.randn(total_tokens, device=device, dtype=torch.float32, generator=generator),)
         if cfg.get("selected_tokens", 0) and cfg.get("selection_mode") != "disabled":
             rows = len(range(0, total_tokens, cfg.get("label_stride", 1)))
             grads += (torch.randn(rows, cfg["selected_tokens"], device=device, generator=generator),)

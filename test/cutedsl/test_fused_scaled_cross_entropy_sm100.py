@@ -28,7 +28,7 @@ def _reference(x, weight, target, temperature, return_entropy, selected_ids, pro
     outputs = (nll.masked_fill(ignored, 0),)
     if return_entropy:
         entropy = -(log_probs.exp() * log_probs).sum(-1)
-        outputs += (entropy.masked_fill(ignored, 0).to(x.dtype),)
+        outputs += (entropy.masked_fill(ignored, 0),)
     if selected_ids is not None:
         outputs += (log_probs[:, selected_ids].masked_fill(ignored[:, None], 0),)
     return outputs
