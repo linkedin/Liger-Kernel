@@ -459,6 +459,123 @@ def test_correctness_all_ignored(B, T, H, V, scalar, dtype, reduction, ignore_in
 
 
 @pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        pytest.param(
+            torch.bfloat16,
+            5e-3,
+            5e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        (torch.float32, 1e-5, 5e-4),
+    ],
+)
+@pytest.mark.parametrize("reduction", ["batchmean", "sum", "mean"])
+def test_correctness_zero_target_rows(dtype, reduction, atol, rtol):
+    # Rows whose target was zeroed (instead of using ignore_index) contribute 0 loss and 0 gradient.
+    B, T, H, V = 2, 64, 256, 2048
+    torch_lm_head_kl = TorchLMHeadKLDiv(H=H, V=V, dtype=dtype, device=device, reduction=reduction).to(device)
+    liger_lm_head_kl = LigerLMHeadKLDiv(H=H, V=V, dtype=dtype, device=device, reduction=reduction).to(device)
+    torch_lm_head_kl.student_lin.weight.data = liger_lm_head_kl.student_lin.weight.data = torch.rand(
+        V, H, device=device, dtype=dtype
+    )
+
+    _tensor = torch.randn(B * T, H, device=device, dtype=dtype)
+    _input1 = _tensor.detach().clone().requires_grad_(True)
+    _input2 = _tensor.detach().clone().requires_grad_(True)
+
+    target = torch.rand(B * T, V, device=device, dtype=torch.float32).softmax(dim=-1).to(dtype)
+    target[::3] = 0
+
+    output1 = torch_lm_head_kl(_input1, target)
+    output2 = liger_lm_head_kl(_input2, target)
+
+    assert torch.isfinite(output2).all()
+    assert_verbose_allclose(output1, output2, atol=atol, rtol=rtol)
+
+    output1.backward()
+    output2.backward()
+
+    assert torch.isfinite(_input2.grad).all()
+    assert_verbose_allclose(_input1.grad, _input2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(
+        torch_lm_head_kl.student_lin.weight.grad,
+        liger_lm_head_kl.student_lin.weight.grad,
+        atol=atol,
+        rtol=rtol,
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        pytest.param(
+            torch.bfloat16,
+            5e-3,
+            5e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        (torch.float32, 1e-5, 5e-4),
+    ],
+)
+@pytest.mark.parametrize("mass", [1e-9, 1e-12])
+def test_correctness_tiny_target_mass_rows(dtype, mass, atol, rtol):
+    # Rows whose target is the student softmax scaled to a tiny mass are near-target but must not give -inf.
+    B, T, H, V = 2, 64, 256, 2048
+    torch_lm_head_kl = TorchLMHeadKLDiv(H=H, V=V, dtype=dtype, device=device, reduction="batchmean").to(device)
+    liger_lm_head_kl = LigerLMHeadKLDiv(H=H, V=V, dtype=dtype, device=device, reduction="batchmean").to(device)
+    torch_lm_head_kl.student_lin.weight.data = liger_lm_head_kl.student_lin.weight.data = torch.rand(
+        V, H, device=device, dtype=dtype
+    )
+
+    _tensor = torch.randn(B * T, H, device=device, dtype=dtype)
+    _input1 = _tensor.detach().clone().requires_grad_(True)
+    _input2 = _tensor.detach().clone().requires_grad_(True)
+
+    target = torch.rand(B * T, V, device=device, dtype=torch.float32).softmax(dim=-1).to(dtype)
+    with torch.no_grad():
+        student = torch_lm_head_kl.student_lin(_tensor).float().softmax(dim=-1)
+    target[::3] = (student[::3] * mass).to(dtype)
+    target[1::3] = 0
+
+    output1 = torch_lm_head_kl(_input1, target)
+    output2 = liger_lm_head_kl(_input2, target)
+
+    assert torch.isfinite(output2).all()
+    assert_verbose_allclose(output1, output2, atol=atol, rtol=rtol)
+
+    output1.backward()
+    output2.backward()
+
+    assert torch.isfinite(_input2.grad).all()
+    assert_verbose_allclose(_input1.grad, _input2.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("mass", [1e-9, 1e-12])
+def test_tiny_target_mass_rows_loss_value(mass):
+    # Summed over the tiny-mass rows alone, so their ~1e-8 losses are not hidden by atol or by other rows.
+    B, T, H, V = 2, 64, 256, 2048
+    dtype = torch.float32
+    torch_lm_head_kl = TorchLMHeadKLDiv(H=H, V=V, dtype=dtype, device=device, reduction="sum").to(device)
+    liger_lm_head_kl = LigerLMHeadKLDiv(H=H, V=V, dtype=dtype, device=device, reduction="sum").to(device)
+    torch_lm_head_kl.student_lin.weight.data = liger_lm_head_kl.student_lin.weight.data = torch.rand(
+        V, H, device=device, dtype=dtype
+    )
+
+    x = torch.randn(B * T, H, device=device, dtype=dtype)
+    with torch.no_grad():
+        student = torch_lm_head_kl.student_lin(x).softmax(dim=-1)
+    target = student * mass
+
+    output1 = torch_lm_head_kl(x, target)
+    output2 = liger_lm_head_kl(x, target)
+
+    assert torch.isfinite(output2).all()
+    assert output1.abs().item() > 0
+    assert_verbose_allclose(output1, output2, atol=1e-13, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
     "autocast_dtype, atol, rtol",
     [
         pytest.param(
