@@ -354,6 +354,29 @@ void launch_forward_sm100(
 				max_active_cluster_pairs > 0,
 				"SM100 forward could not determine a resident "
 				"cluster capacity");
+			int tokens_per_launch = max_active_cluster_pairs *
+				Config::kClusterM * Config::kCtaTileM;
+			if (input.tokens > tokens_per_launch) {
+				// Each reduction grid must be resident. Reuse its scratch on the
+				// same stream, but write each chunk's saved outputs to its own rows.
+				for (int offset = 0; offset < input.tokens;) {
+					auto chunk = params;
+					chunk.gemm.tokens =
+						std::min(tokens_per_launch, input.tokens - offset);
+					chunk.gemm.x = static_cast<const Element*>(input.x) +
+						static_cast<std::size_t>(offset) * input.hidden;
+					chunk.gemm.target = input.target + offset;
+					chunk.nll = params.nll + offset;
+					chunk.lse = params.lse + offset;
+					if constexpr (ReturnEntropy) {
+						chunk.entropy = params.entropy + offset;
+					}
+					launch_forward_sm100<ReturnEntropy, Compute>(
+						chunk, stream);
+					offset += chunk.gemm.tokens;
+				}
+				return;
+			}
 			Split split = Launch::resolve_split(
 				gemm_params.tuning,
 				gemm_params.tokens,
@@ -637,6 +660,7 @@ void launch_forward_sm100(
 					"cudaLaunchKernelEx("
 					"forward_gemm_tp_kernel_sm100)");
 			}
+			liger_cute::detail::end_tp_reduce(stream);
 		};
 
 	if (
@@ -671,8 +695,6 @@ void launch_forward_sm100(
 					LocalReduceBackend::kDirectPeer>{},
 			std::false_type{});
 	}
-
-	liger_cute::detail::end_tp_reduce(stream);
 }
 
 }  // namespace

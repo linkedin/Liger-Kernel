@@ -3261,6 +3261,24 @@ def test_apply_liger_kernel_to_qwen2_vl_family_class_patch_rms_norm(monkeypatch,
 
 
 @pytest.mark.skipif(not is_internvl_available(), reason="internvl module not available")
+def test_internvl_class_patch_keeps_torch_layer_norm():
+    from transformers.models.internvl import modeling_internvl
+
+    original = torch.nn.LayerNorm
+    with (
+        patch.object(torch.nn, "LayerNorm", original),
+        patch.object(modeling_internvl, "nn", torch.nn),
+        patch.dict(modeling_internvl.NORM2FN),
+    ):
+        monkey_patch.apply_liger_kernel_to_internvl(rms_norm=False, fused_linear_cross_entropy=False)
+
+        assert torch.nn.LayerNorm is original
+        assert modeling_internvl.nn.LayerNorm is LigerLayerNorm
+        assert modeling_internvl.NORM2FN["layer_norm"] is LigerLayerNorm
+        assert modeling_internvl.nn.Linear is torch.nn.Linear
+
+
+@pytest.mark.skipif(not is_internvl_available(), reason="internvl module not available")
 def test_apply_liger_kernel_to_instance_for_internvl():
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.internvl.modeling_internvl"):

@@ -474,7 +474,6 @@ void configure_tp_reduce(
 			context.raw.remote_size,
 			previous_world,
 			next_world,
-			static_cast<int>(NVSHMEMX_QP_DEFAULT),
 			static_cast<int>(context.remote_team)};
 	} else if (!nvls_available) {
 		context.plan.backend = LocalReduceBackend::kDirectPeer;

@@ -70,7 +70,7 @@ def _assert_matches_oracle(
     assert_verbose_allclose(actual_nll, expected_nll, atol=5e-2, rtol=2e-2)
     assert_verbose_allclose(actual_lse, expected_lse, atol=5e-2, rtol=2e-2)
     if return_entropy:
-        assert actual_entropy.dtype == torch.bfloat16
+        assert actual_entropy.dtype == torch.float32
         assert_verbose_allclose(actual_entropy.float(), expected_entropy, atol=5e-2, rtol=5e-2)
     else:
         assert actual_entropy is None
