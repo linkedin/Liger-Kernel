@@ -26,6 +26,13 @@ _str_to_loss_type = {
 
 
 @triton.jit
+def _get_batch_and_token(L: tl.constexpr):
+    # Flatten the launch grid to avoid CUDA's 65535 limit on gridDim.y for long completions.
+    pid = tl.program_id(0).cast(tl.int64)
+    return pid // L, pid % L
+
+
+@triton.jit
 def _selective_log_softmax_kernel(
     LOGITS,
     INPUT_IDS,
@@ -40,8 +47,7 @@ def _selective_log_softmax_kernel(
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
 ):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
+    off_b, off_l = _get_batch_and_token(L)
 
     LOGITS += off_b * (L + 1) * N + off_l * N
     INPUT_IDS += off_b * stride_input_ids_b + off_l * stride_input_ids_l
@@ -79,7 +85,7 @@ def fused_selective_log_softmax(logits: torch.Tensor, input_ids: torch.Tensor, t
         mask = mask[:, -L:]
     log_p = torch.zeros(B, L, dtype=torch.float32, device=logits.device)
     kwargs = {"BLOCK_N": 2048, "num_stages": 4, "num_warps": 1}
-    _selective_log_softmax_kernel[(B, L)](
+    _selective_log_softmax_kernel[(B * L,)](
         logits,
         input_ids,
         log_p,
@@ -130,8 +136,7 @@ def _grpo_loss_fwd_kernel(
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
 ):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
+    off_b, off_l = _get_batch_and_token(L)
 
     if COMPLETION_MASK is not None:
         COMPLETION_MASK += off_b * L + off_l
@@ -248,8 +253,7 @@ def _grpo_loss_fwd_kernel_seq(
     USE_BIAS_CORRECTION_KL: tl.constexpr,
     L: tl.constexpr,
 ):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
+    off_b, off_l = _get_batch_and_token(L)
 
     if COMPLETION_MASK is not None:
         COMPLETION_MASK += off_b * L + off_l
@@ -329,8 +333,7 @@ def _grpo_loss_bwd_kernel_seq(
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
 ):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
+    off_b, off_l = _get_batch_and_token(L)
 
     DLOGITS += off_b * (L + 1) * N + off_l * N
     if COMPLETION_MASK is not None:
@@ -433,8 +436,7 @@ def _grpo_loss_bwd_kernel(
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
 ):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
+    off_b, off_l = _get_batch_and_token(L)
 
     DLOGITS += off_b * (L + 1) * N + off_l * N
     if COMPLETION_MASK is not None:
@@ -722,7 +724,7 @@ class GrpoLossFunction(torch.autograd.Function):
                 coef_1_for_loss = coef_1
 
             # Step 3: Run Triton kernel with pre-computed logps and coefficients
-            _grpo_loss_fwd_kernel_seq[(B, L)](
+            _grpo_loss_fwd_kernel_seq[(B * L,)](
                 per_token_logps,
                 ref_logp,
                 completion_mask,
@@ -761,7 +763,7 @@ class GrpoLossFunction(torch.autograd.Function):
             # Token-level: use optimized Triton kernel with LOSS_TYPE branching
             kwargs = {"BLOCK_N": 2048, "num_stages": 2, "num_warps": 1}
             logp = torch.zeros_like(loss)
-            _grpo_loss_fwd_kernel[(B, L)](
+            _grpo_loss_fwd_kernel[(B * L,)](
                 logits,
                 old_logp,
                 ref_logp,
@@ -933,7 +935,7 @@ class GrpoLossFunction(torch.autograd.Function):
                     ratio = vllm_is_ratio
                 dloss_sum = (dloss * ratio).sum(-1).contiguous()
             # Sequence-level backward kernel
-            _grpo_loss_bwd_kernel_seq[(B, L)](
+            _grpo_loss_bwd_kernel_seq[(B * L,)](
                 dloss,
                 dloss_sum,
                 dkl_sum,
@@ -960,7 +962,7 @@ class GrpoLossFunction(torch.autograd.Function):
             )
         else:
             # Token-level backward kernel with LOSS_TYPE branching
-            _grpo_loss_bwd_kernel[(B, L)](
+            _grpo_loss_bwd_kernel[(B * L,)](
                 dloss,
                 dlogits,
                 logits,

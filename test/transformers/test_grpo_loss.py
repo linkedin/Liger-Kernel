@@ -207,6 +207,7 @@ device = infer_device()
     [
         (0.9, 1, 1024, 64000),
         (0.7, 1, 1024, 151936),
+        (0.9, 2, 65536, 32),
     ],
 )
 @pytest.mark.parametrize(
@@ -1175,6 +1176,34 @@ def test_grpo_loss_with_vllm_is_ratio(
     loss_2d.backward(dy)
     assert_verbose_allclose(loss_1d, loss_2d, atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(logits_1d.grad, logits_2d.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])
+def test_grpo_long_completion(importance_sampling_level):
+    """Completion lengths above CUDA's grid Y limit must work in both passes."""
+    B, T, V = 2, 65536, 32
+    logits = torch.randn(B, T + 1, V, device=device, requires_grad=True)
+    ids = torch.randint(0, V, (B, T), device=device)
+    mask = torch.ones(B, T, device=device)
+    mask[0, -16:] = 0
+    advantages = torch.tensor([1.0, -0.5], device=device)
+    args = (None, None, ids, advantages, mask)
+    kwargs = dict(
+        temperature=0.9,
+        beta=0.0,
+        eps_low=0.2,
+        eps_high=0.2,
+        loss_type="grpo",
+        importance_sampling_level=importance_sampling_level,
+    )
+
+    ref_logits = logits.detach().clone().requires_grad_(True)
+    expected = trl_reference_grpo_loss(ref_logits, *args, **kwargs)
+    actual, _ = triton_grpo_loss(logits, *args, **kwargs, reduce=True)
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(logits.grad, ref_logits.grad, atol=1e-9, rtol=1e-4)
 
 
 @pytest.mark.parametrize("beta", [0.0, 0.04])
