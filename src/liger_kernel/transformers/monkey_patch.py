@@ -2654,10 +2654,10 @@ def apply_liger_kernel_to_glm4_moe(
 
         nn.functional.cross_entropy = liger_cross_entropy
     if fused_linear_cross_entropy:
-        if model is not None:
-            model.forward = MethodType(glm4_moe_lce_forward, model)
-        else:
+        if model is None:
             modeling_glm4_moe.Glm4MoeForCausalLM.forward = glm4_moe_lce_forward
+        elif hasattr(model, "lm_head"):
+            model.forward = MethodType(glm4_moe_lce_forward, model)
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the

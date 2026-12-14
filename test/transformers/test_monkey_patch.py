@@ -3605,31 +3605,57 @@ def test_apply_liger_kernel_to_instance_for_glm4():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
+def _get_tiny_glm4_moe_config():
+    return transformers.models.glm4_moe.configuration_glm4_moe.Glm4MoeConfig(
+        vocab_size=1024,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        first_k_dense_replace=1,
+        n_group=1,
+        topk_group=1,
+        use_qk_norm=True,
+        hidden_act="silu",
+        rms_norm_eps=1e-5,
+    )
+
+
+@pytest.mark.skipif(not is_glm4_moe_available(), reason="glm4_moe module not available")
+@pytest.mark.parametrize("keep", [3, torch.tensor([0, 3, 5])])
+def test_glm4_moe_selected_loss_targets(keep):
+    from liger_kernel.transformers.model.glm4_moe import lce_forward
+
+    config = _get_tiny_glm4_moe_config()
+    model = AutoModelForCausalLM.from_config(config).eval()
+    ids = torch.arange(1, 13).view(2, 6)
+    positions = slice(-keep, None) if isinstance(keep, int) else keep
+    targets = torch.nn.functional.pad(ids[:, 1:], (0, 1), value=-100)[:, positions]
+    with torch.no_grad():
+        logits = model(input_ids=ids).logits[:, positions]
+        expected = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
+        actual = lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep)
+        torch.testing.assert_close(actual.loss, expected)
+
+        with patch("liger_kernel.transformers.model.glm4_moe.LigerForCausalLMLoss", return_value=expected) as fused:
+            lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep, skip_logits=True)
+            torch.testing.assert_close(fused.call_args.kwargs["shift_labels"], targets)
+            assert fused.call_args.kwargs["hidden_states"].is_contiguous()
+
+
 @pytest.mark.skipif(not is_glm4_moe_available(), reason="glm4_moe module not available")
 def test_apply_liger_kernel_to_instance_for_glm4_moe():
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.glm4_moe.modeling_glm4_moe"):
         from liger_kernel.transformers.model.glm4_moe import lce_forward as glm4_moe_lce_forward
 
-        config = transformers.models.glm4_moe.configuration_glm4_moe.Glm4MoeConfig(
-            vocab_size=1024,
-            hidden_size=32,
-            intermediate_size=64,
-            moe_intermediate_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            head_dim=8,
-            n_routed_experts=4,
-            n_shared_experts=1,
-            num_experts_per_tok=2,
-            first_k_dense_replace=1,
-            n_group=1,
-            topk_group=1,
-            use_qk_norm=True,
-            hidden_act="silu",
-            rms_norm_eps=1e-5,
-        )
+        config = _get_tiny_glm4_moe_config()
         dummy_model_instance = AutoModelForCausalLM.from_config(config)
 
         # Layer 0 is a dense MLP, layer 1 is MoE (first_k_dense_replace=1)
@@ -3651,6 +3677,11 @@ def test_apply_liger_kernel_to_instance_for_glm4_moe():
             assert inspect.getsource(layer.self_attn.k_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
+        backbone = dummy_model_instance.model
+        original_forward = backbone.forward
+        _apply_liger_kernel_to_instance(model=backbone, rope=False, rms_norm=False, swiglu=False)
+        assert backbone.forward == original_forward
+
         _apply_liger_kernel_to_instance(model=dummy_model_instance)
 
         # Check that the model's instance variables were correctly patched with Liger modules
