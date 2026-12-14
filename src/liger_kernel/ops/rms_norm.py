@@ -555,7 +555,8 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
     if in_place is True:
         dX = dY
     else:
-        dX = torch.zeros_like(dY)
+        # Both backward kernels write every element of dX, so no zero-fill is needed.
+        dX = torch.empty_like(dY)
 
     # XPU-specific optimization
     kernel_args = {}
