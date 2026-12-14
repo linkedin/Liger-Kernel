@@ -3085,6 +3085,27 @@ def _assert_qwen2_5_omni_thinker_patch_state(thinker, patched):
     transformer_version < version.parse("5.24.0"),
     reason="Qwen2.5-Omni support requires transformers >= 5.24.0",
 )
+def test_qwen2_5_omni_thinker_materialized_logits_match_hf():
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerForConditionalGeneration
+
+    from liger_kernel.transformers.model.qwen2_5_omni import lce_forward
+
+    model = Qwen2_5OmniThinkerForConditionalGeneration._from_config(_get_tiny_qwen2_5_omni_thinker_config()).eval()
+    ids = torch.arange(1, 13).view(2, 6)
+    with torch.no_grad():
+        expected = model(input_ids=ids, labels=ids, use_cache=False)
+        actual = lce_forward(model, input_ids=ids, labels=ids, use_cache=False)
+        shifted = torch.nn.functional.pad(ids[:, 1:], (0, 1), value=-100)
+        pre_shifted = lce_forward(model, input_ids=ids, shift_labels=shifted, use_cache=False)
+    torch.testing.assert_close(actual.logits, expected.logits)
+    torch.testing.assert_close(actual.loss, expected.loss)
+    torch.testing.assert_close(pre_shifted.loss, expected.loss)
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("5.24.0"),
+    reason="Qwen2.5-Omni support requires transformers >= 5.24.0",
+)
 def test_apply_liger_kernel_to_instance_for_qwen2_5_omni_thinker():
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.qwen2_5_omni.modeling_qwen2_5_omni"):
