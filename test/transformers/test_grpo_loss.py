@@ -1576,3 +1576,16 @@ def test_dominant_target_does_not_collapse(importance_sampling_level, dtype, rto
 @pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])
 def test_k3_kl_near_reference(importance_sampling_level):
     assert_grpo_k3_near_reference(triton_grpo_loss, importance_sampling_level, device)
+
+
+def test_sequence_bias_correction_requires_per_token_old_logp():
+    with pytest.raises(ValueError, match="old_logp must have shape"):
+        triton_grpo_loss(
+            logits=torch.zeros(2, 5, 16, device=device),
+            old_logp=torch.zeros(2, 1, device=device),
+            ref_logp=torch.zeros(2, 4, device=device),
+            completion_ids=torch.zeros(2, 4, dtype=torch.long, device=device),
+            advantages=torch.ones(2, device=device),
+            importance_sampling_level="sequence",
+            use_bias_correction_kl=True,
+        )

@@ -778,6 +778,8 @@ def grpo_loss_forward_triton(
 
     B, L_ADD_1, N = logits.shape
     L = L_ADD_1 - 1
+    if old_logp is not None and old_logp.shape != (B, L):
+        raise ValueError(f"old_logp must have shape ({B}, {L}), got {tuple(old_logp.shape)}")
 
     if loss_type == "vespo":
         if phi_seq is None:

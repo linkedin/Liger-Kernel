@@ -656,6 +656,8 @@ class GrpoLossFunction(torch.autograd.Function):
 
         B, L_ADD_1, N = logits.shape
         L = L_ADD_1 - 1
+        if old_logp is not None and old_logp.shape != (B, L):
+            raise ValueError(f"old_logp must have shape ({B}, {L}), got {tuple(old_logp.shape)}")
 
         if advantages.ndim != 1 or advantages.shape[0] != B:
             raise ValueError("advantages must have shape (B,)")

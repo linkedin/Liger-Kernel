@@ -1068,6 +1068,8 @@ class GrpoLossFunction(torch.autograd.Function):
 
         B, L_ADD_1, N = logits.shape
         L = L_ADD_1 - 1
+        if old_logp is not None and old_logp.shape != (B, L):
+            raise ValueError(f"old_logp must have shape ({B}, {L}), got {tuple(old_logp.shape)}")
 
         # VESPO requires a caller-precomputed per-sequence gamma weight phi_seq (B,).
         if loss_type == "vespo":
