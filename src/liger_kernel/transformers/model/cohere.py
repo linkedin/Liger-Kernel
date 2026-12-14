@@ -57,6 +57,18 @@ def lce_forward(
 
     hidden_states = outputs.last_hidden_state
     kept_hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
+    if (labels is not None or shift_labels is not None) and not (
+        isinstance(logits_to_keep, int) and logits_to_keep == 0
+    ):
+        # Shift before selection so nonconsecutive positions predict their original next tokens.
+        if shift_labels is None:
+            shift_labels = torch.nn.functional.pad(labels, (0, 1), value=kwargs.get("ignore_index", -100))[..., 1:]
+        if shift_labels.shape == hidden_states.shape[:-1]:
+            shift_labels = slice_logits_to_keep(shift_labels.unsqueeze(-1), logits_to_keep).squeeze(-1)
+        if shift_labels.shape != kept_hidden_states.shape[:-1]:
+            raise ValueError("shift_labels must match the full sequence or the selected logits")
+        shift_labels = shift_labels.contiguous()
+        kept_hidden_states = kept_hidden_states.contiguous()
 
     logits = None
     loss = None

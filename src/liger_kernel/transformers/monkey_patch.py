@@ -3913,10 +3913,10 @@ def apply_liger_kernel_to_cohere(
         nn.functional.cross_entropy = liger_cross_entropy
 
     if fused_linear_cross_entropy:
-        if model is not None:
-            model.forward = MethodType(cohere_lce_forward, model)
-        else:
+        if model is None:
             modeling_cohere.CohereForCausalLM.forward = cohere_lce_forward
+        elif hasattr(model, "lm_head"):
+            model.forward = MethodType(cohere_lce_forward, model)
 
     if swiglu:
         modeling_cohere.CohereMLP = LigerSwiGLUMLP
@@ -3999,10 +3999,10 @@ def apply_liger_kernel_to_cohere2(
         nn.functional.cross_entropy = liger_cross_entropy
 
     if fused_linear_cross_entropy:
-        if model is not None:
-            model.forward = MethodType(cohere_lce_forward, model)
-        else:
+        if model is None:
             modeling_cohere2.Cohere2ForCausalLM.forward = cohere_lce_forward
+        elif hasattr(model, "lm_head"):
+            model.forward = MethodType(cohere_lce_forward, model)
 
     if swiglu:
         modeling_cohere2.Cohere2MLP = LigerSwiGLUMLP

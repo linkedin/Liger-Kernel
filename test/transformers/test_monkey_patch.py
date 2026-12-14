@@ -4445,6 +4445,32 @@ def _get_tiny_cohere_config(model_type, use_qk_norm=False):
     reason="Cohere support requires transformers >= 5.24.0",
 )
 @pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
+@pytest.mark.parametrize("keep", [3, torch.tensor([0, 3, 5])])
+def test_cohere_selected_loss_targets(model_type, keep):
+    from liger_kernel.transformers.model.cohere import lce_forward
+
+    config = _get_tiny_cohere_config(model_type)
+    model = AutoModelForCausalLM.from_config(config).eval()
+    ids = torch.arange(1, 13).view(2, 6)
+    positions = slice(-keep, None) if isinstance(keep, int) else keep
+    targets = torch.nn.functional.pad(ids[:, 1:], (0, 1), value=-100)[:, positions]
+    with torch.no_grad():
+        logits = model(input_ids=ids).logits[:, positions]
+        expected = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
+        actual = lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep)
+        torch.testing.assert_close(actual.loss, expected)
+
+        with patch("liger_kernel.transformers.model.cohere.LigerForCausalLMLoss", return_value=expected) as fused:
+            lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep, skip_logits=True)
+            torch.testing.assert_close(fused.call_args.kwargs["shift_labels"], targets)
+            assert fused.call_args.kwargs["hidden_states"].is_contiguous()
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("5.24.0"),
+    reason="Cohere support requires transformers >= 5.24.0",
+)
+@pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
 def test_apply_liger_kernel_to_instance_for_cohere(model_type):
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
@@ -4472,6 +4498,11 @@ def test_apply_liger_kernel_to_instance_for_cohere(model_type):
             )
 
         # Test applying kernels to the model instance
+        backbone = dummy_model_instance.model
+        original_forward = backbone.forward
+        _apply_liger_kernel_to_instance(model=backbone, layer_norm=False, swiglu=False)
+        assert backbone.forward == original_forward
+
         _apply_liger_kernel_to_instance(model=dummy_model_instance)
 
         # Check that the model's instance variables were correctly patched with Liger modules
