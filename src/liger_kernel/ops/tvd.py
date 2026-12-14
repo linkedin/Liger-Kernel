@@ -49,9 +49,10 @@ def _tv_distance_kernel(
     label_ptr,
     ignore_index: tl.constexpr,
     n_cols,
-    scale,  # pre-computed reduction scale for gradients (fused into kernel)
+    scale,
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
+    STORE_SIGN: tl.constexpr,
     # no default: torch.compile re-emits this kernel's source in a module without the
     # _REDUCTION_MODE_* globals, so a default naming one raises NameError. Always pass it.
     reduction: tl.constexpr,
@@ -70,6 +71,7 @@ def _tv_distance_kernel(
     # promotes the gradient expression to float64 on every iteration and makes the
     # compiled path disagree with eager. This cast is a no-op on the eager path.
     scale = tl.cast(scale, tl.float32)
+    grad_magnitude = 1.0 if STORE_SIGN else 0.5 * scale
 
     if HAS_LABEL:
         label = tl.load(label_ptr)
@@ -94,8 +96,7 @@ def _tv_distance_kernel(
         tv_loss = 0.5 * tl.abs(p - q)
 
         # d/dp 0.5 * |p - q| = 0.5 * sgn(p - q), which is 0 where p == q
-        # Fuse reduction scaling into gradient computation (eliminates separate Python division)
-        grad_res = tl.where(p == q, 0.0, tl.where(p > q, 0.5 * scale, -0.5 * scale))
+        grad_res = tl.where(p == q, 0.0, tl.where(p > q, grad_magnitude, -grad_magnitude))
 
         tl.store(grads_ptr + offsets, grad_res, mask=mask)
 
@@ -105,7 +106,6 @@ def _tv_distance_kernel(
             loss_sum += tl.sum(tv_loss, axis=0)
 
     if reduction != _REDUCTION_MODE_NONE:
-        # Fuse reduction scaling into loss (same scale as gradients; avoids Python division)
         tl.store(loss_ptr, loss_sum * scale)
 
 
@@ -137,6 +137,9 @@ def tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_
     else:
         scale = 1.0
 
+    # For fp16 mean, 0.5 * scale can round to zero before loss scaling is
+    # applied. Save just the sign and scale the scalar upstream gradient instead.
+    store_sign = p.dtype == torch.float16 and reduction == _REDUCTION_MODE_MEAN.value
     _tv_distance_kernel[grid](
         p,
         p.stride(0),
@@ -152,17 +155,13 @@ def tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_
         scale,
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_LABEL=has_label,
+        STORE_SIGN=store_sign,
         num_warps=num_warps,
         reduction=reduction,
     )
 
-    # Loss and gradients are already scaled inside the kernel — no separate division needed
-    if reduction in (_REDUCTION_MODE_BATCHMEAN.value, _REDUCTION_MODE_MEAN.value):
-        return output_tensor.sum(), grads
-    elif reduction == _REDUCTION_MODE_SUM.value:
-        return output_tensor.sum(dim=0), grads
-    else:
-        return output_tensor, grads
+    loss = output_tensor if reduction == _REDUCTION_MODE_NONE.value else output_tensor.sum()
+    return loss, grads, 0.5 * scale if store_sign else None
 
 
 def tvd_backward_triton(grad_output, grads):
@@ -209,7 +208,7 @@ class LigerTVDLossFunction(torch.autograd.Function):
             shift_labels = shift_labels.contiguous()
             has_label = True
 
-        loss, grads = tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_label)
+        loss, grads, ctx.grad_scale = tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_label)
         ctx.save_for_backward(grads)
         return loss
 
@@ -226,6 +225,9 @@ class LigerTVDLossFunction(torch.autograd.Function):
             tuple[torch.Tensor, None, None, None, None]: The gradient of the loss with respect to the inputs.
         """
         (grads,) = ctx.saved_tensors
-        grads = tvd_backward_triton(grad_output, grads)
+        if ctx.grad_scale is not None:
+            grads = grads * (grad_output * ctx.grad_scale)
+        else:
+            grads = tvd_backward_triton(grad_output, grads)
 
         return grads, None, None, None, None

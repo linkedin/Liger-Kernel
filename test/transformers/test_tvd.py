@@ -199,6 +199,31 @@ def test_correctness(B, T, V, reduction, dtype, atol, rtol):
     _test_correctness_once(liger_tvd, torch_tvd, B, T, V, dtype, atol, rtol, reduction)
 
 
+@pytest.mark.parametrize("valid_rows, upstream", [(256, 1024.0), (2, 1.0), (0, 1024.0)])
+def test_fp16_mean_gradient(valid_rows, upstream):
+    # At 2**24 valid elements, 0.5 / numel rounds to zero in fp16 before
+    # the upstream gradient can bring it back into range.
+    device = infer_device()
+    vocab = 65536
+    p = torch.full((valid_rows + 1, vocab), 1 / vocab, device=device, dtype=torch.float16)
+    q = p.clone()
+    p[:, 0] = 0
+    p[:, 1] = 2 / vocab
+    p.requires_grad_()
+    labels = torch.zeros(valid_rows + 1, device=device, dtype=torch.long)
+    labels[-1] = -100
+
+    loss = LigerTVDLoss(reduction="mean")(p, q, labels)
+    (loss * upstream).backward()
+
+    expected = torch.zeros_like(p)
+    if valid_rows:
+        magnitude = 0.5 * upstream / (valid_rows * vocab)
+        expected[:-1, 0] = -magnitude
+        expected[:-1, 1] = magnitude
+    torch.testing.assert_close(p.grad, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(*_SHAPE_PARAMS)
 @pytest.mark.parametrize("reduction", ["batchmean", "sum", "mean", "none"])
 @pytest.mark.parametrize(*_DTYPE_PARAMS)
