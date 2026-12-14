@@ -24,7 +24,13 @@ MODULE_BINDINGS = {"nn"}
 
 # Per modeling package, names that `monkey_patch.py` assigns for different transformers versions:
 # at least one of them must exist. Every other assigned name must exist.
+MIN_PATCH_VERSION = {
+    "qwen2_5_omni": "5.24.0",
+    "cohere": "5.24.0",
+    "cohere2": "5.24.0",
+}
 VERSION_ALTERNATIVES = {
+    "glm4_moe": {"Glm4MoeNaiveMoe", "Glm4MoeExperts"},  # renamed in 5.13
     "qwen2_vl": {"Qwen2RMSNorm", "Qwen2VLRMSNorm"},  # Qwen2RMSNorm until 5.1, Qwen2VLRMSNorm from 5.2
     "qwen2_5_vl": {"Qwen2RMSNorm", "Qwen2_5_VLRMSNorm"},  # Qwen2RMSNorm until 5.1, Qwen2_5_VLRMSNorm from 5.2
 }
@@ -138,13 +144,15 @@ def test_patch_targets_are_collected():
 @pytest.mark.parametrize("module, names", list(_params()))
 def test_patched_name_exists_in_transformers(module, names):
     package, modeling = module
+    current = Version(installed_version("transformers"))
+    if package in MIN_PATCH_VERSION and current < Version(MIN_PATCH_VERSION[package]):
+        pytest.skip(f"{package} patch requires transformers >= {MIN_PATCH_VERSION[package]}")
     spec = importlib.util.find_spec("transformers")
     source_file = Path(spec.submodule_search_locations[0]) / "models" / package / f"{modeling}.py"
     if not source_file.exists():
         pytest.skip(f"transformers.models.{package}.{modeling} is not installed")
     existing = _top_level_names(source_file.read_text())
     alternatives = VERSION_ALTERNATIVES.get(package, set()) & set(names)
-    current = Version(installed_version("transformers"))
     required = {
         name for name in set(names) - alternatives if current >= Version(NAME_ADDED_IN.get((package, name), "0"))
     }
