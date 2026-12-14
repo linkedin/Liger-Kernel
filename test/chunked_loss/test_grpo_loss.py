@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -1085,6 +1087,46 @@ def test_reduce_grpo_loss_requires_max_completion_length():
     reduced = _reduce_grpo_loss(per_token_loss, mask, "dr_grpo", max_completion_length=None)
     expected = (per_token_loss * mask).sum() / (per_token_loss.size(0) * per_token_loss.size(1))
     assert_verbose_allclose(reduced, expected)
+
+
+@pytest.mark.parametrize("fused_linear", [False, True])
+@pytest.mark.parametrize("padding", [float("-inf"), float("nan")])
+def test_sequence_level_ignores_masked_old_logps(fused_linear, padding):
+    """Non-finite padding must not change the importance ratio or gradients of valid tokens."""
+    ids = torch.tensor([[0, 1]], device=device)
+    mask = torch.tensor([[1, 0]], device=device)
+    advantages = torch.ones(1, device=device)
+    old_logp = torch.tensor([[-math.log(4), padding]], device=device)
+    logits = torch.zeros(1, 3, 4, device=device, requires_grad=True)
+    if fused_linear:
+        loss_fn = LigerFusedLinearGRPOLoss(
+            beta=0.0, compiled=False, use_ref_model=False, loss_type="grpo", importance_sampling_level="sequence"
+        )
+        loss, _ = loss_fn(
+            logits[:, :-1], torch.eye(4, device=device), ids, mask, advantages, old_per_token_logps=old_logp
+        )
+    else:
+        loss, _ = triton_grpo_loss(
+            logits,
+            old_logp,
+            None,
+            ids,
+            advantages,
+            mask,
+            temperature=1.0,
+            beta=0.0,
+            inplace=False,
+            loss_type="grpo",
+            importance_sampling_level="sequence",
+            reduce=True,
+        )
+    loss.backward()
+
+    # The only valid token has probability 1/4 under both policies, so its ratio is one.
+    expected_grad = torch.zeros_like(logits)
+    expected_grad[0, 0] = torch.tensor([-0.75, 0.25, 0.25, 0.25], device=device)
+    torch.testing.assert_close(loss, loss.new_tensor(-1.0))
+    torch.testing.assert_close(logits.grad, expected_grad)
 
 
 @pytest.mark.parametrize("loss_type", ["cispo", "sapo"])

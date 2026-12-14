@@ -820,6 +820,7 @@ def grpo_loss_forward_triton(
             log_ratio = torch.zeros_like(per_token_logps)
         else:
             log_ratio = per_token_logps - old_logp
+            log_ratio = log_ratio.masked_fill(mask == 0, 0.0)
 
         seq_lens = mask.sum(-1).clamp(min=1.0)
         seq_log_importance = (log_ratio * mask).sum(-1) / seq_lens
