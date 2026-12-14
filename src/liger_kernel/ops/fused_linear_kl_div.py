@@ -118,7 +118,7 @@ def _kl_div_kernel(
 
     s = s_others + n_max
     log_s = tl.where(n_max == 1.0, log1p(s_others), tl.log(s))
-    mean_gap = q_gap / a2
+    mean_gap = q_gap / tl.where(a2 > 0.0, a2, 1.0)
 
     # At a dominant argmax, q - softmax * a2 cancels to 0 once softmax rounds to 1 (arXiv 2610.31642). The gradient
     # sums to 0, so take it as minus the sum over the other entries, which don't cancel. Below softmax 1/2 (s >= 2,
@@ -140,7 +140,7 @@ def _kl_div_kernel(
         x = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         x = tl.where(mask, x / temperature, float("-inf"))
         q = tl.load(Q_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        loss += tl.sum(tl.where(mask, q * (tl.log(tl.maximum(q, eps)) - ((x - m) - log_s)), 0.0), axis=0)
+        loss += tl.sum(tl.where(q > 0.0, q * (tl.log(tl.maximum(q, eps)) - ((x - m) - log_s)), 0.0), axis=0)
         gap = tl.where(q > 0.0, (tl.log(q) - (x - m)) - mean_gap, 0.0)
         max_gap = tl.maximum(max_gap, tl.max(tl.abs(gap), axis=0))
         gap = tl.minimum(tl.maximum(gap, -0.5), 0.5)

@@ -739,3 +739,14 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+def test_zero_target_entries_without_epsilon_clamp():
+    x = torch.zeros(2, 16, device=device, requires_grad=True)
+    weight = torch.eye(16, device=device)
+    target = torch.zeros_like(x)
+    target[1, 0] = 0.25
+    loss = liger_fused_linear_kl_div(x, weight, target, reduction="sum", eps=0.0)
+    expected = torch.nn.functional.kl_div(x.log_softmax(-1), target, reduction="sum")
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.autograd.grad(expected, x)[0])
