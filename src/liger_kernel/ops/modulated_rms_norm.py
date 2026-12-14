@@ -250,6 +250,66 @@ def _check_modulation_shape(X, scale, shift):
     return scale_rows, n_rows // scale_rows
 
 
+def _is_torch_broadcastable(X, shape):
+    return len(shape) == X.dim() and all(s == 1 or s == x for s, x in zip(shape, X.shape))
+
+
+def _is_leading_group(X, shape):
+    lead = list(shape[:-1])
+    while lead and lead[-1] == 1:
+        lead.pop()
+    return shape[-1] == X.shape[-1] and lead == list(X.shape[: len(lead)])
+
+
+def _expand_modulation(X, m):
+    """Materialize ``m`` at X's shape, with PyTorch broadcasting if possible, else contiguous row grouping."""
+    if _is_torch_broadcastable(X, m.shape):
+        return m.expand(X.shape).contiguous()
+    dim = X.shape[-1]
+    assert m.numel() % dim == 0, "Modulation element count must be a multiple of the hidden size."
+    rows = m.numel() // dim
+    n_rows = X.numel() // dim
+    assert rows > 0 and n_rows % rows == 0, "Modulation rows must divide hidden state rows for broadcasting."
+    return m.reshape(rows, 1, dim).expand(rows, n_rows // rows, dim).reshape(X.shape).contiguous()
+
+
+def _reduce_modulation_grad(X, grad, shape, dtype):
+    if _is_torch_broadcastable(X, shape):
+        grad = grad.float().sum_to_size(shape)
+    else:
+        dim = X.shape[-1]
+        rows = math.prod(shape) // dim
+        grad = grad.float().reshape(rows, -1, dim).sum(dim=1).reshape(shape)
+    return grad.to(dtype)
+
+
+def _expand_modulation_if_needed(X, scale, shift):
+    """Expand scale and shift to X's shape if either is a same-rank, non-leading-group, PyTorch-broadcastable shape.
+
+    Returns (scale, shift, expanded). For an empty X nothing is expanded, but expanded is still True.
+    """
+    if not any(
+        m is not None and _is_torch_broadcastable(X, m.shape) and not _is_leading_group(X, m.shape)
+        for m in (scale, shift)
+    ):
+        return scale, shift, False
+    dim = X.shape[-1]
+    if shift is not None:
+        # The partner must broadcast like PyTorch, be a single row, or have the other modulation's element count.
+        for m, other in ((scale, shift), (shift, scale)):
+            assert (
+                _is_torch_broadcastable(X, m.shape)
+                or (m.numel() == dim and m.shape[-1] == dim)
+                or (m.numel() == other.numel() and m.numel() % dim == 0)
+            ), (
+                "Scale and shift shapes are incompatible: the non-broadcast one must have a single row or match the other."
+            )
+    if X.numel() == 0:
+        return scale, shift, True
+    shift = _expand_modulation(X, shift) if shift is not None else None
+    return _expand_modulation(X, scale), shift, True
+
+
 def modulated_rms_norm_forward(X, W, scale, shift, eps, offset, casting_mode):
     if not isinstance(casting_mode, int):
         assert casting_mode in _str_to_casting_mode, f"Invalid casting mode: {casting_mode}"
@@ -439,8 +499,11 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
     - shape ``(H,)`` or ``(1, H)``: shared across every token (N rows reuse one modulation row).
     - shape ``(B, H)`` with 3D X of shape ``(B, T, H)``: shared along the sequence axis.
     - shape ``(N, H)`` (or matching X): per-token modulation, no atomic accumulation needed.
-    In general, ``scale.numel() // H`` must divide N. ``shift`` (if provided) must broadcast
-    identically to ``scale``.
+    A same-rank ``scale`` / ``shift`` that PyTorch can broadcast to X (each dim 1 or equal to X's, e.g. ``(1, T, H)``
+    or ``(B, T, 1)`` for X ``(B, T, H)``) follows PyTorch broadcasting, and the other modulation is expanded too and
+    must be PyTorch-broadcastable to X, have a single row (``(H,)``), or have as many elements as the first one and a multiple of H elements.
+    Any other modulation is grouped by rows: ``scale.numel() // H`` must divide N, and ``shift`` (if provided) must
+    have the same number of elements as ``scale``.
     """
 
     @staticmethod
@@ -449,6 +512,12 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
         if isinstance(X, torch.distributed.tensor.DTensor):
             # Match LigerRMSNormFunction: gather TP-sharded input to a local tensor.
             X = X.full_tensor()
+        ctx.modulation_meta = tuple(None if m is None else (m.shape, m.dtype) for m in (scale, shift))
+        scale, shift, ctx.expanded = _expand_modulation_if_needed(X, scale, shift)
+        ctx.empty = ctx.expanded and X.numel() == 0
+        if ctx.empty:
+            ctx.save_for_backward(X, W)
+            return torch.empty_like(X)
         Y, RSTD, BLOCK_SIZE, num_warps, casting_mode, rows_per_modulation = modulated_rms_norm_forward(
             X,
             W,
@@ -481,6 +550,14 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
     def backward(ctx, dY):
         if isinstance(dY, torch.distributed.tensor.DTensor):
             dY = dY.full_tensor()
+        if ctx.empty:
+            X, W = ctx.saved_tensors
+            dW = None if W is None else torch.zeros_like(W)
+            dScale, dShift = (
+                None if meta is None else torch.zeros(meta[0], dtype=meta[1], device=X.device)
+                for meta in ctx.modulation_meta
+            )
+            return torch.zeros_like(X), dW, dScale, dShift, None, None, None, None
         if ctx.has_weight and ctx.has_shift:
             X, W, scale, shift, RSTD = ctx.saved_tensors
         elif ctx.has_weight:
@@ -508,5 +585,11 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
             ctx.rows_per_modulation,
             ctx.in_place,
         )
+
+        if ctx.expanded:
+            scale_meta, shift_meta = ctx.modulation_meta
+            dScale = _reduce_modulation_grad(X, dScale, *scale_meta)
+            if dShift is not None:
+                dShift = _reduce_modulation_grad(X, dShift, *shift_meta)
 
         return dX, dW, dScale, dShift, None, None, None, None

@@ -34,7 +34,7 @@ Modulated RMS Norm fuses RMSNorm with optional affine conditioning, a pattern co
 y = rms_norm(x, weight, eps) * (1 + scale) + shift
 ```
 
-`scale` and `shift` can be shared across tokens, shared per batch item, or provided per token. When `shift` is provided, it must follow the same broadcasting pattern as `scale`.
+`scale` and `shift` can be shared across tokens, shared per batch item, or provided per token. A same-rank `scale` or `shift` that PyTorch can broadcast to `x` (for example `(1, T, H)` or `(B, T, 1)` for `x` of shape `(B, T, H)`) follows PyTorch broadcasting, and the other modulation is expanded too and must be PyTorch-broadcastable to `x`, have a single row (`(H,)`), or have as many elements as the first one and a multiple of H elements (row-grouped as below); anything else raises. Any other modulation is grouped by rows: `scale.numel() // H` must divide the number of rows of `x`, and `shift` must have the same number of elements as `scale`.
 
 ```python
 import torch
