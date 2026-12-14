@@ -1,3 +1,4 @@
+from typing import Optional
 from typing import Tuple
 
 import pytest
@@ -31,8 +32,9 @@ class HFCPOLoss(HFAlignmentLoss):
         label_smoothing: float = 0.0,
         simpo_gamma: float = 0.5,
         loss_type: str = "sigmoid",
+        softcap: Optional[float] = None,
     ):
-        super().__init__(alpha=alpha, beta=beta, ignore_index=ignore_index)
+        super().__init__(alpha=alpha, beta=beta, ignore_index=ignore_index, softcap=softcap)
         # Sigmoid defaults to the CPO loss defined in the paper listed above.
         self.loss_type = loss_type
         self.label_smoothing = label_smoothing
@@ -93,6 +95,7 @@ class TorchLMHeadCPO(torch.nn.Module):
         label_smoothing: float = 0.0,
         loss_type: str = "sigmoid",
         simpo_gamma: float = 0.5,
+        softcap: Optional[float] = None,
     ):
         super().__init__()
         self.lin = torch.nn.Linear(in_features=H, out_features=V, bias=bias, dtype=dtype)
@@ -102,6 +105,7 @@ class TorchLMHeadCPO(torch.nn.Module):
             loss_type=loss_type,
             label_smoothing=label_smoothing,
             simpo_gamma=simpo_gamma,
+            softcap=softcap,
         ).get_batch_loss_metrics
         self.average_log_prob = loss_type == "simpo"
 
@@ -120,6 +124,7 @@ class LigerLMHeadCPO(torch.nn.Module):
         beta: float = 0.1,
         alpha: float = 1.0,
         label_smoothing: float = 0.0,
+        softcap: Optional[float] = None,
     ):
         super().__init__()
         self.lin = torch.nn.Linear(in_features=H, out_features=V, bias=bias, dtype=dtype)
@@ -128,6 +133,7 @@ class LigerLMHeadCPO(torch.nn.Module):
             beta=beta,
             alpha=alpha,
             label_smoothing=label_smoothing,
+            softcap=softcap,
         )
 
     def forward(self, x, y):
@@ -328,3 +334,45 @@ def test_cpo_frozen_weight(compiled):
     assert weight_lora.grad is None
     assert_verbose_allclose(loss_full, loss_lora, atol=1e-5, rtol=1e-5)
     assert_verbose_allclose(input_full.grad, input_lora.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_correctness_softcap(bias):
+    torch.compiler.reset()
+    B, T, H, V, softcap = 4, 16, 64, 128, 5.0
+    dtype, atol, rtol = torch.float32, 1e-5, 5e-4
+    torch_head = TorchLMHeadCPO(H=H, V=V, dtype=dtype, bias=bias, softcap=softcap)
+    liger_head = LigerLMHeadCPO(H=H, V=V, dtype=dtype, bias=bias, softcap=softcap)
+    weight = torch.randn(V, H, device=device, dtype=dtype)
+    torch_head.lin.weight.data = liger_head.lin.weight.data = weight
+    if bias:
+        torch_head.lin.bias.data = liger_head.lin.bias.data = torch.randn(V, device=device, dtype=dtype)
+
+    _input = torch.randn(B, T, H, device=device, dtype=dtype)
+    input1 = _input.detach().clone().requires_grad_(True)
+    input2 = _input.detach().clone().requires_grad_(True)
+    target = torch.randint(0, V, (B, T), device=device, dtype=torch.long)
+    target[:, -3:] = -100
+
+    loss1, aux1 = torch_head(input1, target)
+    loss2, aux2 = liger_head(input2, target)
+    assert_verbose_allclose(loss1, loss2, atol=atol, rtol=rtol)
+    for a, b in zip(aux1, aux2):
+        assert_verbose_allclose(a, b, atol=atol, rtol=rtol)
+
+    # The cap must actually bite: logits exceed it and the capped loss differs from the uncapped one.
+    raw_logits = _input @ weight.t() + (liger_head.lin.bias.data if bias else 0)
+    assert (raw_logits.abs() > softcap).float().mean() > 0.5
+    uncapped_head = LigerLMHeadCPO(H=H, V=V, dtype=dtype, bias=bias, softcap=None)
+    uncapped_head.lin.weight.data = weight
+    if bias:
+        uncapped_head.lin.bias.data = liger_head.lin.bias.data
+    loss_uncapped, _ = uncapped_head(_input.detach().clone(), target)
+    assert (loss2 - loss_uncapped).abs() > 0.05 * loss_uncapped.abs()
+
+    loss1.backward()
+    loss2.backward()
+    assert_verbose_allclose(input1.grad, input2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(torch_head.lin.weight.grad, liger_head.lin.weight.grad, atol=atol, rtol=rtol)
+    if bias:
+        assert_verbose_allclose(torch_head.lin.bias.grad, liger_head.lin.bias.grad, atol=atol, rtol=rtol)

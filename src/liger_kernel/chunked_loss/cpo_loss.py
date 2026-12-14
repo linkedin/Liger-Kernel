@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 
@@ -55,6 +57,7 @@ class LigerFusedLinearCPOFunction(LigerFusedLinearPreferenceBase):
         compiled=True,
         average_log_prob=False,
         chunk_size=1,
+        softcap=None,
     ):
         """
         Fused linear layer with CPO loss.
@@ -71,6 +74,7 @@ class LigerFusedLinearCPOFunction(LigerFusedLinearPreferenceBase):
             compiled (bool): Whether to use torch compile
             average_log_prob (bool): Whether to average the log probability per non-masked token
             chunk_size (int): Size of chunks for processing.
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         Returns:
             torch.Tensor: Computed loss
         """
@@ -89,12 +93,13 @@ class LigerFusedLinearCPOFunction(LigerFusedLinearPreferenceBase):
             average_log_prob=average_log_prob,
             compiled=compiled,
             chunk_size=chunk_size,
+            softcap=softcap,
         )
 
     @staticmethod
     def backward(ctx, *grad_output):
         grads = LigerFusedLinearPreferenceBase.backward(ctx, grad_output)[:4]
-        return *grads, None, None, None, None, None, None, None, None
+        return *grads, None, None, None, None, None, None, None, None, None
 
 
 class LigerFusedLinearCPOLoss(torch.nn.Module):
@@ -112,6 +117,7 @@ class LigerFusedLinearCPOLoss(torch.nn.Module):
         compiled: bool = True,
         average_log_prob: bool = False,
         chunk_size: int = 1,
+        softcap: Optional[float] = None,
     ):
         """
         Args:
@@ -123,6 +129,7 @@ class LigerFusedLinearCPOLoss(torch.nn.Module):
             compiled (bool): Whether to use the torch compiled kernel.
             average_log_prob (bool): Whether to average the log probability per non-masked token.
             chunk_size (int): Size of chunks for processing.
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         """
         super().__init__()
         self.ignore_index = ignore_index
@@ -133,6 +140,8 @@ class LigerFusedLinearCPOLoss(torch.nn.Module):
         self.compiled = compiled
         self.average_log_prob = average_log_prob
         self.chunk_size = chunk_size
+        assert softcap is None or softcap > 0, f"softcap must greater than 0.0 or None. Got: {softcap}"
+        self.softcap = softcap
 
     def forward(
         self,
@@ -154,4 +163,5 @@ class LigerFusedLinearCPOLoss(torch.nn.Module):
             self.compiled,
             self.average_log_prob,
             self.chunk_size,
+            self.softcap,
         )

@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 
@@ -63,6 +65,7 @@ class LigerFusedLinearSimPOFunction(LigerFusedLinearPreferenceBase):
         compiled=True,
         gamma=0.5,
         chunk_size=1,
+        softcap=None,
     ):
         """
         Fused linear layer with SimPO loss.
@@ -79,6 +82,7 @@ class LigerFusedLinearSimPOFunction(LigerFusedLinearPreferenceBase):
             compiled (bool): Whether to use torch compile
             gamma (float): Weight for the gamma parameter
             chunk_size (int): Size of chunks for processing
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         Returns:
             torch.Tensor: Computed loss
         """
@@ -97,12 +101,13 @@ class LigerFusedLinearSimPOFunction(LigerFusedLinearPreferenceBase):
             compiled=compiled,
             gamma=gamma,
             chunk_size=chunk_size,
+            softcap=softcap,
         )
 
     @staticmethod
     def backward(ctx, *grad_output):
         grads = LigerFusedLinearPreferenceBase.backward(ctx, grad_output)[:4]
-        return *grads, None, None, None, None, None, None, None, None
+        return *grads, None, None, None, None, None, None, None, None, None
 
 
 class LigerFusedLinearSimPOLoss(torch.nn.Module):
@@ -120,6 +125,7 @@ class LigerFusedLinearSimPOLoss(torch.nn.Module):
         compiled: bool = True,
         gamma: float = 0.5,
         chunk_size: int = 1,
+        softcap: Optional[float] = None,
     ):
         """
         Args:
@@ -131,6 +137,7 @@ class LigerFusedLinearSimPOLoss(torch.nn.Module):
             compiled (bool): Whether to use the torch compiled kernel.
             gamma (float): Weight for the gamma parameter.
             chunk_size (int): Size of chunks for processing.
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         """
         super().__init__()
         self.ignore_index = ignore_index
@@ -141,6 +148,8 @@ class LigerFusedLinearSimPOLoss(torch.nn.Module):
         self.compiled = compiled
         self.gamma = gamma
         self.chunk_size = chunk_size
+        assert softcap is None or softcap > 0, f"softcap must greater than 0.0 or None. Got: {softcap}"
+        self.softcap = softcap
 
     def forward(
         self,
@@ -162,4 +171,5 @@ class LigerFusedLinearSimPOLoss(torch.nn.Module):
             self.compiled,
             self.gamma,
             self.chunk_size,
+            self.softcap,
         )

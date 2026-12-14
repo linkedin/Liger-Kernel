@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
 
@@ -56,6 +58,7 @@ class LigerFusedLinearORPOFunction(LigerFusedLinearPreferenceBase):
         nll_target=None,
         compiled=True,
         chunk_size=1,
+        softcap=None,
     ):
         """
         Fused linear layer with ORPO loss.
@@ -70,6 +73,7 @@ class LigerFusedLinearORPOFunction(LigerFusedLinearPreferenceBase):
             nll_target (torch.LongTensor, optional): Target tensor for NLL loss. Shape: (batch_size * seq_len,)
             compiled (bool): Whether to use torch compile
             chunk_size (int): Size of chunks for processing
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         Returns:
             torch.Tensor: Computed loss
         """
@@ -86,12 +90,13 @@ class LigerFusedLinearORPOFunction(LigerFusedLinearPreferenceBase):
             nll_target=nll_target,
             compiled=compiled,
             chunk_size=chunk_size,
+            softcap=softcap,
         )
 
     @staticmethod
     def backward(ctx, *grad_output):
         grads = LigerFusedLinearPreferenceBase.backward(ctx, grad_output)[:4]
-        return *grads, None, None, None, None, None, None
+        return *grads, None, None, None, None, None, None, None
 
 
 class LigerFusedLinearORPOLoss(torch.nn.Module):
@@ -106,6 +111,7 @@ class LigerFusedLinearORPOLoss(torch.nn.Module):
         compute_nll_loss: bool = True,
         compiled: bool = True,
         chunk_size: int = 1,
+        softcap: Optional[float] = None,
     ):
         """
         Args:
@@ -114,6 +120,7 @@ class LigerFusedLinearORPOLoss(torch.nn.Module):
             compute_nll_loss (bool): Whether to compute the NLL loss.
             compiled (bool): Whether to use the torch compiled kernel.
             chunk_size (int): Size of chunks for processing.
+            softcap (float, optional): If set, logits are soft-capped as softcap * tanh(logits / softcap).
         """
         super().__init__()
         self.ignore_index = ignore_index
@@ -121,6 +128,8 @@ class LigerFusedLinearORPOLoss(torch.nn.Module):
         self.compute_nll_loss = compute_nll_loss
         self.compiled = compiled
         self.chunk_size = chunk_size
+        assert softcap is None or softcap > 0, f"softcap must greater than 0.0 or None. Got: {softcap}"
+        self.softcap = softcap
 
     def forward(
         self,
@@ -141,4 +150,5 @@ class LigerFusedLinearORPOLoss(torch.nn.Module):
             nll_target,
             self.compiled,
             self.chunk_size,
+            self.softcap,
         )
