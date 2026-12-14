@@ -3466,6 +3466,44 @@ def test_apply_liger_kernel_to_instance_for_phi3():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Liger RMSNorm requires an accelerator")
+@pytest.mark.parametrize(
+    "model_type",
+    [
+        pytest.param("olmo2", marks=pytest.mark.skipif(not is_olmo2_available(), reason="Requires OLMo2")),
+        pytest.param("olmo3", marks=pytest.mark.skipif(not is_olmo3_available(), reason="Requires OLMo3")),
+    ],
+)
+def test_olmo_instance_qk_norm_parity(model_type):
+    config = transformers.AutoConfig.for_model(
+        model_type,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        rms_norm_eps=1e-5,
+    )
+    model = AutoModelForCausalLM.from_config(config).cuda()
+    attention = model.model.layers[0].self_attn
+
+    def run(norm, x, grad):
+        x = x.detach().requires_grad_(True)
+        y = norm(x)
+        return y.detach(), *torch.autograd.grad(y, (x, norm.weight), grad.clone())
+
+    norms = [attention.q_norm, attention.k_norm]
+    inputs = [torch.randn(2, 8, norm.weight.numel(), device="cuda") for norm in norms]
+    grads = [torch.randn_like(x) for x in inputs]
+    expected = [run(*args) for args in zip(norms, inputs, grads)]
+    with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
+        _apply_liger_kernel_to_instance(model=model, rope=False, swiglu=False, fused_linear_cross_entropy=False)
+    for norm, x, grad, ref in zip(norms, inputs, grads, expected):
+        assert norm.in_place is False
+        torch.testing.assert_close(run(norm, x, grad), ref, atol=1e-5, rtol=1e-4)
+
+
 @pytest.mark.skipif(not is_olmo2_available(), reason="olmo2 module not available")
 def test_apply_liger_kernel_to_instance_for_olmo2():
     # Ensure any monkey patching is cleaned up for subsequent tests
