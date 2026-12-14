@@ -197,12 +197,23 @@ def test_correctness_broadcast_cos_sin(
 @pytest.mark.skipif(
     os.environ.get("LIGER_KERNEL_IMPL") == "cutile", reason="The cuTile op does not include the cos/sin broadcast fix."
 )
-def test_cos_sin_batch_mismatch_raises():
+@pytest.mark.parametrize(
+    "shape, message",
+    [
+        ((3, 2, 8, 16), "cos/sin batch dim"),
+        ((2, 1, 8, 16), "cos/sin must have shape"),
+        ((3, 7, 16), "cos/sin must have shape"),
+        ((3, 1, 8, 8), "cos/sin must have shape"),
+        ((8, 16), "cos/sin must have shape"),
+    ],
+)
+def test_cos_sin_shape_mismatch_raises(shape, message):
     q = torch.randn((4, 2, 8, 16), device=device)
     k = torch.randn((4, 2, 8, 16), device=device)
-    cos = torch.randn((3, 2, 8, 16), device=device)
-    with pytest.raises(ValueError, match="cos/sin batch dim"):
-        LigerQwen2VLMRopeFunction.apply(q, k, cos, cos, [2, 3, 3])
+    cos = torch.randn((3, 1, 8, 16), device=device)
+    sin = torch.randn(shape, device=device)
+    with pytest.raises(ValueError, match=message):
+        LigerQwen2VLMRopeFunction.apply(q, k, cos, sin, [2, 3, 3])
 
 
 def _reference_mrope(q, k, cos, sin, mrope_section):
