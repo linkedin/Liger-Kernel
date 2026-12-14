@@ -334,10 +334,9 @@ class LigerFusedLinearPreferenceBase(torch.autograd.Function):
         logits_chunk = input_chunk @ weight.t()
         if bias is not None:
             logits_chunk = logits_chunk + bias
-        logits_chunk = logits_chunk.float()
         if softcap is not None:
-            logits_chunk = softcap * torch.tanh(logits_chunk / softcap)
-        log_probs_chunk = F.log_softmax(logits_chunk, dim=-1)
+            logits_chunk = softcap * torch.tanh(logits_chunk.float() / softcap)
+        log_probs_chunk = F.log_softmax(logits_chunk.float(), dim=-1)
 
         chosen_nll_loss = 0.0
         if compute_nll_loss:

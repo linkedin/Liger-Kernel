@@ -1260,7 +1260,7 @@ class HFAlignmentLoss:
             if ref_bias is not None:
                 ref_logits = ref_logits + ref_bias
             if self.softcap is not None:
-                ref_logits = self.softcap * torch.tanh(ref_logits / self.softcap)
+                ref_logits = self.softcap * torch.tanh(ref_logits.float() / self.softcap)
             ref_all_logps = self.get_batch_logps(ref_logits, target, average_log_prob=average_log_prob)
 
             if self.unpaired and preference_labels is not None:
@@ -1296,7 +1296,7 @@ class HFAlignmentLoss:
         if bias is not None:
             outputs = outputs + bias
         if self.softcap is not None:
-            outputs = self.softcap * torch.tanh(outputs / self.softcap)
+            outputs = self.softcap * torch.tanh(outputs.float() / self.softcap)
         all_logits = outputs.float()
 
         def cross_entropy_loss(logits, labels):

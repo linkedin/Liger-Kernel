@@ -1569,3 +1569,15 @@ def test_correctness_softcap(bias):
 def test_softcap_validation(softcap):
     with pytest.raises(AssertionError):
         LigerFusedLinearDPOLoss(softcap=softcap)
+
+
+@pytest.mark.parametrize("softcap", [None, 2.0])
+def test_preference_chunk_logits_precision(softcap):
+    x = torch.randn(4, 8, 16, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(32, 16, device=device, dtype=x.dtype)
+    targets = torch.zeros(4, 8, device=device, dtype=torch.long)
+    _, _, chosen, rejected, _ = LigerFusedLinearDPOFunction.chunk_forward(x, weight, targets, softcap=softcap)
+    expected = x @ weight.t()
+    if softcap is not None:
+        expected = softcap * torch.tanh(expected.float() / softcap)
+    torch.testing.assert_close(torch.cat((chosen, rejected)), expected)
