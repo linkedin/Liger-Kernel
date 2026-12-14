@@ -1156,3 +1156,35 @@ def test_dominant_target_does_not_collapse(reduction, dtype, rtol):
         return liger_fused_linear_cross_entropy(x, weight, y, reduction=reduction)
 
     assert_cross_entropy_does_not_collapse(fused_linear_cross_entropy, dtype, rtol, device, reduction)
+
+
+@pytest.mark.skipif(
+    not _ADDMM_SUPPORTS_OUT_DTYPE or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="Requires torch >= 2.8 and a CUDA device with compute capability >= 8.0",
+)
+@pytest.mark.parametrize("loss_type", ["jsd", "kl_div"])
+def test_compile_distillation_fp32_accum(loss_type):
+    from liger_kernel.transformers.functional import liger_fused_linear_jsd
+    from liger_kernel.transformers.functional import liger_fused_linear_kl_div
+
+    # JSD casts its logit gradient back to the input dtype, so use explicit bf16 inputs.
+    x = torch.randn(512, 64, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(256, 64, device=device, dtype=x.dtype) * 0.125
+    teacher = torch.randn_like(x)
+    target = (teacher.float() @ weight.float().t()).softmax(dim=-1)
+
+    def step(x, w):
+        if loss_type == "jsd":
+            return liger_fused_linear_jsd(x, w, teacher, weight, accum_dtype=torch.float32)
+        return liger_fused_linear_kl_div(x, w, target, accum_dtype=torch.float32)
+
+    def run(fn):
+        inputs = x.clone().requires_grad_(), weight.clone().requires_grad_()
+        loss = fn(*inputs)
+        return loss.detach(), *torch.autograd.grad(loss, inputs)
+
+    expected = run(step)
+    with torch._dynamo.config.patch(capture_scalar_outputs=True):
+        actual = run(torch.compile(step))
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got, ref, atol=1e-5, rtol=2e-2)
