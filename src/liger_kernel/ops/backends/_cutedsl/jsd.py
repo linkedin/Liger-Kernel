@@ -473,6 +473,9 @@ def _jsd_loss_and_grad_cutedsl(
     loss = torch.empty((BT, V), dtype=torch.float32, device=student_prob.device)
     dx = x_flat  # in-place overwrite (matches Triton contract)
 
+    if BT == 0:
+        return loss, dx
+
     label_arg = None
     if shift_labels is not None:
         labels_i64 = shift_labels.contiguous().to(torch.int64)
