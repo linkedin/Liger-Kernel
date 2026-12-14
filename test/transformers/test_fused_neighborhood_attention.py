@@ -19,7 +19,6 @@ set_seed()
 
 # (L - 1) * L first exceeds 2**31 at L = 46342
 _MASK_OVERFLOW_SEQ_LEN = 46342
-_MASK_MIN_FREE_BYTES = _MASK_OVERFLOW_SEQ_LEN**2 * 4
 
 
 class TorchNeighborhoodAttention(nn.Module):
@@ -579,13 +578,17 @@ def test_liger_fused_neighborhood_attention_functional_parameters(kernel_size, d
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < _MASK_MIN_FREE_BYTES,
-    reason="requires 8.6 GB of free CUDA memory for a mask whose row offsets exceed the int32 range",
+    not torch.cuda.is_available(),
+    reason="requires CUDA",
 )
 def test_neighborhood_mask_large_row_offset():
     """The mask kernel must address rows whose flat offset exceeds 2**31."""
     seq_len, kernel_size = _MASK_OVERFLOW_SEQ_LEN, 7
-    mask = torch.zeros(seq_len, seq_len, device="cuda", dtype=torch.float32)
+    # Offsets count elements, so a byte per entry still exercises the same overflow boundary.
+    try:
+        mask = torch.empty(seq_len, seq_len, device="cuda", dtype=torch.uint8)
+    except torch.cuda.OutOfMemoryError:
+        pytest.skip("requires 2.15 GB of CUDA memory for the large mask")
     BLOCK_SIZE, num_warps = calculate_settings(seq_len)
 
     _neighborhood_mask_kernel[(seq_len,)](mask, seq_len, kernel_size, 1, BLOCK_SIZE, 2, num_warps)
