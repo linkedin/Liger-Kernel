@@ -284,12 +284,14 @@ def _reduce_modulation_grad(X, grad, shape, dtype):
 
 
 def _expand_modulation_if_needed(X, scale, shift):
-    """Expand scale and shift to X's shape if either is a same-rank, non-leading-group, PyTorch-broadcastable shape.
+    """Expand scale and shift to X's shape when row grouping cannot represent their broadcasts.
 
     Returns (scale, shift, expanded). For an empty X nothing is expanded, but expanded is still True.
     """
+    # Two leading groups can share the kernel's row stride only if their row counts agree.
+    different_sizes = shift is not None and scale.numel() != shift.numel()
     if not any(
-        m is not None and _is_torch_broadcastable(X, m.shape) and not _is_leading_group(X, m.shape)
+        m is not None and _is_torch_broadcastable(X, m.shape) and (different_sizes or not _is_leading_group(X, m.shape))
         for m in (scale, shift)
     ):
         return scale, shift, False

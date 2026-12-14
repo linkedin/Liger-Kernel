@@ -346,6 +346,11 @@ def test_torch_compile_dynamic_batch_matches_eager(dtype):
         ((2, 2, 16), (2, 1, 16), (1, 2, 16)),
         # Shift given as (H,) next to a broadcast scale.
         ((2, 4, 16), (1, 4, 16), (16,)),
+        # Leading groups that need different numbers of rows per modulation.
+        ((2, 4, 16), (2, 1, 16), (1, 1, 16)),
+        ((2, 4, 16), (1, 1, 16), (2, 1, 16)),
+        ((2, 4, 16), (2, 1, 16), (16,)),
+        ((2, 4, 16), (2, 4, 16), (2, 1, 16)),
         # Shapes that keep the row-grouping kernel path.
         ((2, 4, 16), (2, 1, 16), (2, 1, 16)),
         ((8, 16), (2, 16), (2, 16)),
