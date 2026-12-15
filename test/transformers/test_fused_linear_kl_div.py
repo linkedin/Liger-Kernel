@@ -10,6 +10,7 @@ from test.utils import supports_bfloat16
 
 from liger_kernel.ops import LigerFusedLinearKLDivFunction
 from liger_kernel.ops.fused_linear_kl_div import _ADDMM_SUPPORTS_OUT_DTYPE
+from liger_kernel.ops.utils import _COMPILED_MM_SUPPORTS_OUT_DTYPE
 from liger_kernel.transformers.functional import liger_fused_linear_kl_div
 from liger_kernel.transformers.fused_linear_kl_div import LigerFusedLinearKLDivLoss
 from liger_kernel.utils import infer_device
@@ -651,4 +652,7 @@ def test_compile_kl_div_fp32_accum():
     torch.testing.assert_close(actual[0], expected[0], atol=1e-5, rtol=1e-3)
     torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=1e-2)
     rel_err = (actual[2] - expected[2]).norm() / expected[2].norm()
-    assert rel_err < 2e-4, f"dW relative error vs eager too large: {rel_err.item():.3e}"
+    # torch < 2.10: Inductor folds the fp32->bf16 input cast into the fallback's .float(), so dW uses unrounded inputs.
+    # There 5e-3 only checks the compiled path runs and dW is right to ~bf16 input rounding, not eager parity.
+    dw_tol = 2e-4 if _COMPILED_MM_SUPPORTS_OUT_DTYPE else 5e-3
+    assert rel_err < dw_tol, f"dW relative error vs eager too large: {rel_err.item():.3e}"
