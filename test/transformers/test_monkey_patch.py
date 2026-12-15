@@ -3619,12 +3619,39 @@ def _get_tiny_glm4_moe_config():
         n_shared_experts=1,
         num_experts_per_tok=2,
         first_k_dense_replace=1,
-        n_group=1,
+        n_group=2,
+        routed_scaling_factor=2.5,
         topk_group=1,
         use_qk_norm=True,
         hidden_act="silu",
         rms_norm_eps=1e-5,
     )
+
+
+@pytest.mark.skipif(not is_glm4_moe_available(), reason="glm4_moe module not available")
+@pytest.mark.parametrize("modern", [False, True])
+def test_glm4_moe_cache_keyword(modern):
+    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    from liger_kernel.transformers.model.glm4_moe import lce_forward
+
+    config = _get_tiny_glm4_moe_config()
+    assert config.n_group > 1 and config.routed_scaling_factor == 2.5
+    model = AutoModelForCausalLM.from_config(config).eval()
+    marker = object()
+    output = BaseModelOutputWithPast(last_hidden_state=torch.zeros(1, 2, config.hidden_size))
+
+    def current(*, cache, **kwargs):
+        assert cache is marker and "past_key_values" not in kwargs
+        return output
+
+    def legacy(*, past_key_values, **kwargs):
+        assert past_key_values is marker and "cache" not in kwargs
+        return output
+
+    with patch.object(model.model, "forward", current if modern else legacy):
+        lce_forward(model, cache=marker, use_cache=True)
+        lce_forward(model, past_key_values=marker, use_cache=True)
 
 
 @pytest.mark.skipif(not is_glm4_moe_available(), reason="glm4_moe module not available")

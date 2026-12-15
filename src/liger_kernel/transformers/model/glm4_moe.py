@@ -1,3 +1,5 @@
+import inspect
+
 from typing import Optional
 from typing import Tuple
 from typing import Union
@@ -41,9 +43,8 @@ def lce_forward(
         `True` during training when labels are provided.
     """
     # Newer transformers renamed `past_key_values` to `cache`; accept both.
-    cache = kwargs.pop("cache", None)
-    if past_key_values is None:
-        past_key_values = cache
+    cache = kwargs.pop("cache", past_key_values)
+    cache_key = "cache" if "cache" in inspect.signature(self.model.forward).parameters else "past_key_values"
 
     shift_labels = kwargs.pop("shift_labels", None)
 
@@ -51,7 +52,7 @@ def lce_forward(
         input_ids=input_ids,
         attention_mask=attention_mask,
         position_ids=position_ids,
-        past_key_values=past_key_values,
+        **{cache_key: cache},
         inputs_embeds=inputs_embeds,
         use_cache=use_cache,
         **kwargs,
