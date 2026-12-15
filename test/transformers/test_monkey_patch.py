@@ -22,6 +22,7 @@ from liger_kernel.transformers import LigerPhi3SwiGLUMLP
 from liger_kernel.transformers import LigerQwen3MoeSwiGLUMLP
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import LigerSwiGLUMLP
+from liger_kernel.transformers import LigerTiledSwiGLUMLP
 from liger_kernel.transformers import monkey_patch
 from liger_kernel.transformers.layer_norm import LigerLayerNorm
 from liger_kernel.transformers.model.falcon_h1 import lce_forward as falcon_h1_lce_forward
@@ -553,6 +554,46 @@ def test_apply_liger_kernel_to_instance_for_llama():
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
         # Ensure that the model patched with Liger modules can work properly
+        try:
+            print(dummy_model_instance)
+        except Exception as e:
+            pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.parametrize(
+    "model_type, config_cls_path",
+    [
+        ("llama", "transformers.models.llama.configuration_llama.LlamaConfig"),
+        ("mistral", "transformers.models.mistral.configuration_mistral.MistralConfig"),
+        ("qwen2", "transformers.models.qwen2.configuration_qwen2.Qwen2Config"),
+        ("qwen3", "transformers.models.qwen3.configuration_qwen3.Qwen3Config"),
+    ],
+)
+def test_apply_liger_kernel_to_instance_with_tiled_mlp(model_type, config_cls_path):
+    module_path, cls_name = config_cls_path.rsplit(".", 1)
+    with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
+        config_cls = getattr(__import__(module_path, fromlist=[cls_name]), cls_name)
+        config = config_cls(
+            dtype=torch.bfloat16,
+            rms_norm_eps=1e-5,
+            hidden_size=32,
+            intermediate_size=64,
+            hidden_act="silu",
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance, tiled_mlp=True)
+
+        base_model = getattr(dummy_model_instance, dummy_model_instance.base_model_prefix)
+        for layer in base_model.layers:
+            assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerTiledSwiGLUMLP.forward)
+            assert inspect.getsource(layer.mlp._mlp_forward) == inspect.getsource(LigerTiledSwiGLUMLP._mlp_forward)
+            assert layer.mlp.num_shards is None
+            assert layer.mlp._get_name() == "LigerTiledSwiGLUMLP"
+
         try:
             print(dummy_model_instance)
         except Exception as e:

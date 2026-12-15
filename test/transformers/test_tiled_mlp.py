@@ -195,3 +195,58 @@ def test_tiled_swiglu_correctness(
         )
 
     torch.testing.assert_close(x1.grad, x2.grad, atol=atol, rtol=rtol, msg="Input gradients don't match")
+
+
+@pytest.mark.parametrize("model_type", ["llama", "qwen3"])
+def test_tiled_mlp_model_patch_matches_swiglu(model_type):
+    """`apply_liger_kernel_to_*(tiled_mlp=True)` on a model instance trains like the SwiGLU patch."""
+    import copy
+
+    from transformers import AutoModelForCausalLM
+
+    from liger_kernel.transformers import monkey_patch
+
+    if model_type == "llama":
+        config = LlamaConfig(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=512,
+            hidden_act="silu",
+        )
+    else:
+        from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+        config = Qwen3Config(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            vocab_size=512,
+            hidden_act="silu",
+        )
+    apply_fn = getattr(monkey_patch, f"apply_liger_kernel_to_{model_type}")
+
+    torch.manual_seed(0)
+    swiglu_model = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.float32)
+    tiled_model = copy.deepcopy(swiglu_model)
+    patch_kwargs = dict(rope=False, rms_norm=False, cross_entropy=False, fused_linear_cross_entropy=False)
+    apply_fn(model=swiglu_model, swiglu=True, **patch_kwargs)
+    apply_fn(model=tiled_model, tiled_mlp=True, **patch_kwargs)
+    for layer in tiled_model.model.layers:
+        # 256 tokens with hidden_size=128 -> 2 shards when num_shards is None
+        assert layer.mlp._get_name() == "LigerTiledSwiGLUMLP"
+
+    input_ids = torch.randint(0, config.vocab_size, (2, 256), device=device)
+    swiglu_loss = swiglu_model(input_ids=input_ids, labels=input_ids).loss
+    tiled_loss = tiled_model(input_ids=input_ids, labels=input_ids).loss
+    torch.testing.assert_close(tiled_loss, swiglu_loss, atol=1e-5, rtol=1e-5)
+
+    swiglu_loss.backward()
+    tiled_loss.backward()
+    for (name, p1), (_, p2) in zip(swiglu_model.named_parameters(), tiled_model.named_parameters()):
+        torch.testing.assert_close(p2.grad, p1.grad, atol=1e-5, rtol=1e-4, msg=lambda m, n=name: f"{n}: {m}")

@@ -42,6 +42,7 @@ from liger_kernel.transformers.swiglu import LigerExperts
 from liger_kernel.transformers.swiglu import LigerPhi3SwiGLUMLP
 from liger_kernel.transformers.swiglu import LigerSwiGLUMLP
 from liger_kernel.transformers.swiglu import LigerSwiGLUMLPForMuseGlimmer
+from liger_kernel.transformers.tiled_mlp import LigerTiledSwiGLUMLP
 
 try:
     import peft
@@ -174,6 +175,16 @@ def _patch_swiglu_module(module, liger_module):
     _bind_method_to_module(module, "_get_name", lambda self: liger_module.__name__)
 
 
+def _patch_tiled_swiglu_module(module, num_shards=None):
+    # Bind the tiled forward to an already-built HF MLP. The HF module keeps its own
+    # gate/up/down projections (including any bias or PEFT wrappers); only the forward
+    # changes, so the MLP is computed shard by shard and recomputed during backward.
+    module.num_shards = num_shards
+    _bind_method_to_module(module, "_mlp_forward", LigerTiledSwiGLUMLP._mlp_forward)
+    _bind_method_to_module(module, "forward", LigerTiledSwiGLUMLP.forward)
+    _bind_method_to_module(module, "_get_name", lambda self: LigerTiledSwiGLUMLP.__name__)
+
+
 def _patch_geglu_module(module):
     _bind_method_to_module(module, "forward", LigerGEGLUMLP.forward)
     _bind_method_to_module(module, "_get_name", lambda self: LigerGEGLUMLP.__name__)
@@ -260,6 +271,7 @@ def apply_liger_kernel_to_llama(
     fused_linear_cross_entropy: bool = True,
     rms_norm: bool = True,
     swiglu: bool = True,
+    tiled_mlp: bool = False,
     model: PreTrainedModel = None,
 ) -> None:
     """
@@ -274,6 +286,9 @@ def apply_liger_kernel_to_llama(
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
+        tiled_mlp (bool): Whether to use Liger's tiled SwiGLU MLP, which processes the sequence in shards
+            and recomputes each shard during backward to cut MLP activation memory on long sequences.
+            Takes precedence over `swiglu`. Default is False.
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
     """
@@ -289,7 +304,9 @@ def apply_liger_kernel_to_llama(
         modeling_llama.apply_rotary_pos_emb = liger_rotary_pos_emb
     if rms_norm:
         modeling_llama.LlamaRMSNorm = LigerRMSNorm
-    if swiglu:
+    if tiled_mlp:
+        modeling_llama.LlamaMLP = LigerTiledSwiGLUMLP
+    elif swiglu:
         modeling_llama.LlamaMLP = LigerSwiGLUMLP
 
     if cross_entropy:
@@ -314,7 +331,9 @@ def apply_liger_kernel_to_llama(
             _patch_rms_norm_module(base_model.norm)
 
         for decoder_layer in base_model.layers:
-            if swiglu:
+            if tiled_mlp:
+                _patch_tiled_swiglu_module(decoder_layer.mlp)
+            elif swiglu:
                 _patch_swiglu_module(decoder_layer.mlp, LigerSwiGLUMLP)
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
@@ -724,6 +743,7 @@ def apply_liger_kernel_to_mistral(
     fused_linear_cross_entropy: bool = True,
     rms_norm: bool = True,
     swiglu: bool = True,
+    tiled_mlp: bool = False,
     model: PreTrainedModel = None,
 ) -> None:
     """
@@ -738,6 +758,9 @@ def apply_liger_kernel_to_mistral(
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
+        tiled_mlp (bool): Whether to use Liger's tiled SwiGLU MLP, which processes the sequence in shards
+            and recomputes each shard during backward to cut MLP activation memory on long sequences.
+            Takes precedence over `swiglu`. Default is False.
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
     """
@@ -760,7 +783,9 @@ def apply_liger_kernel_to_mistral(
         else:
             modeling_mistral.MistralForCausalLM.forward = mistral_lce_forward
 
-    if swiglu:
+    if tiled_mlp:
+        modeling_mistral.MistralMLP = LigerTiledSwiGLUMLP
+    elif swiglu:
         modeling_mistral.MistralMLP = LigerSwiGLUMLP
 
     if model is not None:
@@ -774,7 +799,9 @@ def apply_liger_kernel_to_mistral(
             _patch_rms_norm_module(base_model.norm)
 
         for decoder_layer in base_model.layers:
-            if swiglu:
+            if tiled_mlp:
+                _patch_tiled_swiglu_module(decoder_layer.mlp)
+            elif swiglu:
                 _patch_swiglu_module(decoder_layer.mlp, LigerSwiGLUMLP)
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
@@ -1743,6 +1770,7 @@ def apply_liger_kernel_to_qwen2(
     fused_linear_cross_entropy: bool = True,
     rms_norm: bool = True,
     swiglu: bool = True,
+    tiled_mlp: bool = False,
     model: PreTrainedModel = None,
 ) -> None:
     """
@@ -1757,6 +1785,9 @@ def apply_liger_kernel_to_qwen2(
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
+        tiled_mlp (bool): Whether to use Liger's tiled SwiGLU MLP, which processes the sequence in shards
+            and recomputes each shard during backward to cut MLP activation memory on long sequences.
+            Takes precedence over `swiglu`. Default is False.
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
     """
@@ -1783,7 +1814,9 @@ def apply_liger_kernel_to_qwen2(
         else:
             modeling_qwen2.Qwen2ForCausalLM.forward = qwen2_lce_forward
 
-    if swiglu:
+    if tiled_mlp:
+        modeling_qwen2.Qwen2MLP = LigerTiledSwiGLUMLP
+    elif swiglu:
         modeling_qwen2.Qwen2MLP = LigerSwiGLUMLP
 
     if model is not None:
@@ -1797,7 +1830,9 @@ def apply_liger_kernel_to_qwen2(
             _patch_rms_norm_module(base_model.norm)
 
         for decoder_layer in base_model.layers:
-            if swiglu:
+            if tiled_mlp:
+                _patch_tiled_swiglu_module(decoder_layer.mlp)
+            elif swiglu:
                 _patch_swiglu_module(decoder_layer.mlp, LigerSwiGLUMLP)
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
@@ -1810,6 +1845,7 @@ def apply_liger_kernel_to_qwen3(
     fused_linear_cross_entropy: bool = True,
     rms_norm: bool = True,
     swiglu: bool = True,
+    tiled_mlp: bool = False,
     model: PreTrainedModel = None,
 ) -> None:
     """
@@ -1841,7 +1877,9 @@ def apply_liger_kernel_to_qwen3(
         else:
             modeling_qwen3.Qwen3ForCausalLM.forward = qwen3_lce_forward
 
-    if swiglu:
+    if tiled_mlp:
+        modeling_qwen3.Qwen3MLP = LigerTiledSwiGLUMLP
+    elif swiglu:
         modeling_qwen3.Qwen3MLP = LigerSwiGLUMLP
 
     if model is not None:
@@ -1854,7 +1892,9 @@ def apply_liger_kernel_to_qwen3(
         if rms_norm:
             _patch_rms_norm_module(base_model.norm)
         for decoder_layer in base_model.layers:
-            if swiglu:
+            if tiled_mlp:
+                _patch_tiled_swiglu_module(decoder_layer.mlp)
+            elif swiglu:
                 _patch_swiglu_module(decoder_layer.mlp, LigerSwiGLUMLP)
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
