@@ -253,14 +253,18 @@ class _LigerJSDLossAndGradCuTeDSL:
             loss = q * (x - y)
             dx = loss + q
         else:
-            # General JSD
+            # General JSD. Compute log(M) in max-shifted space (as the Triton
+            # kernel does): when both P and Q underflow to 0 for a
+            # low-probability vocab element, M == 0 and the unshifted
+            # log(M) = -inf turns the loss and dx into 0 * inf = NaN.
+            max_xy = cute.where(x > y, x, y)
+            m_shifted = beta * self._exp(y - max_xy) + (1.0 - beta) * self._exp(x - max_xy)
+            log_m = max_xy + self._log(m_shifted)
             q = self._exp(x)
             p = self._exp(y)
             beta_p = beta * p
             one_minus_beta_q = (1.0 - beta) * q
-            m = beta_p + one_minus_beta_q
-            log_m = self._log(m)
-            loss = beta_p * y + one_minus_beta_q * x - m * log_m
+            loss = beta_p * (y - log_m) + one_minus_beta_q * (x - log_m)
             dx = one_minus_beta_q * (x - log_m)
 
         loss = loss * scale
