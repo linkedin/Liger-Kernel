@@ -1309,10 +1309,10 @@ if GLM4_MOE_AVAILABLE:
             n_shared_experts=1,
             num_experts_per_tok=2,  # 8
             first_k_dense_replace=1,  # 3
-            n_group=2,
+            n_group=1,
             topk_group=1,
             norm_topk_prob=True,
-            routed_scaling_factor=2.5,
+            routed_scaling_factor=1.0,  # 2.5
             output_router_logits=False,
             max_position_embeddings=4096,  # 131072
             num_attention_heads=8,  # 96

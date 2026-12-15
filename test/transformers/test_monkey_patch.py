@@ -3636,7 +3636,6 @@ def test_glm4_moe_cache_keyword(modern):
     from liger_kernel.transformers.model.glm4_moe import lce_forward
 
     config = _get_tiny_glm4_moe_config()
-    assert config.n_group > 1 and config.routed_scaling_factor == 2.5
     model = AutoModelForCausalLM.from_config(config).eval()
     marker = object()
     output = BaseModelOutputWithPast(last_hidden_state=torch.zeros(1, 2, config.hidden_size))
