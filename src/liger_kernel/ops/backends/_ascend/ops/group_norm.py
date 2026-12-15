@@ -48,7 +48,9 @@ def _group_norm_forward_affine_spatial_block_size(hidden_size_per_channel: int) 
     return min(256, max(32, triton.next_power_of_2(hidden_size_per_channel)))
 
 
-def _group_norm_forward_affine_channel_block_size(channels_per_group: int, block_h: int) -> int:
+def _group_norm_forward_affine_channel_block_size(
+    channels_per_group: int, block_h: int
+) -> int:
     max_block_ch = min(8, triton.next_power_of_2(channels_per_group))
     target_block_ch = max(1, 1024 // block_h)
     block_ch = 1
@@ -62,14 +64,19 @@ def _group_norm_forward_affine_batch_block_size(block_h: int, block_ch: int) -> 
     return max(1, min(8, 2048 // tile_elems))
 
 
-def _group_norm_forward_launch_config(num_tiles: int, batch_size: int, block_batch: int) -> tuple[int, int]:
+def _group_norm_forward_launch_config(
+    num_tiles: int, batch_size: int, block_batch: int
+) -> tuple[int, int]:
     batch_blocks = triton.cdiv(batch_size, block_batch)
     num_cores = get_npu_core_count()
 
     if num_tiles * batch_blocks >= num_cores * GRID_OVERSUB_FACTOR:
         return block_batch, batch_blocks
 
-    target_batch_blocks = min(batch_size, max(batch_blocks, triton.cdiv(num_cores * GRID_OVERSUB_FACTOR, num_tiles)))
+    target_batch_blocks = min(
+        batch_size,
+        max(batch_blocks, triton.cdiv(num_cores * GRID_OVERSUB_FACTOR, num_tiles)),
+    )
     block_batch = max(1, triton.cdiv(batch_size, target_batch_blocks))
     return block_batch, triton.cdiv(batch_size, block_batch)
 
@@ -98,7 +105,9 @@ def _group_norm_backward_dx_dwdb_launch_config(
     When batch is large and block_batch is tiny (default ≤ 8), the product overflows; raise block_batch as needed.
     """
     if num_groups > MAX_GRID_SIZE:
-        raise RuntimeError(f"group_norm backward: num_groups={num_groups} exceeds Ascend grid limit {MAX_GRID_SIZE}")
+        raise RuntimeError(
+            f"group_norm backward: num_groups={num_groups} exceeds Ascend grid limit {MAX_GRID_SIZE}"
+        )
 
     block_batch = _group_norm_backward_batch_block_size(hidden_size_per_channel)
     max_partial_rows = max(1, MAX_GRID_SIZE // num_groups)
@@ -150,7 +159,11 @@ def _group_norm_forward_single_task_kernel(
 
         pid_group = pid_task % num_groups
         task_base = pid_task * hidden_size
-        ptrs = task_base + ch_offsets[:, None] * hidden_size_per_channel + h_offsets[None, :]
+        ptrs = (
+            task_base
+            + ch_offsets[:, None] * hidden_size_per_channel
+            + h_offsets[None, :]
+        )
 
         X_vals = tl.load(X_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
         # tl.sum(X_vals): full-tile reduction; axis=1 fails 950 compile when BLOCK_CH=1.
@@ -162,8 +175,12 @@ def _group_norm_forward_single_task_kernel(
         rstd = rsqrt(variance + eps)
 
         group_ch_start = pid_group * channels_per_group
-        W_vals = tl.load(W_ptr + group_ch_start + ch_offsets, mask=ch_mask, other=1.0).to(tl.float32)
-        B_vals = tl.load(B_ptr + group_ch_start + ch_offsets, mask=ch_mask, other=0.0).to(tl.float32)
+        W_vals = tl.load(
+            W_ptr + group_ch_start + ch_offsets, mask=ch_mask, other=1.0
+        ).to(tl.float32)
+        B_vals = tl.load(
+            B_ptr + group_ch_start + ch_offsets, mask=ch_mask, other=0.0
+        ).to(tl.float32)
         Y_vals = (X_vals - mean) * rstd
         Y_vals = Y_vals * W_vals[:, None] + B_vals[:, None]
         tl.store(Y_ptr + ptrs, Y_vals.to(Y_ptr.dtype.element_ty), mask=mask)
@@ -250,7 +267,9 @@ def _group_norm_forward_affine_kernel(
     for start in tl.range(0, hidden_size_per_channel, BLOCK_SIZE_H):
         idx = start + h_offsets
         h_mask = idx < hidden_size_per_channel
-        mask = batch_mask[:, None, None] & ch_mask[None, :, None] & h_mask[None, None, :]
+        mask = (
+            batch_mask[:, None, None] & ch_mask[None, :, None] & h_mask[None, None, :]
+        )
         ptrs = (
             task_offsets[:, None, None] * hidden_size
             + ch_offsets[None, :, None] * hidden_size_per_channel
@@ -315,12 +334,18 @@ def _group_norm_backward_dx_dwdb_kernel(
             x_hat = (X_vals - mean[:, None]) * rstd[:, None]
             wdy = W * DY_vals
 
-            dW_acc += tl.sum(tl.sum(tl.where(mask, DY_vals * x_hat, 0.0), axis=1), axis=0)
+            dW_acc += tl.sum(
+                tl.sum(tl.where(mask, DY_vals * x_hat, 0.0), axis=1), axis=0
+            )
             dB_acc += tl.sum(tl.sum(tl.where(mask, DY_vals, 0.0), axis=1), axis=0)
             c1 += tl.sum(tl.where(mask, x_hat * wdy, 0.0), axis=1)
             c2 += tl.sum(tl.where(mask, wdy, 0.0), axis=1)
 
-        partial_offset = pid_batch_block * (num_groups * channels_per_group) + group_ch_start + local_ch
+        partial_offset = (
+            pid_batch_block * (num_groups * channels_per_group)
+            + group_ch_start
+            + local_ch
+        )
         tl.store(DW_partial_ptr + partial_offset, dW_acc)
         tl.store(DB_partial_ptr + partial_offset, dB_acc)
 
@@ -340,7 +365,9 @@ def _group_norm_backward_dx_dwdb_kernel(
             X_vals = tl.load(X_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
             DY_vals = tl.load(DY_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
             x_hat = (X_vals - mean[:, None]) * rstd[:, None]
-            DX_vals = (W * DY_vals - (x_hat * c1[:, None] + c2[:, None])) * rstd[:, None]
+            DX_vals = (W * DY_vals - (x_hat * c1[:, None] + c2[:, None])) * rstd[
+                :, None
+            ]
             tl.store(DX_ptr + ptrs, DX_vals.to(DX_ptr.dtype.element_ty), mask=mask)
 
 
@@ -397,12 +424,12 @@ def _group_norm_backward_fused_kernel(
     HP: tl.constexpr,
     GPB: tl.constexpr,
 ):
-    """Fused backward for the pow2 group-flat case.
+    """One-pass backward for power-of-two group-flat sizes.
 
-    1D grid over group chunks; each program loops over the batch so that the
-    dW/dB channel reductions accumulate in registers and are stored once. No
-    partial buffers and no separate reduce kernel are needed: a single launch
-    produces DX, DW and DB.
+    The grid is one-dimensional over group chunks and each program walks the
+    whole batch, so the per-channel dW/dB reductions stay in registers and are
+    written once at the end. That removes the partial-gradient buffers and the
+    separate reduce launch - DX, DW and DB all come out of a single kernel.
     """
     g0 = g_base + tl.program_id(0) * GPB
     rg = tl.arange(0, GPB)
@@ -414,7 +441,9 @@ def _group_norm_backward_fused_kernel(
     dB_acc = tl.zeros([GPB, CPG], tl.float32)
     for b in tl.range(0, B):
         rows = b * G + g0 + rg
-        ptrs = b * X_row_stride + (g0 + rg)[:, None] * (CPG * X_col_stride) + rr[None, :]
+        ptrs = (
+            b * X_row_stride + (g0 + rg)[:, None] * (CPG * X_col_stride) + rr[None, :]
+        )
         mean = tl.load(Mean_ptr + rows)
         rstd = tl.load(RSTD_ptr + rows)
         Xv = tl.load(X_ptr + ptrs).to(tl.float32)
@@ -431,6 +460,207 @@ def _group_norm_backward_fused_kernel(
     outs = (g0 + rg)[:, None] * CPG + cc[None, :]
     tl.store(DW_ptr + outs, dW_acc.to(DW_ptr.dtype.element_ty))
     tl.store(DB_ptr + outs, dB_acc.to(DB_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _group_norm_backward_fused_masked_kernel(
+    X_ptr,
+    W_ptr,
+    Mean_ptr,
+    RSTD_ptr,
+    DX_ptr,
+    DW_ptr,
+    DB_ptr,
+    DY_ptr,
+    X_row_stride,
+    X_col_stride,
+    B,  # batch size (loop bound)
+    g_base,  # first group handled by this launch (tail split)
+    NG: tl.constexpr,  # group-flat size (need not be a power of two)
+    HP: tl.constexpr,  # hidden size per channel (NG == CPG * HP)
+    HP_PAD: tl.constexpr,  # next power of two >= HP
+    G: tl.constexpr,
+    CPG: tl.constexpr,
+    GPB: tl.constexpr,
+):
+    """One-pass backward for group-flat sizes that are not a power of two.
+
+    Same structure as the power-of-two kernel, but the tile is addressed as
+    [GPB, CPG, HP_PAD] and every access is masked with `h < HP`. Masked lanes
+    load dY as zero, so they contribute nothing to the reductions and are never
+    stored; the padding only costs the extra tile lanes.
+    """
+    g0 = g_base + tl.program_id(0) * GPB
+    rg = tl.arange(0, GPB)
+    cc = tl.arange(0, CPG)
+    hh = tl.arange(0, HP_PAD)
+    h_mask = hh < HP
+
+    W3 = tl.load(W_ptr + (g0 + rg)[:, None] * CPG + cc[None, :]).to(tl.float32)
+    dW_acc = tl.zeros([GPB, CPG], tl.float32)
+    dB_acc = tl.zeros([GPB, CPG], tl.float32)
+
+    for b in tl.range(0, B):
+        rows = b * G + g0 + rg
+        mean = tl.load(Mean_ptr + rows)
+        rstd = tl.load(RSTD_ptr + rows)
+        ptrs = (
+            b * X_row_stride
+            + (g0 + rg)[:, None, None] * (CPG * X_col_stride)
+            + cc[None, :, None] * X_col_stride
+            + hh[None, None, :]
+        )
+        mask = h_mask[None, None, :]
+        Xv = tl.load(X_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        dYv = tl.load(DY_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+
+        x_hat = (Xv - mean[:, None, None]) * rstd[:, None, None]
+        dW_acc += tl.sum(dYv * x_hat, axis=2)
+        dB_acc += tl.sum(dYv, axis=2)
+
+        wdy = W3[:, :, None] * dYv
+        c1 = tl.sum(tl.sum(x_hat * wdy, axis=2), axis=1) / NG
+        c2 = tl.sum(tl.sum(wdy, axis=2), axis=1) / NG
+        dx = (wdy - (x_hat * c1[:, None, None] + c2[:, None, None])) * rstd[
+            :, None, None
+        ]
+        tl.store(DX_ptr + ptrs, dx.to(DX_ptr.dtype.element_ty), mask=mask)
+
+    outs = (g0 + rg)[:, None] * CPG + cc[None, :]
+    tl.store(DW_ptr + outs, dW_acc.to(DW_ptr.dtype.element_ty))
+    tl.store(DB_ptr + outs, dB_acc.to(DB_ptr.dtype.element_ty))
+
+
+def _one_pass_tile_size(
+    hidden_size: int, channels_per_group: int, hidden_size_per_channel: int
+) -> int:
+    """Tile elements the one-pass path would touch for this shape."""
+    if _is_pow2(hidden_size):
+        return hidden_size
+    return channels_per_group * triton.next_power_of_2(hidden_size_per_channel)
+
+
+def _group_norm_backward_one_pass(
+    DX,
+    DW,
+    DB,
+    X,
+    W,
+    dY,
+    Mean,
+    RSTD,
+    x_row_stride,
+    x_col_stride,
+    batch_size,
+    num_groups,
+    hidden_size,
+    channels_per_group,
+    hidden_size_per_channel,
+):
+    """One-pass backward: dW/dB accumulate in registers, single launch per grid."""
+    extra = {}
+    if _is_pow2(hidden_size):
+        kernel = _group_norm_backward_fused_kernel
+    else:
+        kernel = _group_norm_backward_fused_masked_kernel
+        extra["HP_PAD"] = triton.next_power_of_2(hidden_size_per_channel)
+
+    def launch(g_base: int, gpb: int, num_programs: int) -> None:
+        kernel[(num_programs,)](
+            X,
+            W,
+            Mean,
+            RSTD,
+            DX,
+            DW,
+            DB,
+            dY,
+            x_row_stride,
+            x_col_stride,
+            batch_size,
+            g_base,
+            NG=hidden_size,
+            G=num_groups,
+            CPG=channels_per_group,
+            HP=hidden_size_per_channel,
+            GPB=gpb,
+            **extra,
+        )
+
+    if num_groups % 2 == 0:
+        launch(0, 2, num_groups // 2)
+    elif num_groups <= MAX_GRID_SIZE:
+        launch(0, 1, num_groups)
+    else:
+        # Odd num_groups beyond the Ascend grid limit: pair the groups so the grid
+        # stays under MAX_GRID_SIZE (no auto_blockify), then finish the remaining
+        # single group with a one-program launch.
+        even_groups = num_groups - 1
+        launch(0, 2, even_groups // 2)
+        launch(even_groups, 1, 1)
+
+
+def _group_norm_backward_two_pass(
+    DX,
+    DW,
+    DB,
+    X,
+    W,
+    dY,
+    Mean,
+    RSTD,
+    batch_size,
+    num_channels,
+    num_groups,
+    hidden_size,
+    channels_per_group,
+    hidden_size_per_channel,
+):
+    """Two-pass backward: dW/dB partials per batch block + a reduce launch."""
+    block_h = _group_norm_backward_spatial_block_size(hidden_size_per_channel)
+    block_batch, num_partial_rows = _group_norm_backward_dx_dwdb_launch_config(
+        batch_size,
+        num_groups,
+        hidden_size_per_channel,
+    )
+
+    DW_partial = torch.empty(
+        (num_partial_rows, num_channels), dtype=torch.float32, device=W.device
+    )
+    DB_partial = torch.empty(
+        (num_partial_rows, num_channels), dtype=torch.float32, device=W.device
+    )
+
+    _group_norm_backward_dx_dwdb_kernel[(num_groups, num_partial_rows)](
+        X,
+        W,
+        Mean,
+        RSTD,
+        DX,
+        DW_partial,
+        DB_partial,
+        dY,
+        batch_size,
+        num_groups,
+        hidden_size,
+        channels_per_group,
+        BLOCK_H=block_h,
+        BLOCK_BATCH=block_batch,
+    )
+
+    reduce_block_ch = min(256, triton.next_power_of_2(num_channels))
+    _group_norm_reduce_param_grads_kernel[
+        (triton.cdiv(num_channels, reduce_block_ch),)
+    ](
+        DW_partial,
+        DB_partial,
+        DW,
+        DB,
+        num_partial_rows,
+        num_channels,
+        BLOCK_SIZE_CH=reduce_block_ch,
+        BLOCK_SIZE_ROWS=REDUCE_BATCH_CHUNK,
+    )
 
 
 def group_norm_forward(X, num_channels, num_groups, W, B, eps):
@@ -466,11 +696,18 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
             BLOCK_H=block_h,
             BLOCK_CH=block_ch,
         )
-        return Y.view(*shape), X.view(*shape), Mean.view(batch_size, num_groups), RSTD.view(batch_size, num_groups)
+        return (
+            Y.view(*shape),
+            X.view(*shape),
+            Mean.view(batch_size, num_groups),
+            RSTD.view(batch_size, num_groups),
+        )
 
     stats_block_h = _group_norm_forward_stats_block_size(hidden_size, X.element_size())
     stats_block_batch = _group_norm_forward_stats_batch_block_size(hidden_size)
-    stats_block_batch, stats_grid_batch = _group_norm_forward_launch_config(num_groups, batch_size, stats_block_batch)
+    stats_block_batch, stats_grid_batch = _group_norm_forward_launch_config(
+        num_groups, batch_size, stats_block_batch
+    )
     _group_norm_forward_stats_kernel[(num_groups, stats_grid_batch)](
         X,
         Mean,
@@ -483,10 +720,16 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
         BLOCK_BATCH=stats_block_batch,
     )
 
-    affine_block_h = _group_norm_forward_affine_spatial_block_size(hidden_size_per_channel)
-    affine_block_ch = _group_norm_forward_affine_channel_block_size(channels_per_group, affine_block_h)
+    affine_block_h = _group_norm_forward_affine_spatial_block_size(
+        hidden_size_per_channel
+    )
+    affine_block_ch = _group_norm_forward_affine_channel_block_size(
+        channels_per_group, affine_block_h
+    )
     channel_blocks = triton.cdiv(channels_per_group, affine_block_ch)
-    affine_block_batch = _group_norm_forward_affine_batch_block_size(affine_block_h, affine_block_ch)
+    affine_block_batch = _group_norm_forward_affine_batch_block_size(
+        affine_block_h, affine_block_ch
+    )
     affine_block_batch, affine_grid_batch = _group_norm_forward_launch_config(
         num_groups * channel_blocks,
         batch_size,
@@ -509,7 +752,12 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
         BLOCK_BATCH=affine_block_batch,
     )
 
-    return Y.view(*shape), X.view(*shape), Mean.view(batch_size, num_groups), RSTD.view(batch_size, num_groups)
+    return (
+        Y.view(*shape),
+        X.view(*shape),
+        Mean.view(batch_size, num_groups),
+        RSTD.view(batch_size, num_groups),
+    )
 
 
 def group_norm_backward(dY, X, W, Mean, RSTD, num_channels, num_groups, bias_dtype):
@@ -517,8 +765,7 @@ def group_norm_backward(dY, X, W, Mean, RSTD, num_channels, num_groups, bias_dty
     batch_size = shape[0]
     channels_per_group = num_channels // num_groups
 
-    # Original (un-flattened) strides: the fused kernel indexes X/dY/DX in their
-    # original (B, C, *) layout.
+    # The fused kernels index X/dY/DX in their original (B, C, *) layout.
     x_row_stride = X.stride(0)
     x_col_stride = X.stride(1)
 
@@ -527,92 +774,48 @@ def group_norm_backward(dY, X, W, Mean, RSTD, num_channels, num_groups, bias_dty
     hidden_size = dY.shape[-1]
     hidden_size_per_channel = hidden_size // channels_per_group
 
-    # Fused single-launch backward for power-of-two group sizes: dW/dB are
-    # accumulated across the batch in registers and stored once, so no partial
-    # buffers and no separate reduce kernel are needed. Non-pow2 / large groups
-    # keep the split path (it scales the grid over the batch for more parallelism).
-    if _is_pow2(hidden_size) and hidden_size <= MAX_FUSED_FORWARD_SIZE:
-        DX = torch.empty_like(dY)
-        DW_fused = torch.empty(num_channels, dtype=torch.float32, device=W.device)
-        DB_fused = torch.empty(num_channels, dtype=torch.float32, device=W.device)
-
-        def _launch_fused(g_base: int, gpb: int, num_programs: int) -> None:
-            _group_norm_backward_fused_kernel[(num_programs,)](
-                X,
-                W,
-                Mean,
-                RSTD,
-                DX,
-                DW_fused,
-                DB_fused,
-                dY,
-                x_row_stride,
-                x_col_stride,
-                batch_size,
-                g_base,
-                NG=hidden_size,
-                G=num_groups,
-                CPG=channels_per_group,
-                HP=hidden_size_per_channel,
-                GPB=gpb,
-            )
-
-        if num_groups % 2 == 0:
-            _launch_fused(0, 2, num_groups // 2)
-        elif num_groups <= MAX_GRID_SIZE:
-            _launch_fused(0, 1, num_groups)
-        else:
-            # Odd num_groups beyond the Ascend grid limit: pair the groups so the
-            # grid stays under MAX_GRID_SIZE (no auto_blockify), then handle the
-            # remaining single group with a one-program launch.
-            even_groups = num_groups - 1
-            _launch_fused(0, 2, even_groups // 2)
-            _launch_fused(even_groups, 1, 1)
-        return DX.view(*shape), DW_fused.to(W.dtype), DB_fused.to(bias_dtype)
-
     DX = torch.empty_like(dY)
-    block_h = _group_norm_backward_spatial_block_size(hidden_size_per_channel)
-    block_batch, num_partial_rows = _group_norm_backward_dx_dwdb_launch_config(
-        batch_size,
-        num_groups,
-        hidden_size_per_channel,
-    )
+    DW = torch.empty(num_channels, dtype=torch.float32, device=W.device)
+    DB = torch.empty(num_channels, dtype=torch.float32, device=W.device)
 
-    DW_partial = torch.empty((num_partial_rows, num_channels), dtype=torch.float32, device=W.device)
-    DB_partial = torch.empty((num_partial_rows, num_channels), dtype=torch.float32, device=W.device)
-    DW_accum = torch.empty(num_channels, dtype=torch.float32, device=W.device)
-    DB_accum = torch.empty(num_channels, dtype=torch.float32, device=W.device)
+    tile = _one_pass_tile_size(hidden_size, channels_per_group, hidden_size_per_channel)
+    if tile <= MAX_FUSED_FORWARD_SIZE:
+        _group_norm_backward_one_pass(
+            DX,
+            DW,
+            DB,
+            X,
+            W,
+            dY,
+            Mean,
+            RSTD,
+            x_row_stride,
+            x_col_stride,
+            batch_size,
+            num_groups,
+            hidden_size,
+            channels_per_group,
+            hidden_size_per_channel,
+        )
+    else:
+        _group_norm_backward_two_pass(
+            DX,
+            DW,
+            DB,
+            X,
+            W,
+            dY,
+            Mean,
+            RSTD,
+            batch_size,
+            num_channels,
+            num_groups,
+            hidden_size,
+            channels_per_group,
+            hidden_size_per_channel,
+        )
 
-    _group_norm_backward_dx_dwdb_kernel[(num_groups, num_partial_rows)](
-        X,
-        W,
-        Mean,
-        RSTD,
-        DX,
-        DW_partial,
-        DB_partial,
-        dY,
-        batch_size,
-        num_groups,
-        hidden_size,
-        channels_per_group,
-        BLOCK_H=block_h,
-        BLOCK_BATCH=block_batch,
-    )
-
-    reduce_block_ch = min(256, triton.next_power_of_2(num_channels))
-    _group_norm_reduce_param_grads_kernel[(triton.cdiv(num_channels, reduce_block_ch),)](
-        DW_partial,
-        DB_partial,
-        DW_accum,
-        DB_accum,
-        num_partial_rows,
-        num_channels,
-        BLOCK_SIZE_CH=reduce_block_ch,
-        BLOCK_SIZE_ROWS=REDUCE_BATCH_CHUNK,
-    )
-
-    return DX.view(*shape), DW_accum.to(W.dtype), DB_accum.to(bias_dtype)
+    return DX.view(*shape), DW.to(W.dtype), DB.to(bias_dtype)
 
 
 class LigerGroupNormFunction(torch.autograd.Function):
