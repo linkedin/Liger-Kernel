@@ -486,3 +486,23 @@ def test_incompatible_scale_shift_pair_raises_for_empty_x():
     shift = torch.randn(4, device=device)
     with pytest.raises(AssertionError):
         liger_modulated_rms_norm(x, None, scale, shift)
+
+
+@pytest.mark.parametrize("leading_groups", [False, True])
+def test_expanded_fp16_modulation_gradients_cancel_before_cast(leading_groups):
+    x = torch.ones(2, 2, 16, device=device, dtype=torch.float32)
+    if leading_groups:
+        scale_shape, shift_shape = (2, 1, 16), (1, 1, 16)
+        grad = torch.tensor([131072.0, -131008.0], device=device).view(1, 2, 1)
+    else:
+        scale_shape = shift_shape = (1, 2, 16)
+        grad = torch.tensor([131072.0, -131008.0], device=device).view(2, 1, 1)
+    scale = torch.zeros(scale_shape, device=device, dtype=torch.float16, requires_grad=True)
+    shift = torch.zeros(shift_shape, device=device, dtype=torch.float16, requires_grad=True)
+    # Each partial exceeds fp16 range, but the sum is representable. With eps=0, rms_norm(ones) == 1.
+    y = liger_modulated_rms_norm(x, None, scale, shift, eps=0.0, in_place=False)
+    grad = grad.expand_as(x).contiguous()
+    y.backward(grad)
+    for modulation in (scale, shift):
+        expected = grad.sum_to_size(modulation.shape).to(modulation.dtype)
+        torch.testing.assert_close(modulation.grad, expected, atol=0, rtol=0)

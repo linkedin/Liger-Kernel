@@ -211,7 +211,7 @@ def _modulated_rms_norm_backward_kernel(
             else:
                 dW_row += dRms_row * X_norm
 
-        dScale_row = dY_row * rms_output
+        dScale_row = dY_row.to(tl.float32) * rms_output.to(tl.float32)
         if rows_per_modulation == 1:
             tl.store(dscale_base + col_offsets, dScale_row, mask=mask)
         else:
@@ -389,6 +389,7 @@ def modulated_rms_norm_backward(
     num_warps,
     rows_per_modulation,
     in_place,
+    expanded=False,
 ):
     shape = dY.shape
     dim = shape[-1]
@@ -413,7 +414,9 @@ def modulated_rms_norm_backward(
     else:
         _dW = None
 
-    modulation_grad_dtype = scale.dtype if rows_per_modulation == 1 else torch.float32
+    # Expanded rows are reduced in Python. Keep their partial gradients in fp32 until then.
+    needs_reduction = expanded or rows_per_modulation != 1
+    modulation_grad_dtype = torch.float32 if needs_reduction else scale.dtype
     dScale = torch.empty((scale_rows, n_cols), dtype=modulation_grad_dtype, device=scale.device)
     if rows_per_modulation != 1:
         dScale.zero_()
@@ -422,7 +425,7 @@ def modulated_rms_norm_backward(
     if has_shift:
         shift_shape = shift.shape
         shift = shift.view(scale_rows, dim)
-        modulation_grad_dtype = shift.dtype if rows_per_modulation == 1 else torch.float32
+        modulation_grad_dtype = torch.float32 if needs_reduction else shift.dtype
         dShift = torch.empty((scale_rows, n_cols), dtype=modulation_grad_dtype, device=shift.device)
         if rows_per_modulation != 1:
             dShift.zero_()
@@ -479,11 +482,12 @@ def modulated_rms_norm_backward(
 
     dX = dX.view(*shape)
     dW = _dW.sum(dim=0).to(W.dtype) if elementwise_affine else None
-    dScale = dScale.to(scale.dtype).view(*scale_shape) if dScale.dtype != scale.dtype else dScale.view(*scale_shape)
-    if has_shift:
-        dShift = dShift.to(shift.dtype).view(*shift_shape) if dShift.dtype != shift.dtype else dShift.view(*shift_shape)
-    else:
-        dShift = None
+    dScale = dScale.view(*scale_shape)
+    dShift = dShift.view(*shift_shape) if has_shift else None
+    if not expanded:
+        dScale = dScale.to(scale.dtype)
+        if has_shift:
+            dShift = dShift.to(shift.dtype)
 
     return dX, dW, dScale, dShift
 
@@ -586,6 +590,7 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
             ctx.num_warps,
             ctx.rows_per_modulation,
             ctx.in_place,
+            expanded=ctx.expanded,
         )
 
         if ctx.expanded:
