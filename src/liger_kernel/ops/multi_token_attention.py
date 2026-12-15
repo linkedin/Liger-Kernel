@@ -24,12 +24,12 @@ def _mask_fwd_kernel(
     BLOCK: tl.constexpr,
     num_warps: tl.constexpr,
 ):
-    row_block = tl.program_id(0)
-    col_block = tl.program_id(1)
-    batch_id = tl.program_id(2)
+    row_block = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    batch_id = tl.program_id(2).to(tl.int64)
 
-    row_idx = row_block * BLOCK + tl.arange(0, BLOCK)
-    col_idx = col_block * BLOCK + tl.arange(0, BLOCK)
+    row_idx = row_block * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    col_idx = col_block * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     in_bounds = (row_idx[:, None] < L) & (col_idx[None, :] < L)
 
     base = scores_ptr + batch_id * stride_b
@@ -44,12 +44,12 @@ def _mask_fwd_kernel(
 def _mask_bwd_kernel(
     grad_in_ptr, out_ptr, stride_b, stride_m, stride_n, L, BLOCK: tl.constexpr, num_warps: tl.constexpr
 ):
-    row_block = tl.program_id(0)
-    col_block = tl.program_id(1)
-    batch_id = tl.program_id(2)
+    row_block = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    batch_id = tl.program_id(2).to(tl.int64)
 
-    row_idx = row_block * BLOCK + tl.arange(0, BLOCK)
-    col_idx = col_block * BLOCK + tl.arange(0, BLOCK)
+    row_idx = row_block * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    col_idx = col_block * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     in_bounds = (row_idx[:, None] < L) & (col_idx[None, :] < L)
 
     base = grad_in_ptr + batch_id * stride_b
