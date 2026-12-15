@@ -28,10 +28,17 @@ _SWIGLU_TILE = 1024
 # >= this. Narrower rows gain nothing and keep the original one-row layout.
 _SWIGLU_TILE_MIN_BLOCK = 16384
 
+# Device families that get the column-tiled path: data-center Blackwell only,
+# B200 (sm_100, "blackwell") and B300 (sm_103, "blackwell_ultra"). Consumer
+# Blackwell (RTX 50xx, sm_120, "blackwell_consumer") is excluded: there the tiled
+# path is 2-5% slower forward and 1.5-2.6% slower forward+backward than the
+# one-row kernel (RTX 5090, bf16, n_cols 14336-25600).
+_SWIGLU_TILE_ARCHS = ("blackwell", "blackwell_ultra")
+
 
 def _should_tile(n_cols):
-    """Use the Blackwell column-tiled path only for wide-enough rows."""
-    return infer_device_arch().startswith("blackwell") and triton.next_power_of_2(n_cols) >= _SWIGLU_TILE_MIN_BLOCK
+    """Use the column-tiled path only on data-center Blackwell and for wide-enough rows."""
+    return infer_device_arch() in _SWIGLU_TILE_ARCHS and triton.next_power_of_2(n_cols) >= _SWIGLU_TILE_MIN_BLOCK
 
 
 def _swiglu_tile_settings(n_cols):
