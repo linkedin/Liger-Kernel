@@ -141,7 +141,8 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
 
         # Compute policy gradient loss with importance sampling ratio
         old_per_token_logps = old_per_token_logps if old_per_token_logps is not None else per_token_logps.detach()
-        log_ratio = per_token_logps - old_per_token_logps
+        # Mask before either exponential. An overflowing padded ratio cannot be zeroed by multiplication.
+        log_ratio = torch.where(attention_mask.bool(), per_token_logps - old_per_token_logps, 0.0)
 
         if importance_sampling_level == "token":
             log_importance_weights = log_ratio

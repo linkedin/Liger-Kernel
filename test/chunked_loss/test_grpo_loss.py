@@ -1421,3 +1421,29 @@ def test_k3_kl_near_reference():
     ref = torch.where(r.abs() < 1e-3, r * r * (0.5 + r / 6 + r * r / 24), torch.expm1(r) - r)
     torch.testing.assert_close(k3_loss_fn(lp.detach(), lq.detach()).double(), ref, rtol=1e-5, atol=0)
     torch.testing.assert_close(lq.grad.double(), -torch.expm1(r), rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_bias_corrected_kl_ignores_extreme_padding(level):
+    mask = torch.tensor([[1, 1, 0]], device=device)
+    logps = torch.tensor([[-1.0, -2.0, -3.0]], device=device, requires_grad=True)
+
+    def run(padding):
+        loss, _ = LigerFusedLinearGRPOFunction.ppo_loss_fn(
+            logps,
+            mask,
+            torch.ones(1, device=device),
+            mask,
+            ref_per_token_logps=logps.detach() - 0.5,
+            old_per_token_logps=torch.tensor([[-1.1, -2.1, padding]], device=device),
+            importance_sampling_level=level,
+            use_bias_correction_kl=True,
+            loss_type="grpo",
+        )
+        return loss, torch.autograd.grad(loss, logps)[0]
+
+    expected = run(-3.0)
+    loss, grad = run(-1e4)
+    assert torch.isfinite(loss).all() and torch.isfinite(grad).all()
+    assert grad[0, -1] == 0
+    torch.testing.assert_close((loss, grad), expected)

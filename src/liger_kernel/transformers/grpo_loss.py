@@ -62,7 +62,8 @@ def triton_grpo_loss(
             to max=delta before computing the PPO loss. Only supported for standard PPO loss
             types (grpo, bnpo, dr_grpo, dapo, luspo). None means disabled.
         use_bias_correction_kl: If True, multiply the per-token KL by the per-token importance sampling
-            ratio exp(logp - old_logp) at any importance_sampling_level, as TRL does (DeepSeek-V3.2). Default False.
+            ratio exp(logp - old_logp) at any importance_sampling_level, matching TRL >= v1.20.0 (TRL #8664).
+            Default False.
         num_items_in_batch: Optional total active tokens across the entire generation batch
             (all gradient-accumulation micro-batches × all processes). When provided, dapo /
             cispo / vespo normalization uses ``num_items_in_batch / num_processes`` to match
