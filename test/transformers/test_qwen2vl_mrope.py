@@ -207,11 +207,14 @@ def test_correctness_broadcast_cos_sin(
         ((8, 16), "cos/sin must have shape"),
     ],
 )
-def test_cos_sin_shape_mismatch_raises(shape, message):
+@pytest.mark.parametrize("bad_table", ["cos", "sin"])
+def test_cos_sin_shape_mismatch_raises(shape, message, bad_table):
     q = torch.randn((4, 2, 8, 16), device=device)
     k = torch.randn((4, 2, 8, 16), device=device)
     cos = torch.randn((3, 1, 8, 16), device=device)
     sin = torch.randn(shape, device=device)
+    if bad_table == "cos":
+        cos, sin = sin, cos
     with pytest.raises(ValueError, match=message):
         LigerQwen2VLMRopeFunction.apply(q, k, cos, sin, [2, 3, 3])
 
@@ -237,23 +240,30 @@ def _reference_mrope(q, k, cos, sin, mrope_section):
 )
 @pytest.mark.parametrize("bsz", [1, 2, 3])
 @pytest.mark.parametrize("cos_form, sin_form", [("4d", "4d"), ("3d", "3d"), ("4d", "3d"), ("3d", "4d")])
-def test_batch_1_cos_sin_matches_reference(bsz, cos_form, sin_form):
+@pytest.mark.parametrize(
+    "dtype, tol",
+    [
+        (torch.float32, 1e-5),
+        pytest.param(torch.bfloat16, 0.05, marks=pytest.mark.skipif(not supports_bfloat16(), reason="Requires bf16")),
+    ],
+)
+def test_batch_1_cos_sin_matches_reference(bsz, cos_form, sin_form, dtype, tol):
     seq_len, head_dim, section = 8, 16, [2, 3, 3]
-    q = torch.randn((bsz, 4, seq_len, head_dim), device=device, requires_grad=True)
-    k = torch.randn((bsz, 2, seq_len, head_dim), device=device, requires_grad=True)
+    q = torch.randn((bsz, 4, seq_len, head_dim), device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn((bsz, 2, seq_len, head_dim), device=device, dtype=dtype, requires_grad=True)
     # the kernel reads only the left half of head_dim, so build tables whose halves are equal like real RoPE
-    cos4 = torch.randn((3, 1, seq_len, head_dim // 2), device=device).repeat(1, 1, 1, 2)
-    sin4 = torch.randn((3, 1, seq_len, head_dim // 2), device=device).repeat(1, 1, 1, 2)
+    cos4 = torch.randn((3, 1, seq_len, head_dim // 2), device=device, dtype=dtype).repeat(1, 1, 1, 2)
+    sin4 = torch.randn((3, 1, seq_len, head_dim // 2), device=device, dtype=dtype).repeat(1, 1, 1, 2)
     cos = cos4 if cos_form == "4d" else cos4[:, 0]
     sin = sin4 if sin_form == "4d" else sin4[:, 0]
 
     ref_q, ref_k = _reference_mrope(q, k, cos4, sin4, section)
     out_q, out_k = LigerQwen2VLMRopeFunction.apply(q, k, cos, sin, section)
-    torch.testing.assert_close(out_q, ref_q, atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(out_k, ref_k, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_q, ref_q, atol=tol, rtol=tol)
+    torch.testing.assert_close(out_k, ref_k, atol=tol, rtol=tol)
 
     dq, dk = torch.randn_like(ref_q), torch.randn_like(ref_k)
     ref_grads = torch.autograd.grad((ref_q, ref_k), (q, k), (dq, dk))
     out_grads = torch.autograd.grad((out_q, out_k), (q, k), (dq.clone(), dk.clone()))
     for ref_g, out_g in zip(ref_grads, out_grads):
-        torch.testing.assert_close(out_g, ref_g, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out_g, ref_g, atol=tol, rtol=tol)
