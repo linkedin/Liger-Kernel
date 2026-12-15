@@ -1177,6 +1177,47 @@ def test_grpo_loss_with_vllm_is_ratio(
     assert_verbose_allclose(logits_1d.grad, logits_2d.grad, atol=1e-5, rtol=1e-5)
 
 
+def test_selective_log_softmax_long_completion():
+    # A non-power-of-two length exercises the row boundary in the flattened grid.
+    B, T, V = 2, 65537, 32
+    logits = torch.randn(B, T + 1, V, device=device, dtype=torch.bfloat16)
+    ids = torch.randint(0, V, (B, T + 3), device=device)
+    expected = selective_log_softmax(logits.float(), ids, temperature=0.9)
+    actual = fused_selective_log_softmax(logits, ids, temperature=0.9)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])
+def test_grpo_long_completion(importance_sampling_level):
+    """Completion lengths above CUDA's grid Y limit must work in both passes."""
+    B, T, V = 2, 65536, 32
+    logits = torch.randn(B, T + 1, V, device=device, requires_grad=True)
+    ids = torch.randint(0, V, (B, T), device=device)
+    mask = torch.ones(B, T, device=device)
+    mask[0, -16:] = 0
+    advantages = torch.tensor([1.0, -0.5], device=device)
+    # Vary the importance ratio so token and sequence sampling have distinct gradients.
+    old_logp = selective_log_softmax(logits, ids, temperature=0.9)
+    old_logp[:, ::2] += 0.4
+    args = (old_logp, None, ids, advantages, mask)
+    kwargs = dict(
+        temperature=0.9,
+        beta=0.0,
+        eps_low=0.2,
+        eps_high=0.2,
+        loss_type="grpo",
+        importance_sampling_level=importance_sampling_level,
+    )
+
+    ref_logits = logits.detach().clone().requires_grad_(True)
+    expected = trl_reference_grpo_loss(ref_logits, *args, **kwargs)
+    actual, _ = triton_grpo_loss(logits, *args, **kwargs, reduce=True)
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(logits.grad, ref_logits.grad, atol=1e-9, rtol=1e-4)
+
+
 @pytest.mark.parametrize("beta", [0.0, 0.04])
 def test_grpo_loss_sequence_backward_matches_reference(beta):
     """Sequence-level importance sampling should match reference gradients."""
