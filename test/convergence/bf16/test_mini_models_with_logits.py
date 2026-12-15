@@ -375,7 +375,7 @@ try:
     from transformers.models.cohere2.configuration_cohere2 import Cohere2Config
     from transformers.models.cohere2.modeling_cohere2 import Cohere2ForCausalLM
 
-    COHERE_AVAILABLE = version.parse(transformers.__version__) >= version.parse("5.24.0")
+    COHERE_AVAILABLE = True
 except ImportError:
     COHERE_AVAILABLE = False
 
@@ -2644,7 +2644,7 @@ def run_mini_model(
                 pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
                 pytest.mark.skipif(
                     not COHERE_AVAILABLE,
-                    reason="Cohere requires transformers >= 5.24.0",
+                    reason="Cohere modules unavailable",
                 ),
             ],
         ),
@@ -2663,7 +2663,7 @@ def run_mini_model(
                 pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
                 pytest.mark.skipif(
                     not COHERE_AVAILABLE,
-                    reason="Cohere requires transformers >= 5.24.0",
+                    reason="Cohere modules unavailable",
                 ),
             ],
         ),

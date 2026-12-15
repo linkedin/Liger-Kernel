@@ -384,7 +384,7 @@ try:
     from transformers.models.cohere2.configuration_cohere2 import Cohere2Config
     from transformers.models.cohere2.modeling_cohere2 import Cohere2ForCausalLM
 
-    COHERE_AVAILABLE = version.parse(transformers.__version__) >= version.parse("5.24.0")
+    COHERE_AVAILABLE = True
 except ImportError:
     COHERE_AVAILABLE = False
 
@@ -2417,7 +2417,7 @@ def run_mini_model(
             1e-5,
             marks=pytest.mark.skipif(
                 not COHERE_AVAILABLE,
-                reason="Cohere requires transformers >= 5.24.0",
+                reason="Cohere modules unavailable",
             ),
         ),
         pytest.param(
@@ -2433,7 +2433,7 @@ def run_mini_model(
             1e-5,
             marks=pytest.mark.skipif(
                 not COHERE_AVAILABLE,
-                reason="Cohere requires transformers >= 5.24.0",
+                reason="Cohere modules unavailable",
             ),
         ),
         pytest.param(

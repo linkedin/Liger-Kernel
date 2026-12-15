@@ -3841,6 +3841,12 @@ def apply_liger_kernel_to_exaone4(
 
 
 def _patch_cohere_layer_norm_module(module):
+    if PEFT_AVAILABLE and isinstance(module, peft.utils.other.ModulesToSaveWrapper):
+        _patch_cohere_layer_norm_module(module.original_module)
+        for saved in module.modules_to_save.values():
+            _patch_cohere_layer_norm_module(saved)
+        return
+
     module.impl = None
     module.mode = None
     _bind_method_to_module(module, "forward", LigerLayerNormForCohere.forward)
@@ -3858,9 +3864,6 @@ def apply_liger_kernel_to_cohere(
 ) -> None:
     """
     Apply Liger kernels to replace original implementation in HuggingFace Cohere (Command-R) models.
-
-    Requires transformers >= 5.24.0 (the layout whose forward takes `cache`). On older versions a warning is
-    logged and nothing is patched.
 
     NOTE: RoPE is not supported for Cohere. Cohere uses an interleaved `rotate_half` that is incompatible with
     `liger_rotary_pos_emb`. Passing `rope=True` emits a warning and skips the kernel swap.
@@ -3882,13 +3885,6 @@ def apply_liger_kernel_to_cohere(
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
     """
-    if transformer_version < version.parse("5.24.0"):
-        logger.warning(
-            f"Cohere Liger support requires transformers >= 5.24.0, got {transformers.__version__}. "
-            "Skipping Liger kernels for Cohere."
-        )
-        return
-
     assert not (cross_entropy and fused_linear_cross_entropy), (
         "cross_entropy and fused_linear_cross_entropy cannot both be True."
     )
@@ -3946,9 +3942,6 @@ def apply_liger_kernel_to_cohere2(
     """
     Apply Liger kernels to replace original implementation in HuggingFace Cohere2 (Command R7B / Command A) models.
 
-    Requires transformers >= 5.24.0 (the layout whose forward takes `cache`). On older versions a warning is
-    logged and nothing is patched.
-
     NOTE: RoPE is not supported for Cohere2. Cohere2 uses an interleaved `rotate_half` (applied on sliding-window
     layers only) that is incompatible with `liger_rotary_pos_emb`. Passing `rope=True` emits a warning and skips the
     kernel swap.
@@ -3968,13 +3961,6 @@ def apply_liger_kernel_to_cohere2(
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
     """
-    if transformer_version < version.parse("5.24.0"):
-        logger.warning(
-            f"Cohere2 Liger support requires transformers >= 5.24.0, got {transformers.__version__}. "
-            "Skipping Liger kernels for Cohere2."
-        )
-        return
-
     assert not (cross_entropy and fused_linear_cross_entropy), (
         "cross_entropy and fused_linear_cross_entropy cannot both be True."
     )

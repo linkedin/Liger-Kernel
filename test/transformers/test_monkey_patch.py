@@ -43,6 +43,7 @@ from liger_kernel.transformers.model.smollm3 import lce_forward as smolllm3_lce_
 from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+from liger_kernel.utils import infer_device
 
 # We only support transformers >= 5.0.0
 transformer_version = version.parse(transformers.__version__)
@@ -4413,6 +4414,85 @@ def test_apply_liger_kernel_to_instance_for_nemotron():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
+def test_cohere_peft_norm_keeps_wrapper_forward(monkeypatch):
+    class Wrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.original_module = torch.nn.LayerNorm(8)
+            self.modules_to_save = torch.nn.ModuleDict(
+                {"default": torch.nn.LayerNorm(8), "other": torch.nn.LayerNorm(8)}
+            )
+
+    peft = Mock()
+    peft.utils.other.ModulesToSaveWrapper = Wrapper
+    monkeypatch.setattr(monkey_patch, "peft", peft, raising=False)
+    monkeypatch.setattr(monkey_patch, "PEFT_AVAILABLE", True)
+    wrapper = Wrapper()
+    original = wrapper.forward
+    monkey_patch._patch_cohere_layer_norm_module(wrapper)
+    assert wrapper.forward == original
+    for norm in (wrapper.original_module, *wrapper.modules_to_save.values()):
+        assert norm.forward.__func__ is LigerLayerNormForCohere.forward
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_cohere_cache_and_fp16_scaled_backward(modern):
+    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    from liger_kernel.transformers.model.cohere import lce_forward
+
+    config = _get_tiny_cohere_config("cohere")
+    model = AutoModelForCausalLM.from_config(config).eval()
+    model.logit_scale = 0.0625
+    x = torch.ones(1, 2, config.hidden_size, dtype=torch.float16, requires_grad=True)
+    marker = object()
+
+    def current(*, cache, **kwargs):
+        assert cache is marker and "past_key_values" not in kwargs
+        return BaseModelOutputWithPast(last_hidden_state=x)
+
+    def legacy(*, past_key_values, **kwargs):
+        assert past_key_values is marker and "cache" not in kwargs
+        return BaseModelOutputWithPast(last_hidden_state=x)
+
+    # Simulate the fused loss's upstream gradient without requiring a GPU.
+    def loss(head, hidden_states, **kwargs):
+        assert head is model
+        return (hidden_states.float() * 1.0625).sum()
+
+    with patch.object(model.model, "forward", current if modern else legacy):
+        with patch("liger_kernel.transformers.model.cohere.lce_maybe_trainable_lm_head", loss):
+            result = lce_forward(model, labels=torch.ones(1, 2, dtype=torch.long), cache=marker, skip_logits=True)
+            (result.loss * 65536).backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 4352.0), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(infer_device() == "cpu", reason="Requires an accelerator")
+def test_cohere_fused_fp16_hidden_gradient():
+    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    from liger_kernel.transformers.model.cohere import lce_forward
+
+    device = infer_device()
+    config = _get_tiny_cohere_config("cohere")
+    model = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.float16).eval()
+    model.logit_scale = 0.0625
+    with torch.no_grad():
+        model.lm_head.weight.zero_()
+        model.lm_head.weight[0].fill_(-2)
+    x = torch.zeros(1, 2, config.hidden_size, dtype=torch.float16, device=device, requires_grad=True)
+    labels = torch.zeros(1, 2, device=device, dtype=torch.long)
+    # At uniform logits the unscaled projection gradient exceeds one before logit_scale.
+    logits = model.lm_head(x[:, 0]) * model.logit_scale
+    reference = torch.nn.functional.cross_entropy(logits.float(), labels[:, 1])
+    expected = torch.autograd.grad(reference * 65536, x)[0]
+    with patch.object(model.model, "forward", return_value=BaseModelOutputWithPast(last_hidden_state=x)):
+        output = lce_forward(model, labels=labels, skip_logits=True)
+    actual = torch.autograd.grad(output.loss * 65536, x)[0]
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected)
+
+
 def _get_tiny_cohere_config(model_type, use_qk_norm=False):
     if model_type == "cohere":
         from transformers.models.cohere.configuration_cohere import CohereConfig
@@ -4440,10 +4520,6 @@ def _get_tiny_cohere_config(model_type, use_qk_norm=False):
     )
 
 
-@pytest.mark.skipif(
-    transformer_version < version.parse("5.24.0"),
-    reason="Cohere support requires transformers >= 5.24.0",
-)
 @pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
 @pytest.mark.parametrize("keep", [3, torch.tensor([0, 3, 5])])
 def test_cohere_selected_loss_targets(model_type, keep):
@@ -4460,16 +4536,14 @@ def test_cohere_selected_loss_targets(model_type, keep):
         actual = lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep)
         torch.testing.assert_close(actual.loss, expected)
 
-        with patch("liger_kernel.transformers.model.cohere.LigerForCausalLMLoss", return_value=expected) as fused:
+        with patch(
+            "liger_kernel.transformers.model.cohere.lce_maybe_trainable_lm_head", return_value=expected
+        ) as fused:
             lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep, skip_logits=True)
             torch.testing.assert_close(fused.call_args.kwargs["shift_labels"], targets)
             assert fused.call_args.kwargs["hidden_states"].is_contiguous()
 
 
-@pytest.mark.skipif(
-    transformer_version < version.parse("5.24.0"),
-    reason="Cohere support requires transformers >= 5.24.0",
-)
 @pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
 def test_apply_liger_kernel_to_instance_for_cohere(model_type):
     # Ensure any monkey patching is cleaned up for subsequent tests
@@ -4531,10 +4605,6 @@ def test_apply_liger_kernel_to_instance_for_cohere(model_type):
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
-@pytest.mark.skipif(
-    transformer_version < version.parse("5.24.0"),
-    reason="Cohere support requires transformers >= 5.24.0",
-)
 @pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
 def test_cohere_lce_forward_materialized_logits_match_hf(model_type):
     # The materialized-logits path must still apply logit_scale like the HF forward

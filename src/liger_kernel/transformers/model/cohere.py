@@ -1,3 +1,6 @@
+import inspect
+
+from contextlib import nullcontext
 from typing import Optional
 from typing import Tuple
 from typing import Union
@@ -5,17 +8,23 @@ from typing import Union
 import torch
 
 from transformers.cache_utils import Cache
-from transformers.modeling_utils import slice_logits_to_keep
 from transformers.utils import can_return_tuple
-from transformers.utils.deprecation import deprecate_kwarg
 
-from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
+from liger_kernel.transformers.model.llama import lce_maybe_trainable_lm_head
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerCausalLMOutputWithPast
+from liger_kernel.transformers.model.output_classes import base_model_output_kwargs
+
+try:
+    from transformers.modeling_utils import slice_logits_to_keep
+except ImportError:
+    # Earlier transformers 5.x accepts a suffix length or a shared vector of positions.
+    def slice_logits_to_keep(hidden_states, logits_to_keep):
+        positions = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        return hidden_states[:, positions, :]
 
 
 @can_return_tuple
-@deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
 def lce_forward(
     self,
     input_ids: Optional[torch.LongTensor] = None,
@@ -44,12 +53,14 @@ def lce_forward(
         Skip materializing logits and use the fused loss. Defaults to `True` while training with labels.
     """
     shift_labels = kwargs.pop("shift_labels", None)
+    past = kwargs.pop("past_key_values", None)
+    cache_key = "cache" if "cache" in inspect.signature(self.model.forward).parameters else "past_key_values"
 
     outputs = self.model(
         input_ids=input_ids,
         attention_mask=attention_mask,
         position_ids=position_ids,
-        cache=cache,
+        **{cache_key: cache if cache is not None else past},
         inputs_embeds=inputs_embeds,
         use_cache=use_cache,
         **kwargs,
@@ -83,14 +94,20 @@ def lce_forward(
         skip_logits = self.training and (labels is not None or shift_labels is not None)
 
     if skip_logits:
-        result = LigerForCausalLMLoss(
-            hidden_states=kept_hidden_states * self.logit_scale,
-            lm_head_weight=self.lm_head.weight,
-            labels=labels,
-            shift_labels=shift_labels,
-            hidden_size=self.config.hidden_size,
-            **kwargs,
-        )
+        # FLCE stores dHidden in the input dtype before multiplying by the upstream loss scale.
+        # Keep that buffer in fp32 so logit_scale applies before the gradient narrows to fp16.
+        fp16 = kept_hidden_states.dtype == torch.float16
+        hidden = kept_hidden_states.float() if fp16 else kept_hidden_states
+        amp = torch.autocast(hidden.device.type, dtype=torch.float16) if fp16 else nullcontext()
+        with amp:
+            result = lce_maybe_trainable_lm_head(
+                self,
+                hidden_states=hidden * self.logit_scale,
+                labels=labels,
+                shift_labels=shift_labels,
+                hidden_size=self.config.hidden_size,
+                **kwargs,
+            )
         loss, _, token_accuracy, predicted_tokens = unpack_cross_entropy_result(result)
     else:
         logits = self.lm_head(kept_hidden_states) * self.logit_scale
@@ -106,9 +123,7 @@ def lce_forward(
     return LigerCausalLMOutputWithPast(
         loss=loss,
         logits=logits,
-        cache=outputs.cache,
-        hidden_states=outputs.hidden_states,
-        attentions=outputs.attentions,
         token_accuracy=token_accuracy,
         predicted_tokens=predicted_tokens,
+        **base_model_output_kwargs(outputs, LigerCausalLMOutputWithPast),
     )
