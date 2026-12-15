@@ -136,7 +136,7 @@ def _fused_neighborhood_attention_qk_kernel(
     Each program computes a tile of the attention score matrix.
     """
     batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
+    tile_m = tl.program_id(1).to(tl.int64)
     tile_n = tl.program_id(2)
 
     batch_id = batch_head_id // num_heads
@@ -249,7 +249,7 @@ def _fused_neighborhood_attention_av_kernel(
     Each program computes a tile of the output matrix.
     """
     batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
+    tile_m = tl.program_id(1).to(tl.int64)
     tile_n = tl.program_id(2)
 
     batch_id = batch_head_id // num_heads
@@ -264,7 +264,7 @@ def _fused_neighborhood_attention_av_kernel(
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k_start in range(0, seq_len, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
+        k_offsets = (k_start + tl.arange(0, BLOCK_SIZE_K)).to(tl.int64)
         k_mask = k_offsets < seq_len
 
         attn_ptrs = (
@@ -357,7 +357,7 @@ def _fused_neighborhood_attention_grad_qk_kernel(
     Each program computes a tile of the query gradient matrix.
     """
     batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
+    tile_m = tl.program_id(1).to(tl.int64)
     tile_n = tl.program_id(2)
 
     batch_id = batch_head_id // num_heads
@@ -372,7 +372,7 @@ def _fused_neighborhood_attention_grad_qk_kernel(
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k_start in range(0, seq_len, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
+        k_offsets = (k_start + tl.arange(0, BLOCK_SIZE_K)).to(tl.int64)
         k_mask = k_offsets < seq_len
 
         grad_attn_ptrs = (
@@ -467,7 +467,7 @@ def _fused_neighborhood_attention_grad_k_kernel(
     Each program computes a tile of the key gradient matrix.
     """
     batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
+    tile_m = tl.program_id(1).to(tl.int64)
     tile_n = tl.program_id(2)
 
     batch_id = batch_head_id // num_heads
@@ -482,7 +482,7 @@ def _fused_neighborhood_attention_grad_k_kernel(
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k_start in range(0, seq_len, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
+        k_offsets = (k_start + tl.arange(0, BLOCK_SIZE_K)).to(tl.int64)
         k_mask = k_offsets < seq_len
 
         q_ptrs = (
@@ -575,7 +575,7 @@ def _fused_neighborhood_attention_grad_v_kernel(
     Each program computes a tile of the value gradient matrix.
     """
     batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
+    tile_m = tl.program_id(1).to(tl.int64)
     tile_n = tl.program_id(2)
 
     batch_id = batch_head_id // num_heads
@@ -590,7 +590,7 @@ def _fused_neighborhood_attention_grad_v_kernel(
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k_start in range(0, seq_len, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
+        k_offsets = (k_start + tl.arange(0, BLOCK_SIZE_K)).to(tl.int64)
         k_mask = k_offsets < seq_len
 
         attn_ptrs = (
@@ -682,7 +682,7 @@ def _fused_neighborhood_attention_grad_attn_kernel(
     Each program computes a tile of the attention gradient matrix.
     """
     batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
+    tile_m = tl.program_id(1).to(tl.int64)
     tile_n = tl.program_id(2)
 
     batch_id = batch_head_id // num_heads
