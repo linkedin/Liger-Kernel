@@ -577,7 +577,9 @@ def trl_reference_grpo_loss(
     return loss
 
 
-@pytest.mark.parametrize("delta", [None, 1.5])
+# delta=1.2 < 1 + eps_high: tokens with 1.2 < coef_1 <= 1.4 and a negative advantage take the
+# gradient of the unclipped coef_2 branch.
+@pytest.mark.parametrize("delta", [None, 1.2, 1.5])
 @pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo", "luspo", "vespo"])
 @pytest.mark.parametrize("beta,use_bias_correction_kl", [(0.0, False), (0.04, False), (0.04, True)])
@@ -613,8 +615,9 @@ def test_grpo_loss_vs_trl(B, T, V, beta, use_bias_correction_kl, loss_type, impo
     eps_low, eps_high = 0.2, 0.4
 
     # TRL reference
+    logits_ref = logits.clone().requires_grad_(True)
     trl_loss = trl_reference_grpo_loss(
-        logits.clone(),
+        logits_ref,
         old_logp,
         ref_logp,
         completion_ids,
@@ -654,10 +657,11 @@ def test_grpo_loss_vs_trl(B, T, V, beta, use_bias_correction_kl, loss_type, impo
     # Verify forward match
     torch.testing.assert_close(triton_loss, trl_loss, rtol=1e-4, atol=1e-4)
 
-    # Verify backward works
+    # Verify backward matches
     triton_loss.backward()
-    assert logits_triton.grad is not None
+    trl_loss.backward()
     assert not torch.isnan(logits_triton.grad).any()
+    torch.testing.assert_close(logits_triton.grad, logits_ref.grad, rtol=1e-4, atol=1e-6)
 
 
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo"])
