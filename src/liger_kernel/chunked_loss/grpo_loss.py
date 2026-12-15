@@ -141,7 +141,8 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
 
         # Compute policy gradient loss with importance sampling ratio
         old_per_token_logps = old_per_token_logps if old_per_token_logps is not None else per_token_logps.detach()
-        log_ratio = per_token_logps - old_per_token_logps
+        # Mask before either exponential. An overflowing padded ratio cannot be zeroed by multiplication.
+        log_ratio = torch.where(attention_mask.bool(), per_token_logps - old_per_token_logps, 0.0)
 
         if importance_sampling_level == "token":
             log_importance_weights = log_ratio
@@ -213,11 +214,9 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
             # Compute KL penalty (approximates KL[per_token_logps, ref_per_token_logps])
             kl_div = k3_loss_fn(ref_per_token_logps, per_token_logps)
             if use_bias_correction_kl:
-                # Importance-sampling-corrected KL (DeepSeek-V3.2): kl *= coef_1.
-                # Use exp(log_importance_weights) so the ratio's shape matches
-                # importance_sampling_level (token: (B, T); sequence: (B, 1)),
-                # mirroring TRL's ``per_token_kl * coef_1`` (un-clamped, before delta).
-                kl_div = kl_div * torch.exp(log_importance_weights)
+                # Importance-sampling-corrected KL (DeepSeek-V3.2): TRL weights the per-token KL
+                # by the per-token ratio at both importance sampling levels (trl#8664).
+                kl_div = kl_div * torch.exp(log_ratio)
             # Combine losses
             per_token_loss = per_token_loss + beta * kl_div
 
@@ -341,8 +340,8 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
             delta (float, optional): Upper clamp for two-sided clipping (INTELLECT-2). When set, coef_1 is clamped
                 to max=delta before computing the PPO loss. Only supported for standard PPO loss
                 types (grpo, bnpo, dr_grpo, dapo, luspo). None means disabled.
-            use_bias_correction_kl (bool): If True, multiply KL divergence by coef_1 (importance sampling
-                ratio) for bias-corrected KL estimation (DeepSeek-V3.2). Default False.
+            use_bias_correction_kl (bool): If True, multiply the per-token KL by the per-token importance sampling
+                ratio exp(logp - old_logp) at any importance_sampling_level (DeepSeek-V3.2). Default False.
             vespo_k_pos, vespo_lambda_pos, vespo_k_neg, vespo_lambda_neg (float): VESPO gamma weighting
                 hyperparameters (k for shape, lambda for rate; ``_pos`` for non-negative
                 advantages, ``_neg`` for negative). Only used when ``loss_type='vespo'``.

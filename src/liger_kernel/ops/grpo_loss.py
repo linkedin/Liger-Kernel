@@ -236,7 +236,7 @@ def _grpo_loss_fwd_kernel_seq(
     COMPLETION_MASK,
     ADVANTAGES,
     COEF_1,  # Pre-computed sequence-level importance weight, post delta-clamp (B,)
-    COEF_1_RAW,  # Pre-computed sequence-level importance weight, pre delta-clamp (B,)
+    OLD_LOGP,  # (B, L) or None
     COEF_2,  # Pre-computed clipped coef (B,)
     IS_CLIPPED_SEQ,  # Pre-computed clipping indicator (B,)
     VLLM_IS_RATIO,  # vLLM importance sampling ratio (B, L) or (B, 1) or None
@@ -259,7 +259,6 @@ def _grpo_loss_fwd_kernel_seq(
 
     ADVANTAGES += off_b
     COEF_1 += off_b
-    COEF_1_RAW += off_b
     COEF_2 += off_b
     IS_CLIPPED_SEQ += off_b
     LOSS += off_b * L + off_l
@@ -289,10 +288,13 @@ def _grpo_loss_fwd_kernel_seq(
         ref_logp = tl.load(REF_LOGP).to(tl.float32)
         kl = exp_excess(ref_logp - logp)
         if USE_BIAS_CORRECTION_KL:
-            # Importance-sampling-corrected KL (DeepSeek-V3.2): kl *= coef_1.
-            # Use the pre-clamp sequence-level coef_1 to match TRL — the same coef_1
-            # that was passed to ``per_token_kl * coef_1`` upstream of the delta clamp.
-            kl = kl * tl.load(COEF_1_RAW).to(tl.float32)
+            # Importance-sampling-corrected KL (DeepSeek-V3.2): TRL weights the per-token KL
+            # by the per-token ratio, also at sequence level.
+            if OLD_LOGP is None:
+                old_logp = logp
+            else:
+                old_logp = tl.load(OLD_LOGP + off_b * L + off_l).to(tl.float32)
+            kl = kl * tl.exp(logp - old_logp)
         per_token_loss += BETA * kl
         tl.store(KL, kl)
 
@@ -305,7 +307,6 @@ def _grpo_loss_fwd_kernel_seq(
 def _grpo_loss_bwd_kernel_seq(
     DLOSS,
     DLOSS_SUM,
-    DKL_SUM,
     DLOGITS,
     LOGITS,
     OLD_LOGP,
@@ -381,9 +382,13 @@ def _grpo_loss_bwd_kernel_seq(
         REF_LOGP += off_b * L + off_l
         ref_logp = tl.load(REF_LOGP).to(tl.float32)
         if USE_BIAS_CORRECTION_KL:
-            # The shared ratio contributes every token's upstream-weighted KL.
-            dkl_sum = tl.load(DKL_SUM + off_b).to(tl.float32)
-            dlogp += BETA * (coef_1 * -expm1(ref_logp - logp) * dloss + dkl_sum / seq_len)
+            # The KL weight is the per-token ratio w = exp(logp - old_logp), not detached:
+            # d(kl * w)/d(logp) = w * (logp - ref_logp), same as the token-level kernel.
+            if OLD_LOGP is None:
+                old_logp = logp
+            else:
+                old_logp = tl.load(OLD_LOGP + off_b * L + off_l).to(tl.float32)
+            dlogp += BETA * tl.exp(logp - old_logp) * (logp - ref_logp) * dloss
         else:
             dlogp += BETA * -expm1(ref_logp - logp) * dloss
 
@@ -651,6 +656,8 @@ class GrpoLossFunction(torch.autograd.Function):
 
         B, L_ADD_1, N = logits.shape
         L = L_ADD_1 - 1
+        if old_logp is not None and old_logp.shape != (B, L):
+            raise ValueError(f"old_logp must have shape ({B}, {L}), got {tuple(old_logp.shape)}")
 
         if advantages.ndim != 1 or advantages.shape[0] != B:
             raise ValueError("advantages must have shape (B,)")
@@ -728,7 +735,7 @@ class GrpoLossFunction(torch.autograd.Function):
                 completion_mask,
                 advantages,
                 coef_1_for_loss.contiguous(),
-                coef_1.contiguous(),  # COEF_1_RAW: pre delta-clamp, for bias-corrected KL
+                old_logp,
                 coef_2.contiguous(),
                 is_clipped_seq.contiguous(),
                 vllm_is_ratio_ptr,
@@ -755,7 +762,6 @@ class GrpoLossFunction(torch.autograd.Function):
                 coef_1,
                 seq_lens,
                 vllm_is_ratio_ptr,
-                kl if use_bias_correction_kl else None,
             )
         else:
             # Token-level: use optimized Triton kernel with LOSS_TYPE branching
@@ -876,7 +882,6 @@ class GrpoLossFunction(torch.autograd.Function):
                 coef_1,
                 seq_lens,
                 vllm_is_ratio,
-                kl,
             ) = saved_tensors
             phi_seq = None
         else:
@@ -923,7 +928,6 @@ class GrpoLossFunction(torch.autograd.Function):
         if importance_sampling_level == "sequence":
             # Mask before sequence reductions: zero-valued padding outputs can have nonzero upstream gradients.
             dloss = dloss * mask
-            dkl_sum = (dloss * kl).sum(-1).contiguous() if beta != 0.0 and use_bias_correction_kl else None
             if vllm_is_ratio is None:
                 dloss_sum = dloss.sum(-1).contiguous()
             else:
@@ -936,7 +940,6 @@ class GrpoLossFunction(torch.autograd.Function):
             _grpo_loss_bwd_kernel_seq[(B, L)](
                 dloss,
                 dloss_sum,
-                dkl_sum,
                 dlogits,
                 logits,
                 old_logp,
