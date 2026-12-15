@@ -8,8 +8,7 @@ import triton.language as tl
 from packaging.version import Version
 
 from liger_kernel.backends import dispatch
-from liger_kernel.ops._fp32_mm import compiled_mm_fp32
-from liger_kernel.ops.utils import _is_compiling
+from liger_kernel.ops.utils import accumulate_mm_fp32
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
@@ -266,24 +265,7 @@ def fused_linear_kl_div_forward(
                 and grad_weight.dtype == torch.float32
                 and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
             ):
-                # FP32 accumulator (accum_dtype=torch.float32). Unlike torch.mm,
-                # torch.addmm's out_dtype path does not participate in autocast operand
-                # casting, so the accumulator can stay fp32 while grad_logits is the
-                # autocast dtype. addmm requires mat1 and mat2 to share a dtype, so align
-                # input_chunk before accumulating.
-                chunk_input = input_chunk
-                if chunk_input.dtype != grad_logits_t.dtype:
-                    chunk_input = chunk_input.to(grad_logits_t.dtype)
-                if _is_compiling():
-                    grad_weight += compiled_mm_fp32(grad_logits_t, chunk_input)
-                else:
-                    torch.addmm(
-                        grad_weight,
-                        grad_logits_t,
-                        chunk_input,
-                        out_dtype=torch.float32,
-                        out=grad_weight,
-                    )
+                accumulate_mm_fp32(grad_weight, grad_logits_t, input_chunk)
             elif (
                 grad_weight.device.type == "cuda"
                 and torch.cuda.get_device_capability(grad_weight.device)[0] >= 8
