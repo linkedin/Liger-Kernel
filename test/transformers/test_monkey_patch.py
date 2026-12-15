@@ -42,6 +42,7 @@ from liger_kernel.transformers.model.smollm3 import lce_forward as smolllm3_lce_
 from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+from liger_kernel.utils import infer_device
 
 # We only support transformers >= 5.0.0
 transformer_version = version.parse(transformers.__version__)
@@ -3055,6 +3056,49 @@ def _get_tiny_qwen2_5_omni_thinker_config():
             "output_dim": 32,
         },
     )
+
+
+@pytest.mark.skipif(transformer_version < version.parse("5.24.0"), reason="Requires the Thinker cache API")
+@pytest.mark.skipif(infer_device() == "cpu", reason="Requires an accelerator")
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "image_audio"])
+def test_qwen2_5_omni_thinker_fused_backward(multimodal, monkeypatch):
+    from transformers.models.qwen2_5_omni import modeling_qwen2_5_omni as modeling
+
+    device = infer_device()
+    config = _get_tiny_qwen2_5_omni_thinker_config()
+    config.image_token_id, config.audio_token_id = 901, 902
+    model = modeling.Qwen2_5OmniThinkerForConditionalGeneration._from_config(config).to(device).eval()
+    ids = torch.arange(1, 9, device=device).unsqueeze(0)
+    inputs = dict(input_ids=ids, position_ids=torch.arange(8, device=device)[None], use_cache=False)
+    params = [model.lm_head.weight, model.model.language_model.layers[0].self_attn.q_proj.weight]
+    if multimodal:
+        # A single merged image patch and eight mel frames yielding two audio tokens.
+        ids[0, 1] = config.image_token_id
+        ids[0, 3:5] = config.audio_token_id
+        vision = config.vision_config
+        side = vision.spatial_merge_size
+        width = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        inputs.update(
+            pixel_values=torch.randn(side**2, width, device=device),
+            image_grid_thw=torch.tensor([[1, side, side]], device=device),
+            input_features=torch.randn(1, config.audio_config.num_mel_bins, 8, device=device),
+            feature_attention_mask=torch.ones(1, 8, device=device, dtype=torch.long),
+        )
+        params.extend([model.model.visual.patch_embed.proj.weight, model.model.audio_tower.conv1.weight])
+    inputs["labels"] = ids.clone()
+    reference = model(**inputs)
+    expected = torch.autograd.grad(reference.loss, params)
+    # Restore shared symbols after the instance patch, including the RoPE lookup used by live models.
+    for name in ("apply_rotary_pos_emb", "Qwen2_5OmniRMSNorm", "Qwen2MLP"):
+        monkeypatch.setattr(modeling, name, getattr(modeling, name))
+    _apply_liger_kernel_to_instance(model=model)
+    assert modeling.apply_rotary_pos_emb is monkey_patch.liger_rotary_pos_emb
+    actual = model(**inputs, skip_logits=True)
+    assert actual.logits is None
+    torch.testing.assert_close(actual.loss, reference.loss, atol=1e-4, rtol=1e-4)
+    for got, ref in zip(torch.autograd.grad(actual.loss, params), expected):
+        assert torch.isfinite(got).all()
+        torch.testing.assert_close(got, ref, atol=2e-4, rtol=2e-3)
 
 
 def _assert_qwen2_5_omni_thinker_patch_state(thinker, patched):

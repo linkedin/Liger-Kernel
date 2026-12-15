@@ -2094,11 +2094,9 @@ def apply_liger_kernel_to_qwen2_5_omni(
     """
     Apply Liger kernels to replace original implementation in HuggingFace Qwen2.5-Omni models.
 
-    Only the Thinker (text LM, vision encoder, audio encoder) is a training target. Fused linear cross entropy is
-    applied to `Qwen2_5OmniThinkerForConditionalGeneration` only; the Talker and Token2Wav are not patched at the
-    instance level. At the class level, RMSNorm, SwiGLU and RoPE are module-level symbols shared with the Talker,
-    and RoPE is also shared with the Token2Wav DiT. This is safe on transformers >= 5.24.0 because the DiT reorders
-    q/k into the standard layout before calling the shared function.
+    FLCE and direct instance rebinding target the Thinker. The module-level RoPE swap also affects
+    already constructed Talker and Token2Wav DiTAttention instances because their forwards look up
+    apply_rotary_pos_emb at runtime. RMSNorm and SwiGLU class replacements affect future instances.
 
     Requires transformers >= 5.24.0 (the Thinker layout whose forward takes `cache` and returns
     `MultimodalCausalLMOutputWithPast`). On older versions a warning is logged and nothing is patched.
@@ -2175,7 +2173,7 @@ def apply_liger_kernel_to_qwen2_5_omni(
             vision_model = None
             audio_model = None
         else:
-            # Note: Currently there's no support for patching the Talker or Token2Wav modules.
+            # Bind instance methods on the Thinker only. RoPE is shared at module scope.
             raise TypeError(
                 "Unsupported Qwen2.5-Omni model type. `model` must be `Qwen2_5OmniForConditionalGeneration`, "
                 "`Qwen2_5OmniThinkerForConditionalGeneration`, `Qwen2_5OmniThinkerModel` or "
