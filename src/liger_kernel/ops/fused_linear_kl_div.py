@@ -66,6 +66,10 @@ def _kl_div_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
 ):
+    # Keep loop accumulators in fp32 when Inductor supplies fp64 scalars (see #1794).
+    temperature = tl.cast(temperature, tl.float32)
+    eps = tl.cast(eps, tl.float32)
+    scale = tl.cast(scale, tl.float32)
     pid = tl.program_id(0).to(tl.int64)
     X_ptr += pid * X_stride
     Q_ptr += pid * Q_stride
