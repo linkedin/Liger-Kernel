@@ -9,6 +9,7 @@ from packaging.version import Version
 import liger_kernel.functional  # noqa: F401
 
 from liger_kernel.backends import dispatch
+from liger_kernel.ops._fp32_mm import compiled_mm_fp32
 from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
 from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import amp_custom_bwd
@@ -340,8 +341,7 @@ def fused_linear_cross_entropy_forward(
                 if input_chunk.dtype != grad_logits_t.dtype:
                     input_chunk = input_chunk.to(grad_logits_t.dtype)
                 if _is_compiling():
-                    # Inductor can't lower addmm.dtype_out (#1327); mm.dtype keeps fp32 accumulation.
-                    grad_weight += torch.mm(grad_logits_t, input_chunk, out_dtype=torch.float32)
+                    grad_weight += compiled_mm_fp32(grad_logits_t, input_chunk)
                 else:
                     torch.addmm(
                         grad_weight,

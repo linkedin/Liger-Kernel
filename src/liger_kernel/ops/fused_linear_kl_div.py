@@ -8,6 +8,7 @@ import triton.language as tl
 from packaging.version import Version
 
 from liger_kernel.backends import dispatch
+from liger_kernel.ops._fp32_mm import compiled_mm_fp32
 from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
@@ -270,8 +271,7 @@ def fused_linear_kl_div_forward(
                 if chunk_input.dtype != grad_logits_t.dtype:
                     chunk_input = chunk_input.to(grad_logits_t.dtype)
                 if _is_compiling():
-                    # Inductor can't lower addmm.dtype_out (#1327); mm.dtype keeps fp32 accumulation.
-                    grad_weight += torch.mm(grad_logits_t, chunk_input, out_dtype=torch.float32)
+                    grad_weight += compiled_mm_fp32(grad_logits_t, chunk_input)
                 else:
                     torch.addmm(
                         grad_weight,

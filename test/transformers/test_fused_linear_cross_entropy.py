@@ -1188,3 +1188,16 @@ def test_compile_distillation_fp32_accum(loss_type):
         actual = run(torch.compile(step))
     for got, ref in zip(actual, expected):
         torch.testing.assert_close(got, ref, atol=1e-5, rtol=2e-2)
+
+
+@pytest.mark.skipif(not _ADDMM_SUPPORTS_OUT_DTYPE, reason="Requires torch >= 2.8")
+def test_compiled_mm_fp32_fullgraph():
+    from liger_kernel.ops._fp32_mm import compiled_mm_fp32
+
+    device_type = "cuda" if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8 else "cpu"
+    # 257 rounds to 256 in bf16. A cast after mm or an autocast back to bf16 loses the unit.
+    left = torch.ones(16, 257, device=device_type, dtype=torch.bfloat16)
+    right = torch.ones(32, 257, device=device_type, dtype=torch.bfloat16)
+    with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+        actual = torch.compile(compiled_mm_fp32, fullgraph=True)(left, right.t())
+    torch.testing.assert_close(actual, torch.full((16, 32), 257.0, device=device_type), atol=0, rtol=0)

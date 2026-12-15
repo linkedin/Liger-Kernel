@@ -13,6 +13,8 @@ import torch.distributed as dist
 from packaging.version import InvalidVersion
 from packaging.version import Version
 
+from liger_kernel.ops._fp32_mm import compiled_mm_fp32
+
 # The fallback formulas and 512-token chunking are adapted from Verl's
 # Apache-2.0 FusedLinearForPPOFunction:
 # https://github.com/verl-project/verl/blob/main/verl/utils/experimental/torch_functional.py
@@ -44,8 +46,7 @@ def _accumulate_fp32_grad_weight(grad_weight, grad_logits, hidden_states):
             if hidden_states.dtype != grad_logits.dtype:
                 hidden_states = hidden_states.to(grad_logits.dtype)
             if torch.compiler.is_compiling():
-                # Inductor can't lower addmm.dtype_out (#1327); mm.dtype keeps fp32 accumulation.
-                grad_weight += torch.mm(grad_logits.t(), hidden_states, out_dtype=torch.float32)
+                grad_weight += compiled_mm_fp32(grad_logits.t(), hidden_states)
             else:
                 torch.addmm(grad_weight, grad_logits.t(), hidden_states, out_dtype=torch.float32, out=grad_weight)
         else:
