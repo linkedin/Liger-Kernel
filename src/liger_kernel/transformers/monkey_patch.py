@@ -3697,6 +3697,12 @@ def apply_liger_kernel_to_deepseek_v3(
                 _patch_rms_norm_module(decoder_layer.self_attn.kv_a_layernorm)
 
 
+class _LigerDeepseekV4RMSNorm(LigerRMSNorm):
+    def __init__(self, hidden_size, eps=1e-6):
+        # V4 multiplies by the fp32 weight before casting back, with no unit offset.
+        super().__init__(hidden_size, eps=eps, casting_mode="gemma", offset=0.0, in_place=False)
+
+
 def apply_liger_kernel_to_deepseek_v4(
     rope: bool = False,
     cross_entropy: bool = False,
@@ -3743,7 +3749,7 @@ def apply_liger_kernel_to_deepseek_v4(
         )
 
     if rms_norm:
-        modeling_deepseek_v4.DeepseekV4RMSNorm = LigerRMSNorm
+        modeling_deepseek_v4.DeepseekV4RMSNorm = _LigerDeepseekV4RMSNorm
 
     if cross_entropy:
         from transformers.loss.loss_utils import nn
@@ -3766,11 +3772,17 @@ def apply_liger_kernel_to_deepseek_v4(
         base_model: DeepseekV4Model = getattr(model, model.base_model_prefix, model)
 
         if rms_norm:
-            _patch_rms_norm_module(base_model.norm)
-        for decoder_layer in base_model.layers:
-            if rms_norm:
-                _patch_rms_norm_module(decoder_layer.input_layernorm)
-                _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+            _patch_rms_norm_module(base_model.norm, casting_mode="gemma", in_place=False)
+            for layer in base_model.layers:
+                attn = layer.self_attn
+                norms = [layer.input_layernorm, layer.post_attention_layernorm, attn.q_a_norm, attn.kv_norm]
+                compressor = getattr(attn, "compressor", None)
+                if compressor is not None:
+                    norms.append(compressor.kv_norm)
+                    if getattr(compressor, "indexer", None) is not None:
+                        norms.append(compressor.indexer.kv_norm)
+                for norm in norms:
+                    _patch_rms_norm_module(norm, casting_mode="gemma", in_place=False)
 
 
 def apply_liger_kernel_to_exaone4(

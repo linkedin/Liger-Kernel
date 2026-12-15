@@ -42,6 +42,7 @@ from liger_kernel.transformers.model.smollm3 import lce_forward as smolllm3_lce_
 from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+from liger_kernel.utils import infer_device
 
 # We only support transformers >= 5.0.0
 transformer_version = version.parse(transformers.__version__)
@@ -2129,6 +2130,23 @@ def test_apply_liger_kernel_to_instance_for_deepseek_v4():
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
+        layers = dummy_model_instance.model.layers
+        norms = [dummy_model_instance.model.norm]
+        for layer in layers:
+            norms.extend([layer.self_attn.q_a_norm, layer.self_attn.kv_norm])
+            assert not isinstance(layer.self_attn.q_b_norm, LigerRMSNorm)
+        norms.extend(
+            [
+                layers[0].self_attn.compressor.kv_norm,
+                layers[1].self_attn.compressor.kv_norm,
+                layers[1].self_attn.compressor.indexer.kv_norm,
+            ]
+        )
+        for norm in norms:
+            assert norm.forward.__func__ is LigerRMSNorm.forward
+            assert norm.casting_mode == "gemma" and norm.offset == 0.0
+            assert norm.in_place is False
+
         try:
             print(dummy_model_instance)
         except Exception as e:
@@ -3466,7 +3484,7 @@ def test_apply_liger_kernel_to_instance_for_phi3():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Liger RMSNorm requires an accelerator")
+@pytest.mark.skipif(infer_device() == "cpu", reason="Liger RMSNorm requires an accelerator")
 @pytest.mark.parametrize(
     "model_type",
     [
@@ -3485,7 +3503,8 @@ def test_olmo_instance_qk_norm_parity(model_type):
         num_hidden_layers=1,
         rms_norm_eps=1e-5,
     )
-    model = AutoModelForCausalLM.from_config(config).cuda()
+    device = infer_device()
+    model = AutoModelForCausalLM.from_config(config).to(device)
     attention = model.model.layers[0].self_attn
 
     def run(norm, x, grad):
@@ -3494,7 +3513,7 @@ def test_olmo_instance_qk_norm_parity(model_type):
         return y.detach(), *torch.autograd.grad(y, (x, norm.weight), grad.clone())
 
     norms = [attention.q_norm, attention.k_norm]
-    inputs = [torch.randn(2, 8, norm.weight.numel(), device="cuda") for norm in norms]
+    inputs = [torch.randn(2, 8, norm.weight.numel(), device=device) for norm in norms]
     grads = [torch.randn_like(x) for x in inputs]
     expected = [run(*args) for args in zip(norms, inputs, grads)]
     with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
