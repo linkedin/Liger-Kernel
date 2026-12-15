@@ -261,32 +261,10 @@ def _is_leading_group(X, shape):
     return shape[-1] == X.shape[-1] and lead == list(X.shape[: len(lead)])
 
 
-def _expand_modulation(X, m):
-    """Materialize ``m`` at X's shape, with PyTorch broadcasting if possible, else contiguous row grouping."""
-    if _is_torch_broadcastable(X, m.shape):
-        return m.expand(X.shape).contiguous()
-    dim = X.shape[-1]
-    assert m.numel() % dim == 0, "Modulation element count must be a multiple of the hidden size."
-    rows = m.numel() // dim
-    n_rows = X.numel() // dim
-    assert rows > 0 and n_rows % rows == 0, "Modulation rows must divide hidden state rows for broadcasting."
-    return m.reshape(rows, 1, dim).expand(rows, n_rows // rows, dim).reshape(X.shape).contiguous()
-
-
-def _reduce_modulation_grad(X, grad, shape, dtype):
-    if _is_torch_broadcastable(X, shape):
-        grad = grad.float().sum_to_size(shape)
-    else:
-        dim = X.shape[-1]
-        rows = math.prod(shape) // dim
-        grad = grad.float().reshape(rows, -1, dim).sum(dim=1).reshape(shape)
-    return grad.to(dtype)
-
-
 def _expand_modulation_if_needed(X, scale, shift):
     """Expand scale and shift to X's shape when row grouping cannot represent their broadcasts.
 
-    Returns (scale, shift, expanded). For an empty X nothing is expanded, but expanded is still True.
+    Returns (scale, shift, expanded). Both partners must broadcast right-aligned, even for empty inputs.
     """
     # Two leading groups can share the kernel's row stride only if their row counts agree.
     different_sizes = shift is not None and scale.numel() != shift.numel()
@@ -295,21 +273,15 @@ def _expand_modulation_if_needed(X, scale, shift):
         for m in (scale, shift)
     ):
         return scale, shift, False
-    dim = X.shape[-1]
-    if shift is not None:
-        # The partner must broadcast like PyTorch, be a single row, or have the other modulation's element count.
-        for m, other in ((scale, shift), (shift, scale)):
-            assert (
-                _is_torch_broadcastable(X, m.shape)
-                or (m.numel() == dim and m.shape[-1] == dim)
-                or (m.numel() == other.numel() and m.numel() % dim == 0)
-            ), (
-                "Scale and shift shapes are incompatible: the non-broadcast one must have a single row or match the other."
-            )
-    if X.numel() == 0:
-        return scale, shift, True
-    shift = _expand_modulation(X, shift) if shift is not None else None
-    return _expand_modulation(X, scale), shift, True
+
+    def expand(m):
+        try:
+            view = m.expand(X.shape)
+        except RuntimeError as exc:
+            raise ValueError(f"Cannot broadcast modulation {tuple(m.shape)} to input {tuple(X.shape)}") from exc
+        return view.contiguous()
+
+    return expand(scale), expand(shift) if shift is not None else None, True
 
 
 def modulated_rms_norm_forward(X, W, scale, shift, eps, offset, casting_mode):
@@ -507,7 +479,7 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
     - shape ``(N, H)`` (or matching X): per-token modulation, no atomic accumulation needed.
     A same-rank ``scale`` / ``shift`` that PyTorch can broadcast to X (each dim 1 or equal to X's, e.g. ``(1, T, H)``
     or ``(B, T, 1)`` for X ``(B, T, H)``) follows PyTorch broadcasting, and the other modulation is expanded too and
-    must be PyTorch-broadcastable to X, have a single row (``(H,)``), or have as many elements as the first one and a multiple of H elements.
+    must broadcast to X using PyTorch right-aligned dimensions.
     Any other modulation is grouped by rows: ``scale.numel() // H`` must divide N, and ``shift`` (if provided) must
     have the same number of elements as ``scale``.
     """
@@ -595,8 +567,8 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
 
         if ctx.expanded:
             scale_meta, shift_meta = ctx.modulation_meta
-            dScale = _reduce_modulation_grad(X, dScale, *scale_meta)
+            dScale = dScale.sum_to_size(scale_meta[0]).to(scale_meta[1])
             if dShift is not None:
-                dShift = _reduce_modulation_grad(X, dShift, *shift_meta)
+                dShift = dShift.sum_to_size(shift_meta[0]).to(shift_meta[1])
 
         return dX, dW, dScale, dShift, None, None, None, None

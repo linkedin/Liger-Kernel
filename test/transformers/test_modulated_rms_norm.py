@@ -440,32 +440,31 @@ def test_empty_batch_with_same_rank_scale(scale_shape, shift_shape):
         assert shift.grad.shape == shift.shape
 
 
-@pytest.mark.parametrize("batch, seq, hidden", [(2, 4, 16), (4, 4, 16), (8, 8, 64)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("swap", [False, True])
-def test_broadcast_partner_with_row_grouped_pair_matches_reference(batch, seq, hidden, swap):
-    # The row-grouped partner keeps its old meaning: row r of x uses modulation row r // (n_rows // rows).
-    # batch == seq makes the grouped expansion a stride-0 view unless it is copied.
-    x = torch.randn(batch, seq, hidden, device=device, dtype=torch.float32)
-    scale = torch.randn(1, seq, hidden, device=device) * 0.1
-    shift = torch.randn(seq * hidden, device=device) * 0.1
+@pytest.mark.parametrize("batch", [2, 4])
+def test_right_aligned_broadcast_partner(batch, swap, dtype):
+    x = torch.randn(batch, 4, 16, device=device)
+    scale = torch.randn(1, 4, 16, device=device, dtype=dtype)
+    shift = torch.randn(4, 16, device=device, dtype=dtype)
     if swap:
         scale, shift = shift, scale
-
-    def full(m):
-        if m.dim() == 1:
-            return m.reshape(seq, 1, hidden).expand(seq, batch, hidden).reshape(batch, seq, hidden)
-        return m.expand(batch, seq, hidden)
-
-    ref = ModulatedRMSNormReference(hidden_size=hidden).to(device)
-    ref_out = ref(x, full(scale), full(shift))
-    out = liger_modulated_rms_norm(x, ref.weight.detach().clone(), scale, shift, in_place=False)
-    assert torch.isfinite(out).all()
-    assert_verbose_allclose(ref_out, out, atol=1e-4, rtol=1e-6)
+    scale.requires_grad_()
+    shift.requires_grad_()
+    expected = torch.nn.functional.rms_norm(x, (16,), eps=1e-6) * (1 + scale.float()) + shift.float()
+    actual = liger_modulated_rms_norm(x, None, scale, shift, eps=1e-6, in_place=False)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    grad = torch.randn_like(x)
+    reference = torch.autograd.grad(expected, (scale, shift), grad)
+    grads = torch.autograd.grad(actual, (scale, shift), grad)
+    torch.testing.assert_close(grads, reference, atol=1e-4, rtol=1e-2)
 
 
 @pytest.mark.parametrize(
     "scale_shape, shift_shape",
     [
+        ((1, 4, 16), (64,)),
+        ((64,), (1, 4, 16)),
         ((1, 2, 16), (1, 4, 16)),
         ((2, 2, 16), (1, 4, 1)),
         ((1, 4, 16), (8, 16)),
@@ -476,7 +475,7 @@ def test_incompatible_scale_shift_pair_raises(scale_shape, shift_shape):
     x = torch.randn(2, 4, 16, device=device)
     scale = torch.randn(*scale_shape, device=device)
     shift = torch.randn(*shift_shape, device=device)
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="Cannot broadcast modulation"):
         liger_modulated_rms_norm(x, None, scale, shift)
 
 
@@ -484,7 +483,7 @@ def test_incompatible_scale_shift_pair_raises_for_empty_x():
     x = torch.randn(0, 4, 16, device=device)
     scale = torch.randn(1, 4, 1, device=device)
     shift = torch.randn(4, device=device)
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="Cannot broadcast modulation"):
         liger_modulated_rms_norm(x, None, scale, shift)
 
 
