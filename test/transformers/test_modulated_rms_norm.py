@@ -440,7 +440,17 @@ def test_empty_batch_with_same_rank_scale(scale_shape, shift_shape):
         assert shift.grad.shape == shift.shape
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float16,
+        pytest.param(
+            torch.bfloat16,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
 @pytest.mark.parametrize("swap", [False, True])
 @pytest.mark.parametrize("batch", [2, 4])
 def test_right_aligned_broadcast_partner(batch, swap, dtype):
@@ -451,9 +461,21 @@ def test_right_aligned_broadcast_partner(batch, swap, dtype):
         scale, shift = shift, scale
     scale.requires_grad_()
     shift.requires_grad_()
-    expected = torch.nn.functional.rms_norm(x, (16,), eps=1e-6) * (1 + scale.float()) + shift.float()
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+    expected = normed * (1 + scale.float()) + shift.float()
     actual = liger_modulated_rms_norm(x, None, scale, shift, eps=1e-6, in_place=False)
-    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    # The reference is fp32, so half-precision modulation dominates the error budget.
+    tol = {torch.float32: 1e-5, torch.float16: 5e-3, torch.bfloat16: 3e-2}[dtype]
+    torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+    dense = liger_modulated_rms_norm(
+        x,
+        None,
+        scale.detach().expand(x.shape).contiguous(),
+        shift.detach().expand(x.shape).contiguous(),
+        eps=1e-6,
+        in_place=False,
+    )
+    torch.testing.assert_close(actual, dense, atol=1e-6, rtol=1e-6)
     grad = torch.randn_like(x)
     reference = torch.autograd.grad(expected, (scale, shift), grad)
     grads = torch.autograd.grad(actual, (scale, shift), grad)
