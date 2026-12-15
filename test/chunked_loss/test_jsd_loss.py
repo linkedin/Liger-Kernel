@@ -11,6 +11,7 @@ from liger_kernel.utils import infer_device
 from test.utils import HFDistillationLoss
 from test.utils import assert_jsd_edge_cases
 from test.utils import assert_verbose_allclose
+from test.utils import reference_jsd
 from test.utils import set_seed
 
 device = infer_device()
@@ -495,3 +496,29 @@ def test_student_near_teacher_and_dominant_token():
         )
 
     assert_jsd_edge_cases(jsd, device)
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
+def test_teacher_probability_underflows_where_student_has_mass(beta):
+    # The teacher's top token is 120 logits above the rest, so in fp32 its probability of every other token is 0, while
+    # the student still puts most of its mass on those tokens. Loss and gradient must match the fp64 reference.
+    set_seed()
+    N, V = 4, 32
+    student = torch.randn(N, V, device=device)
+    teacher = torch.randn(N, V, device=device)
+    teacher_top = (student.argmax(-1) + 1) % V
+    teacher[torch.arange(N), teacher_top] += 120.0
+    weight = torch.eye(V, device=device)
+    labels = torch.zeros(N, dtype=torch.long, device=device)
+
+    _input = student.clone().requires_grad_(True)
+    loss = LigerFusedLinearJSDFunction.apply(
+        _input, weight, teacher, weight, labels, None, None, 0.0, 1.0, beta, -100, 1.0, False
+    )
+    loss.backward()
+    _ref = student.double().requires_grad_(True)
+    ref = reference_jsd(_ref, teacher.double(), beta)
+    ref.backward()
+
+    assert_verbose_allclose(loss.double(), ref, atol=1e-5, rtol=1e-5)
+    assert_verbose_allclose(_input.grad.double(), _ref.grad, atol=1e-6, rtol=1e-4)

@@ -54,9 +54,15 @@ def _jsd_and_grad(student_logits, teacher_logits, beta):
     gap = _logit_gap(zs, zt, s_max, t_max)
     mean_gap = (p * gap).sum(-1, keepdim=True)
     d = gap - mean_gap
-    near = ((d.abs() <= 0.5) | (p == 0)).all(-1, keepdim=True)
+    # The near sum only covers tokens with p > 0, so it gives forward_kl + log(1 - q_missing), where q_missing is the
+    # student mass on tokens whose teacher probability underflowed to 0. Take that term out, and use the near form only
+    # while q_missing is small: a student that puts real mass where the teacher has none is far from it anyway.
+    q_missing = torch.where(p == 0, q, 0.0).sum(-1, keepdim=True)
+    near = ((d.abs() <= 0.5) | (p == 0)).all(-1, keepdim=True) & (q_missing <= 0.5)
     forward_kl = torch.where(
-        near, torch.log1p((p * torch.expm1(d.clamp(max=0.5))).sum(-1, keepdim=True)), s_log_z - t_log_z - mean_gap
+        near,
+        torch.log1p((p * torch.expm1(d.clamp(max=0.5))).sum(-1, keepdim=True)) - torch.log1p(-q_missing),
+        s_log_z - t_log_z - mean_gap,
     )
     log_q_p = d - forward_kl
 
