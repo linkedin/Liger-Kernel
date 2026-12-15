@@ -5,6 +5,9 @@ feature flag block assigns must exist in the installed modeling module, except t
 version alternatives listed below. The test body parses `monkey_patch.py` and the modeling files
 with `ast` only and runs on CPU, but the test session itself still imports torch and transformers
 through `test/conftest.py` and `test/utils.py`.
+
+Only direct module assignments are checked. This does not detect names bound at class-definition
+time, writes through setattr, or changes made inside _patch_* helpers.
 """
 
 import ast
@@ -24,13 +27,7 @@ MODULE_BINDINGS = {"nn"}
 
 # Per modeling package, names that `monkey_patch.py` assigns for different transformers versions:
 # at least one of them must exist. Every other assigned name must exist.
-MIN_PATCH_VERSION = {
-    "qwen2_5_omni": "5.24.0",
-    "cohere": "5.24.0",
-    "cohere2": "5.24.0",
-}
 VERSION_ALTERNATIVES = {
-    "glm4_moe": {"Glm4MoeNaiveMoe", "Glm4MoeExperts"},  # renamed in 5.13
     "qwen2_vl": {"Qwen2RMSNorm", "Qwen2VLRMSNorm"},  # Qwen2RMSNorm until 5.1, Qwen2VLRMSNorm from 5.2
     "qwen2_5_vl": {"Qwen2RMSNorm", "Qwen2_5_VLRMSNorm"},  # Qwen2RMSNorm until 5.1, Qwen2_5_VLRMSNorm from 5.2
 }
@@ -67,9 +64,11 @@ def _flag_of(node, flags, parents):
     return None
 
 
-def _collect_patch_targets():
-    """Return {(function, flag): ((package, modeling module), {assigned names})}."""
-    tree = ast.parse((LIGER_PACKAGE / "transformers" / "monkey_patch.py").read_text())
+def _collect_patch_targets(source=None):
+    """Group assignments by function, flag and modeling module."""
+    if source is None:
+        source = (LIGER_PACKAGE / "transformers" / "monkey_patch.py").read_text()
+    tree = ast.parse(source)
     groups = {}
     for func in tree.body:
         if not (isinstance(func, ast.FunctionDef) and func.name.startswith("apply_liger_kernel_to_")):
@@ -94,11 +93,9 @@ def _collect_patch_targets():
                     and target.value.id in aliases
                     and target.attr not in MODULE_BINDINGS
                 ):
-                    key = (func.name, _flag_of(node, flags, parents) or "unconditional")
                     module = aliases[target.value.id]
-                    previous_module, names = groups.get(key, (module, set()))
-                    assert previous_module == module, f"{key} patches two modeling modules; split the group"
-                    groups[key] = (module, names | {target.attr})
+                    flag = _flag_of(node, flags, parents) or "unconditional"
+                    groups.setdefault((func.name, flag, module), set()).add(target.attr)
     return groups
 
 
@@ -121,7 +118,7 @@ def _top_level_names(source):
 
 
 def _params():
-    for (func, flag), (module, names) in sorted(_collect_patch_targets().items()):
+    for (func, flag, module), names in sorted(_collect_patch_targets().items()):
         key = f"{func}::{flag}"
         marks = []
         if key in KNOWN_MISSING_TARGETS:
@@ -133,7 +130,22 @@ def _params():
                     reason=f"{issue}: missing since transformers {first_missing}",
                 )
             )
-        yield pytest.param(module, sorted(names), id=key, marks=marks)
+        yield pytest.param(module, sorted(names), id=f"{key}::{module[1]}", marks=marks)
+
+
+def test_one_flag_can_patch_multiple_modules():
+    source = """
+def apply_liger_kernel_to_pair(norm=True):
+    from transformers.models.a import modeling_a
+    from transformers.models.b import modeling_b as other
+    if norm:
+        modeling_a.NormA = replacement
+        other.NormB = replacement
+"""
+    assert _collect_patch_targets(source) == {
+        ("apply_liger_kernel_to_pair", "norm", ("a", "modeling_a")): {"NormA"},
+        ("apply_liger_kernel_to_pair", "norm", ("b", "modeling_b")): {"NormB"},
+    }
 
 
 def test_patch_targets_are_collected():
@@ -145,8 +157,6 @@ def test_patch_targets_are_collected():
 def test_patched_name_exists_in_transformers(module, names):
     package, modeling = module
     current = Version(installed_version("transformers"))
-    if package in MIN_PATCH_VERSION and current < Version(MIN_PATCH_VERSION[package]):
-        pytest.skip(f"{package} patch requires transformers >= {MIN_PATCH_VERSION[package]}")
     spec = importlib.util.find_spec("transformers")
     source_file = Path(spec.submodule_search_locations[0]) / "models" / package / f"{modeling}.py"
     if not source_file.exists():
