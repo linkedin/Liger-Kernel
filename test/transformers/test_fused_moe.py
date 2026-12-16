@@ -208,3 +208,69 @@ def test_K_equals_E():
     out = LigerFusedMoEFunction.apply(x, gate_up_proj, down_proj, top_k_index, top_k_weights)
     ref = _reference_moe_forward(x, gate_up_proj, down_proj, top_k_index, top_k_weights)
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-4)
+
+
+def test_router_grad_fp16_loss_scaled_no_overflow():
+    """FP16 activations with FP32 router weights must not overflow dS past FP16 max."""
+    torch.manual_seed(0)
+    T, E, H, intermediate_dim, K = 16, 4, 256, 4096, 2
+    x = torch.randn(T, H, dtype=torch.float16, device=device)
+    gate_up_proj = torch.randn(E, 2 * intermediate_dim, H, dtype=torch.float16, device=device) * 0.05
+    down_proj = torch.randn(E, H, intermediate_dim, dtype=torch.float16, device=device) * 0.05
+    logits = torch.randn(T, E, device=device)
+    top_k_index = torch.topk(logits, K, dim=-1).indices.to(torch.int32)
+    top_k_weights = torch.softmax(torch.gather(logits, 1, top_k_index.long()), dim=-1).to(torch.float32)
+    dO = torch.randn(T, H, dtype=torch.float16, device=device) * 2048.0
+
+    wts_ref = top_k_weights.clone().detach().requires_grad_(True)
+    out_ref = _reference_moe_forward(x.float(), gate_up_proj.float(), down_proj.float(), top_k_index, wts_ref)
+    out_ref.backward(dO.float())
+
+    wts_fused = top_k_weights.clone().detach().requires_grad_(True)
+    out_fused = LigerFusedMoEFunction.apply(
+        x.clone().requires_grad_(True),
+        gate_up_proj.clone().requires_grad_(True),
+        down_proj.clone().requires_grad_(True),
+        top_k_index,
+        wts_fused,
+    )
+    out_fused.backward(dO)
+
+    assert wts_ref.grad.abs().max() > 65504.0
+    assert torch.isfinite(wts_fused.grad).all()
+    assert wts_fused.grad.dtype == torch.float32
+    torch.testing.assert_close(wts_fused.grad, wts_ref.grad, atol=500.0, rtol=2e-2)
+
+
+def test_router_grad_bf16_multitile_cancellation():
+    """BF16 atomic accumulation across N-tiles must accumulate in FP32 to avoid large cancellation error."""
+    T, E, H, intermediate_dim, K = 16, 2, 128, 4096, 1
+    x = torch.ones(T, H, dtype=torch.bfloat16, device=device)
+    gate_up_proj = torch.zeros(E, 2 * intermediate_dim, H, dtype=torch.bfloat16, device=device)
+    # Exact powers of two so BF16 pre-activations match the FP32 reference without quantization drift.
+    gate_up_proj[:, :intermediate_dim, :] = 2.0**-7  # gate = 128 * 2^-7 = 1.0
+    gate_up_proj[:, intermediate_dim : intermediate_dim + intermediate_dim // 2, :] = 2.0**-3  # up = +16.0
+    gate_up_proj[:, intermediate_dim + intermediate_dim // 2 :, :] = -(2.0**-3)  # up = -16.0
+    gate_up_proj[:, intermediate_dim, 0] = 1.125  # column 0 up = +17.0 (net delta = +1.0)
+    down_proj = torch.full((E, H, intermediate_dim), 2.0**-4, dtype=torch.bfloat16, device=device)
+    top_k_index = torch.zeros(T, K, dtype=torch.int32, device=device)
+    top_k_weights = torch.ones(T, K, dtype=torch.float32, device=device)
+    dO = torch.ones(T, H, dtype=torch.bfloat16, device=device)
+
+    wts_ref = top_k_weights.clone().detach().requires_grad_(True)
+    out_ref = _reference_moe_forward(x.float(), gate_up_proj.float(), down_proj.float(), top_k_index, wts_ref)
+    out_ref.backward(dO.float())
+
+    wts_fused = top_k_weights.clone().detach().requires_grad_(True)
+    out_fused = LigerFusedMoEFunction.apply(
+        x.clone().requires_grad_(True),
+        gate_up_proj.clone().requires_grad_(True),
+        down_proj.clone().requires_grad_(True),
+        top_k_index,
+        wts_fused,
+    )
+    out_fused.backward(dO)
+
+    assert torch.isfinite(wts_fused.grad).all()
+    assert wts_fused.grad.dtype == torch.float32
+    torch.testing.assert_close(wts_fused.grad, wts_ref.grad, atol=1.0, rtol=1e-2)
