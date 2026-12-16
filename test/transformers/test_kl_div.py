@@ -12,12 +12,17 @@ device = infer_device()
 
 @pytest.mark.parametrize("student_dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("target_dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("reduction", ["none", "sum", "mean", "batchmean"])
 @pytest.mark.parametrize("log_target", [False, True])
-@pytest.mark.parametrize("upstream_scale", [1.0, 2.0])
+@pytest.mark.parametrize(
+    "reduction,upstream_kind",
+    [(reduction, kind) for reduction in ("none", "sum", "mean", "batchmean") for kind in ("unit", "double")]
+    + [("sum", "negative_view"), ("batchmean", "learned")],
+)
 def test_mixed_dtype_backward_preserves_small_gradients(
-    student_dtype, target_dtype, reduction, log_target, upstream_scale
+    student_dtype, target_dtype, reduction, log_target, upstream_kind
 ):
+    if upstream_kind in ("negative_view", "learned") and device != "cuda":
+        pytest.skip("CUDA scalar backward dispatch")
     if torch.bfloat16 in (student_dtype, target_dtype) and not supports_bfloat16():
         pytest.skip("bfloat16 not supported on this GPU")
     shape = (2, 32768)
@@ -28,11 +33,12 @@ def test_mixed_dtype_backward_preserves_small_gradients(
         target = target.log()
     actual = LigerKLDIVLoss(reduction=reduction, log_target=log_target)(x, target)
     expected = KLDivLoss(reduction=reduction, log_target=log_target)(ref_x, target.double())
-    upstream = torch.full_like(actual, upstream_scale)
-    if device == "cuda" and reduction == "sum" and upstream_scale == 2.0:
+    if upstream_kind == "negative_view":
         # The imaginary part of a conjugate is a lazy negative view of positive storage.
         upstream = torch.tensor(2j, device=device).conj().imag
-    learned_scale = device == "cuda" and reduction == "batchmean" and upstream_scale == 2.0
+    else:
+        upstream = torch.full_like(actual, 1.0 if upstream_kind == "unit" else 2.0)
+    learned_scale = upstream_kind == "learned"
     upstream.requires_grad_(learned_scale)
     dx = torch.autograd.grad(actual, x, upstream, create_graph=learned_scale)[0]
     ref_dx = torch.autograd.grad(expected, ref_x, upstream.double(), create_graph=learned_scale)[0]
