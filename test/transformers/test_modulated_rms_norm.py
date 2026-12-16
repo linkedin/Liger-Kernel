@@ -44,13 +44,18 @@ class ModulatedRMSNormReference(nn.Module):
     def _broadcast_modulation(modulation, hidden_states):
         if modulation.dim() == 1:
             return modulation
-        if modulation.shape == hidden_states.shape:
+        if modulation.dim() == hidden_states.dim() and all(
+            m == 1 or m == h for m, h in zip(modulation.shape, hidden_states.shape)
+        ):
             return modulation
         if hidden_states.dim() == 3 and modulation.dim() == 2 and modulation.shape[0] == hidden_states.shape[0]:
             return modulation[:, None, :]
-        if hidden_states.dim() == 2 and modulation.dim() == 2 and hidden_states.shape[0] % modulation.shape[0] == 0:
-            rows_per_modulation = hidden_states.shape[0] // modulation.shape[0]
-            return modulation.repeat_interleave(rows_per_modulation, dim=0)
+        # Row grouping: each modulation row covers consecutive rows of the flattened hidden states.
+        hidden_size = hidden_states.shape[-1]
+        n_rows = hidden_states.numel() // hidden_size
+        if modulation.numel() % hidden_size == 0 and n_rows % (modulation.numel() // hidden_size) == 0:
+            rows = modulation.reshape(-1, hidden_size)
+            return rows.repeat_interleave(n_rows // rows.shape[0], dim=0).reshape(hidden_states.shape)
         raise AssertionError("Unsupported modulation shape for reference implementation.")
 
     def _norm(self, hidden_states):
@@ -328,3 +333,197 @@ def test_torch_compile_dynamic_batch_matches_eager(dtype):
             expected = model(x, scale)
             actual = compiled(x, scale)
         torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "x_shape, scale_shape, shift_shape",
+    [
+        # Same-rank PyTorch-broadcast shapes (expanded before the kernel).
+        ((2, 4, 16), (1, 4, 16), (1, 4, 16)),
+        ((2, 4, 16), (1, 4, 16), None),
+        ((2, 4, 16), (2, 4, 1), (2, 4, 1)),
+        # Only shift needs broadcasting; scale is a leading-group shape.
+        ((2, 2, 16), (2, 1, 16), (1, 2, 16)),
+        # Shift given as (H,) next to a broadcast scale.
+        ((2, 4, 16), (1, 4, 16), (16,)),
+        # Leading groups that need different numbers of rows per modulation.
+        ((2, 4, 16), (2, 1, 16), (1, 1, 16)),
+        ((2, 4, 16), (1, 1, 16), (2, 1, 16)),
+        ((2, 4, 16), (2, 1, 16), (16,)),
+        ((2, 4, 16), (2, 4, 16), (2, 1, 16)),
+        # Shapes that keep the row-grouping kernel path.
+        ((2, 4, 16), (2, 1, 16), (2, 1, 16)),
+        ((8, 16), (2, 16), (2, 16)),
+        ((2, 4, 16), (2, 2, 16), (2, 2, 16)),
+        ((2, 4, 16), (1, 2, 16), None),
+    ],
+)
+@pytest.mark.parametrize(
+    "x_dtype, mod_dtype, atol, rtol",
+    [
+        (torch.float32, torch.float32, 1e-4, 1e-6),
+        pytest.param(
+            torch.float32,
+            torch.bfloat16,
+            1e-1,
+            2e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        pytest.param(
+            torch.bfloat16,
+            torch.float32,
+            1e-1,
+            2e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+def test_modulation_shapes_match_reference(x_shape, scale_shape, shift_shape, x_dtype, mod_dtype, atol, rtol):
+    hd = x_shape[-1]
+    tensor = torch.randn(x_shape, device=device, dtype=x_dtype)
+    weight = torch.randn(hd, device=device, dtype=x_dtype)
+    scale = (torch.randn(scale_shape, device=device) * 0.1).to(mod_dtype)
+    shift = (torch.randn(shift_shape, device=device) * 0.1).to(mod_dtype) if shift_shape else None
+
+    h1, w1, scale1 = (t.clone().double().requires_grad_(True) for t in (tensor, weight, scale))
+    shift1 = shift.clone().double().requires_grad_(True) if shift is not None else None
+    h2, w2, scale2 = (t.clone().requires_grad_(True) for t in (tensor, weight, scale))
+    shift2 = shift.clone().requires_grad_(True) if shift is not None else None
+
+    ref = ModulatedRMSNormReference(hidden_size=hd).to(device).double()
+    with torch.no_grad():
+        ref.weight.copy_(w1)
+    ref_out = ref(h1, scale1, shift1)
+    out = liger_modulated_rms_norm(h2, w2, scale2, shift2, in_place=False)
+    assert out.shape == ref_out.shape
+    assert out.dtype == x_dtype
+
+    grad = torch.randn(x_shape, device=device, dtype=x_dtype)
+    ref_out.backward(grad.double())
+    out.backward(grad)
+
+    assert_verbose_allclose(ref_out.to(x_dtype), out, atol=atol, rtol=rtol)
+    assert_verbose_allclose(h1.grad.to(x_dtype), h2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(ref.weight.grad.to(x_dtype), w2.grad, atol=atol, rtol=rtol)
+    for ref_t, t in ((scale1, scale2), (shift1, shift2)):
+        if ref_t is None:
+            continue
+        assert t.grad.shape == t.shape
+        assert t.grad.dtype == mod_dtype
+        assert_verbose_allclose(ref_t.grad.to(mod_dtype), t.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "scale_shape, shift_shape",
+    [
+        ((1, 4, 16), (1, 4, 16)),
+        ((1, 4, 16), None),
+        ((1, 4, 1), (1, 4, 1)),
+        ((0, 4, 1), None),
+        ((1, 4, 16), (16,)),
+    ],
+)
+def test_empty_batch_with_same_rank_scale(scale_shape, shift_shape):
+    x = torch.randn(0, 4, 16, device=device, requires_grad=True)
+    weight = torch.randn(16, device=device, requires_grad=True)
+    scale = torch.randn(*scale_shape, device=device, requires_grad=True)
+    shift = torch.randn(*shift_shape, device=device, requires_grad=True) if shift_shape else None
+
+    out = liger_modulated_rms_norm(x, weight, scale, shift, in_place=False)
+    assert out.shape == x.shape
+    out.backward(torch.zeros_like(out))
+
+    assert x.grad.shape == x.shape
+    assert weight.grad.shape == weight.shape
+    assert scale.grad.shape == scale.shape
+    if shift is not None:
+        assert shift.grad.shape == shift.shape
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float16,
+        pytest.param(
+            torch.bfloat16,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("batch", [2, 4])
+def test_right_aligned_broadcast_partner(batch, swap, dtype):
+    x = torch.randn(batch, 4, 16, device=device)
+    scale = torch.randn(1, 4, 16, device=device, dtype=dtype)
+    shift = torch.randn(4, 16, device=device, dtype=dtype)
+    if swap:
+        scale, shift = shift, scale
+    scale.requires_grad_()
+    shift.requires_grad_()
+    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+    expected = normed * (1 + scale.float()) + shift.float()
+    actual = liger_modulated_rms_norm(x, None, scale, shift, eps=1e-6, in_place=False)
+    # The reference is fp32, so half-precision modulation dominates the error budget.
+    tol = {torch.float32: 1e-5, torch.float16: 5e-3, torch.bfloat16: 3e-2}[dtype]
+    torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+    dense = liger_modulated_rms_norm(
+        x,
+        None,
+        scale.detach().expand(x.shape).contiguous(),
+        shift.detach().expand(x.shape).contiguous(),
+        eps=1e-6,
+        in_place=False,
+    )
+    torch.testing.assert_close(actual, dense, atol=1e-6, rtol=1e-6)
+    grad = torch.randn_like(x)
+    reference = torch.autograd.grad(expected, (scale, shift), grad)
+    grads = torch.autograd.grad(actual, (scale, shift), grad)
+    torch.testing.assert_close(grads, reference, atol=1e-4, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "scale_shape, shift_shape",
+    [
+        ((1, 4, 16), (64,)),
+        ((64,), (1, 4, 16)),
+        ((1, 2, 16), (1, 4, 16)),
+        ((2, 2, 16), (1, 4, 1)),
+        ((1, 4, 16), (8, 16)),
+        ((1, 4, 1), (4,)),
+    ],
+)
+def test_incompatible_scale_shift_pair_raises(scale_shape, shift_shape):
+    x = torch.randn(2, 4, 16, device=device)
+    scale = torch.randn(*scale_shape, device=device)
+    shift = torch.randn(*shift_shape, device=device)
+    with pytest.raises(ValueError, match="Cannot broadcast modulation"):
+        liger_modulated_rms_norm(x, None, scale, shift)
+
+
+def test_incompatible_scale_shift_pair_raises_for_empty_x():
+    x = torch.randn(0, 4, 16, device=device)
+    scale = torch.randn(1, 4, 1, device=device)
+    shift = torch.randn(4, device=device)
+    with pytest.raises(ValueError, match="Cannot broadcast modulation"):
+        liger_modulated_rms_norm(x, None, scale, shift)
+
+
+@pytest.mark.parametrize("leading_groups", [False, True])
+def test_expanded_fp16_modulation_gradients_cancel_before_cast(leading_groups):
+    x = torch.ones(2, 2, 16, device=device, dtype=torch.float32)
+    if leading_groups:
+        scale_shape, shift_shape = (2, 1, 16), (1, 1, 16)
+        grad = torch.tensor([131072.0, -131008.0], device=device).view(1, 2, 1)
+    else:
+        scale_shape = shift_shape = (1, 2, 16)
+        grad = torch.tensor([131072.0, -131008.0], device=device).view(2, 1, 1)
+    scale = torch.zeros(scale_shape, device=device, dtype=torch.float16, requires_grad=True)
+    shift = torch.zeros(shift_shape, device=device, dtype=torch.float16, requires_grad=True)
+    # Each partial exceeds fp16 range, but the sum is representable. With eps=0, rms_norm(ones) == 1.
+    y = liger_modulated_rms_norm(x, None, scale, shift, eps=0.0, in_place=False)
+    grad = grad.expand_as(x).contiguous()
+    y.backward(grad)
+    for modulation in (scale, shift):
+        expected = grad.sum_to_size(modulation.shape).to(modulation.dtype)
+        torch.testing.assert_close(modulation.grad, expected, atol=0, rtol=0)
