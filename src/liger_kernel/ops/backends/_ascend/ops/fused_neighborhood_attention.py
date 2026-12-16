@@ -84,7 +84,7 @@ def _sparse_neighborhood_qk_softmax_kernel(
                 + safe_k[None, :] * q_dim_stride
             )
             q_mask = row_valid[:, None] & k_mask[None, :]
-            q_chunk = tl.load(q_ptrs, mask=q_mask, other=0.0)
+            q_chunk = tl.load(q_ptrs, mask=q_mask, other=0.0).to(tl.float32)
 
             for neighbor_idx in range(kernel_size):
                 offset = neighbor_idx - half_kernel
@@ -100,7 +100,7 @@ def _sparse_neighborhood_qk_softmax_kernel(
                     + safe_k[None, :] * k_dim_stride
                 )
                 k_mask_2d = key_valid[:, None] & k_mask[None, :]
-                k_chunk = tl.load(k_ptrs, mask=k_mask_2d, other=0.0)
+                k_chunk = tl.load(k_ptrs, mask=k_mask_2d, other=0.0).to(tl.float32)
 
                 partial = tl.sum(q_chunk * k_chunk, axis=1)
                 col_select = neighbor_cols == neighbor_idx
@@ -367,7 +367,7 @@ def _sparse_neighborhood_grad_attn_softmax_bwd_kernel(
             + safe_col[None, :] * grad_out_dim_stride
         )
         grad_out_mask = row_valid[:, None] & dim_valid
-        grad_out_chunk = tl.load(grad_out_ptrs, mask=grad_out_mask, other=0.0)
+        grad_out_chunk = tl.load(grad_out_ptrs, mask=grad_out_mask, other=0.0).to(tl.float32)
 
         for neighbor_idx in range(kernel_size):
             offset = neighbor_idx - half_kernel
@@ -383,7 +383,7 @@ def _sparse_neighborhood_grad_attn_softmax_bwd_kernel(
                 + safe_col[None, :] * v_dim_stride
             )
             v_mask = key_valid[:, None] & dim_valid
-            v_chunk = tl.load(v_ptrs, mask=v_mask, other=0.0)
+            v_chunk = tl.load(v_ptrs, mask=v_mask, other=0.0).to(tl.float32)
 
             partial = tl.sum(grad_out_chunk * v_chunk, axis=1)
             col_select = neighbor_cols == neighbor_idx
@@ -396,7 +396,7 @@ def _sparse_neighborhood_grad_attn_softmax_bwd_kernel(
         + safe_row[:, None] * attn_seq_stride
         + neighbor_cols * attn_neighbor_stride
     )
-    y_cols = tl.load(attn_ptrs, mask=key_valid_all, other=0.0)
+    y_cols = tl.load(attn_ptrs, mask=key_valid_all, other=0.0).to(tl.float32)
 
     dot = tl.sum(dy_cols * y_cols, axis=1)
     grad_qk_cols = y_cols * (dy_cols - dot[:, None])
@@ -2175,7 +2175,7 @@ def _sparse_neighborhood_attention_backward(
     grad_value = torch.zeros_like(value)
 
     block_m, block_n = _get_sparse_backward_block_sizes(seq_len, head_dim, batch_size, num_heads)
-    compute_dtype = attn_weights.dtype
+    compute_dtype = torch.float32 if query.dtype in (torch.float16, torch.bfloat16) else attn_weights.dtype
 
     chunk_batch = _attention_batch_chunk_size(batch_size, num_heads, seq_len, kernel_size)
 
