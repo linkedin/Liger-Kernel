@@ -48,8 +48,21 @@ def _accumulate_fp32_grad_weight(grad_weight, grad_logits, hidden_states):
             grad_weight.addmm_(grad_logits.float().t(), hidden_states.float())
 
 
+@functools.lru_cache(maxsize=1)
 def _load_sm90_function():
-    from liger_kernel.ops.cutedsl.ops.fused_scaled_cross_entropy_sm90 import LigerFusedScaledCrossEntropySM90Function
+    try:
+        import cutlass.cute  # noqa: F401
+
+        from liger_kernel.ops.cutedsl.ops.fused_scaled_cross_entropy_sm90 import (
+            LigerFusedScaledCrossEntropySM90Function,
+        )
+    except ImportError as exc:
+        _log.warning(
+            "Native Hopper scaled cross entropy is unavailable (%s); using the PyTorch fallback. "
+            "Install nvidia-cutlass-dsl with cutlass.cute (`pip install 'liger-kernel[cutedsl]'`).",
+            exc,
+        )
+        return None
 
     return LigerFusedScaledCrossEntropySM90Function
 
@@ -540,7 +553,9 @@ def _resolve_implementation(device, dtype=None, *, per_token_selected_ids=False)
         if cutile_implementation is not None:
             return cutile_implementation
     if capability == (9, 0):
-        return _load_sm90_function()
+        implementation = _load_sm90_function()
+        if implementation is not None:
+            return implementation
     if capability in ((10, 0), (10, 3)) and dtype == torch.bfloat16:
         if os.environ.get("LIGER_DISABLE_SM100_SCALED_CE") == "1":
             return _FusedLinearPPOFallbackFunction
