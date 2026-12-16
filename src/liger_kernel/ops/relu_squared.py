@@ -24,7 +24,7 @@ def _relu_squared_forward_kernel(
 
     x_row = tl.load(X_ptr + col_offsets, mask=mask, other=0)
     # relu(x) = max(0, x), then square
-    relu_x = tl.maximum(x_row, 0)
+    relu_x = tl.maximum(x_row, 0, propagate_nan=tl.PropagateNan.ALL)
     y_row = relu_x * relu_x
 
     tl.store(Y_ptr + col_offsets, y_row, mask=mask)
@@ -53,7 +53,7 @@ def _relu_squared_backward_kernel(
     x_row = tl.load(X_ptr + col_offsets, mask=mask, other=0)
 
     # d/dx[relu(x)^2] = 2 * relu(x) = 2 * x * (x > 0)
-    relu_x = tl.maximum(x_row, 0)
+    relu_x = tl.maximum(x_row, 0, propagate_nan=tl.PropagateNan.ALL)
     dx_row = dy_row * 2 * relu_x
 
     tl.store(dX_ptr + col_offsets, dx_row, mask=mask)
