@@ -58,33 +58,38 @@ def _jsd_kernel(
 
         if beta == 0.0:  # forward KL
             Y_max = tl.max(Y, axis=0)
-            Y_shifted = Y - Y_max
+            Y_max_safe = tl.where(Y_max == float("-inf"), 0.0, Y_max)
+            Y_shifted = Y - Y_max_safe
             Y_prob = tl.exp(Y_shifted) * tl.exp(Y_max)  # Compensate for the shift
-            loss = Y_prob * (Y - X)
+            loss = tl.where(Y_prob > 0.0, Y_prob * (Y - X), 0.0)
             dX = -Y_prob
         elif beta == 1.0:  # reverse KL
             X_max = tl.max(X, axis=0)
-            X_shifted = X - X_max
+            X_max_safe = tl.where(X_max == float("-inf"), 0.0, X_max)
+            X_shifted = X - X_max_safe
             X_prob = tl.exp(X_shifted) * tl.exp(X_max)  # Compensate for the shift
-            loss = X_prob * (X - Y)
-            dX = loss + X_prob
+            loss = tl.where(X_prob > 0.0, X_prob * (X - Y), 0.0)
+            dX = tl.where(X_prob > 0.0, loss + X_prob, 0.0)
         else:
             max_val = tl.maximum(X, Y)
-            X_shifted = X - max_val
-            Y_shifted = Y - max_val
+            max_val_safe = tl.where(max_val == float("-inf"), 0.0, max_val)
+            X_shifted = X - max_val_safe
+            Y_shifted = Y - max_val_safe
 
             # Compute log(M) before rescaling to probability space. Computing M
             # directly can underflow to zero for low-probability vocabulary blocks.
             M_shifted = beta * tl.exp(Y_shifted) + (1 - beta) * tl.exp(X_shifted)
-            log_M = max_val + tl.log(M_shifted)
+            log_M = tl.where(M_shifted > 0.0, max_val_safe + tl.log(M_shifted), 0.0)
 
             Q = tl.exp(X)
             P = tl.exp(Y)
             beta_P = beta * P
             one_minus_beta_Q = (1 - beta) * Q
 
-            loss = beta_P * (Y - log_M) + one_minus_beta_Q * (X - log_M)
-            dX = one_minus_beta_Q * (X - log_M)
+            loss = tl.where(beta_P > 0.0, beta_P * (Y - log_M), 0.0) + tl.where(
+                one_minus_beta_Q > 0.0, one_minus_beta_Q * (X - log_M), 0.0
+            )
+            dX = tl.where(one_minus_beta_Q > 0.0, one_minus_beta_Q * (X - log_M), 0.0)
 
         # Pre-compute scaling factor
         scale = 1.0 / n_non_ignore

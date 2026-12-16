@@ -245,27 +245,36 @@ class _LigerJSDLossAndGradCuTeDSL:
         if const_expr(beta == 0.0):
             # Forward KL: loss = P * (Y - X), dX = -P
             p = self._exp(y)
-            loss = p * (y - x)
+            y_safe = cute.where(p > 0.0, y, 0.0)
+            x_safe = cute.where(p > 0.0, x, 0.0)
+            loss = cute.where(p > 0.0, p * (y_safe - x_safe), 0.0)
             dx = -p
         elif const_expr(beta == 1.0):
             # Reverse KL: loss = Q * (X - Y), dX = loss + Q
             q = self._exp(x)
-            loss = q * (x - y)
-            dx = loss + q
+            x_safe = cute.where(q > 0.0, x, 0.0)
+            y_safe = cute.where(q > 0.0, y, 0.0)
+            loss = cute.where(q > 0.0, q * (x_safe - y_safe), 0.0)
+            dx = cute.where(q > 0.0, loss + q, 0.0)
         else:
             # General JSD. Compute log(M) in max-shifted space (as the Triton
-            # kernel does): when both P and Q underflow to 0 for a
-            # low-probability vocab element, M == 0 and the unshifted
-            # log(M) = -inf turns the loss and dx into 0 * inf = NaN.
+            # kernel does), guarding sparse/masked -inf log-probs against
+            # (-inf) - (-inf) and 0 * (-inf) = NaN in SIMT evaluation.
             max_xy = cute.where(x > y, x, y)
-            m_shifted = beta * self._exp(y - max_xy) + (1.0 - beta) * self._exp(x - max_xy)
-            log_m = max_xy + self._log(m_shifted)
+            max_xy_safe = cute.where(max_xy > -float("inf"), max_xy, 0.0)
+            m_shifted = beta * self._exp(y - max_xy_safe) + (1.0 - beta) * self._exp(x - max_xy_safe)
+            m_shifted_safe = cute.where(m_shifted > 0.0, m_shifted, 1.0)
+            log_m = cute.where(m_shifted > 0.0, max_xy_safe + self._log(m_shifted_safe), 0.0)
             q = self._exp(x)
             p = self._exp(y)
             beta_p = beta * p
             one_minus_beta_q = (1.0 - beta) * q
-            loss = beta_p * (y - log_m) + one_minus_beta_q * (x - log_m)
-            dx = one_minus_beta_q * (x - log_m)
+            y_safe = cute.where(beta_p > 0.0, y, 0.0)
+            x_safe = cute.where(one_minus_beta_q > 0.0, x, 0.0)
+            term_p = cute.where(beta_p > 0.0, beta_p * (y_safe - log_m), 0.0)
+            term_q = cute.where(one_minus_beta_q > 0.0, one_minus_beta_q * (x_safe - log_m), 0.0)
+            loss = term_p + term_q
+            dx = cute.where(one_minus_beta_q > 0.0, one_minus_beta_q * (x_safe - log_m), 0.0)
 
         loss = loss * scale
         dx = dx * scale
