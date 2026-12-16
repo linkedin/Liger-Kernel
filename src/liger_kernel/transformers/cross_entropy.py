@@ -5,7 +5,6 @@ import torch
 from liger_kernel.backends import dispatch
 from liger_kernel.backends import resolve_impl
 from liger_kernel.ops import LigerCrossEntropyFunction  # noqa: F401 — re-exported for backend-routing checks
-from liger_kernel.ops.cross_entropy import check_loss_dtype
 from liger_kernel.transformers.functional import CrossEntropyOutput
 
 
@@ -25,7 +24,8 @@ class LigerCrossEntropyLoss(torch.nn.Module):
         in_place: bool = False,
     ):
         super().__init__()
-        check_loss_dtype(loss_dtype)
+        if loss_dtype is not None and loss_dtype != torch.float32:
+            raise ValueError(f"loss_dtype must be None (the input dtype) or torch.float32. Got: {loss_dtype}")
         assert isinstance(in_place, bool), f"in_place must be a bool. Got: {in_place}"
         assert (label_smoothing >= 0) and (label_smoothing <= 1), (
             f"label_smoothing must be between 0.0 and 1.0. Got: {label_smoothing}"
@@ -49,14 +49,14 @@ class LigerCrossEntropyLoss(torch.nn.Module):
         self.in_place = in_place
 
     def forward(self, _input: torch.Tensor, target: torch.Tensor):
-        # Only the Triton backend implements loss_dtype and in_place, so other backends never see the kwargs by default.
+        # Keep optional kwargs away from backends that do not implement them.
         extra = {}
         if self.loss_dtype is not None or self.in_place:
             device = _input.device if _input.is_cuda else None
             impl_name = resolve_impl("cross_entropy", device=device).impl_name
-            if impl_name not in ("nvidia-triton", "ascend-triton"):
+            if impl_name not in ("nvidia-triton", "ascend-triton", "ascend-tilelang"):
                 raise ValueError(
-                    f"loss_dtype and in_place are only supported by the Triton cross_entropy backend, but '{impl_name}' was selected."
+                    f"loss_dtype and in_place are only supported by the Triton and Ascend TileLang cross_entropy backends, but '{impl_name}' was selected."
                 )
             if self.loss_dtype is not None:
                 extra["loss_dtype"] = self.loss_dtype

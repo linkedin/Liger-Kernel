@@ -26,6 +26,7 @@ explicitly and choose what to call instead.
 
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import threading
@@ -286,17 +287,26 @@ def resolve_impl(op_name: str, requested: Optional[str] = None, device=None) -> 
     )
 
     if explicit:
-        impl = get_registered(op_name, explicit)
+        discover_candidates = explicit != "ascend-tilelang"
+        if not discover_candidates:
+            module_path = f"liger_kernel.ops.tilelang.ascend.{op_name}"
+            try:
+                importlib.import_module(module_path)
+            except ModuleNotFoundError as exc:
+                if exc.name != module_path:
+                    raise
+        impl = get_registered(op_name, explicit, discover=discover_candidates)
         if impl is None:
-            registered = sorted({i.impl_name for i in list_registered(op_name)})
+            registered = sorted({i.impl_name for i in list_registered(op_name)}) if discover_candidates else []
             raise ImplNotAvailableError(
                 f"No '{explicit}' implementation registered for op '{op_name}'. Registered: {registered or '<none>'}."
             )
         reason = impl.capability.reason_if_unsatisfied(device)
         if reason is not None:
+            available = available_impls(op_name, device) if discover_candidates else []
             raise ImplNotAvailableError(
                 f"Implementation '{explicit}' for op '{op_name}' is not available: {reason}. "
-                f"Available here: {available_impls(op_name, device) or '<none>'}."
+                f"Available here: {available or '<none>'}."
             )
         return impl
 

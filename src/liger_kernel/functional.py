@@ -38,6 +38,7 @@ declare_op_locations(
         "liger_kernel.ops.backends._cutedsl.rms_norm",
         "liger_kernel.ops.backends._ascend.rms_norm",
         "liger_kernel.ops.backends._cutile.rms_norm",
+        "liger_kernel.ops.tilelang.ascend.rms_norm",
     ),
 )
 
@@ -81,33 +82,36 @@ declare_op_locations(
     ),
 )
 
-# SwiGLU: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU.
+# SwiGLU: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU + TileLang on NPU.
 declare_op_locations(
     "swiglu",
     (
         "liger_kernel.ops.backends._triton.swiglu",
         "liger_kernel.ops.backends._cutedsl.swiglu",
         "liger_kernel.ops.backends._ascend.swiglu",
+        "liger_kernel.ops.tilelang.ascend.swiglu",
     ),
 )
 
-# RoPE: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU.
+# RoPE: Triton (universal) + CuTe DSL (Hopper+) + Ascend Triton on NPU + TileLang on NPU.
 declare_op_locations(
     "rope",
     (
         "liger_kernel.ops.backends._triton.rope",
         "liger_kernel.ops.backends._cutedsl.rope",
         "liger_kernel.ops.backends._ascend.rope",
+        "liger_kernel.ops.tilelang.ascend.rope",
     ),
 )
 
-# CrossEntropy: NVIDIA Triton fallback + Ascend Triton on NPU.
+# CrossEntropy: NVIDIA Triton fallback + Ascend Triton on NPU + TileLang on NPU.
 declare_op_locations(
     "cross_entropy",
     (
         "liger_kernel.ops.backends._triton.cross_entropy",
         "liger_kernel.ops.backends._cutedsl.cross_entropy",
         "liger_kernel.ops.backends._ascend.cross_entropy",
+        "liger_kernel.ops.tilelang.ascend.cross_entropy",
     ),
 )
 
@@ -172,7 +176,7 @@ declare_op_locations(
     ),
 )
 
-# fused_linear_cross_entropy: Triton (universal) + Ascend Triton on NPU.
+# fused_linear_cross_entropy: Triton (universal) + Ascend Triton on NPU + TileLang on NPU.
 # On NVIDIA, the CuTe DSL acceleration is inside the composed op via
 # ``cross_entropy_loss_and_grad``. On Ascend the dedicated FLCE Function
 # is selected by preference_rank.
@@ -182,6 +186,7 @@ declare_op_locations(
         "liger_kernel.ops.backends._triton.fused_linear_cross_entropy",
         "liger_kernel.ops.backends._cutedsl.fused_linear_cross_entropy",
         "liger_kernel.ops.backends._ascend.fused_linear_cross_entropy",
+        "liger_kernel.ops.tilelang.ascend.fused_linear_cross_entropy",
     ),
 )
 

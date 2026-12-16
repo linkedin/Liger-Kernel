@@ -8,9 +8,14 @@ discovery, and resolution machinery using fake ops in a fresh namespace. The
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import os
 import sys
 
+from pathlib import Path
+from types import ModuleType
+from types import SimpleNamespace
 from typing import Iterator
 from unittest import mock
 
@@ -378,6 +383,33 @@ class TestResolveBackend:
         set_backend("slow")
         impl = resolve_backend("disp_op")
         assert impl.backend == "slow"
+
+    @pytest.mark.parametrize("status", ("available", "unavailable", "missing"))
+    def test_explicit_tilelang_does_not_discover_other_candidates(self, isolated_registry, clean_env, status):
+        op = "tilelang_explicit_op"
+        module_path = f"liger_kernel.ops.tilelang.ascend.{op}"
+
+        def load_adapter(path):
+            assert path == module_path
+            if status == "missing":
+                raise ModuleNotFoundError(name=module_path)
+            register_op(
+                op,
+                impl_name="ascend-tilelang",
+                capability=Capability(predicate=lambda: status == "available"),
+            )(lambda x: x)
+
+        with (
+            mock.patch("liger_kernel.backends.registry._discover") as discover,
+            mock.patch.object(importlib, "import_module", side_effect=load_adapter) as load,
+        ):
+            if status == "available":
+                assert resolve_backend(op, requested="ascend-tilelang").impl_name == "ascend-tilelang"
+            else:
+                with pytest.raises(ImplNotAvailableError):
+                    resolve_backend(op, requested="ascend-tilelang")
+            load.assert_called_once_with(module_path)
+            discover.assert_not_called()
 
     def test_legacy_global_backend_direct_mutation_resolves(self, isolated_registry, clean_env):
         """Legacy callers that assigned ``dispatch._GLOBAL_BACKEND`` directly
@@ -799,3 +831,44 @@ class TestLegacyRMSNormCompatibilityBoundary:
         cls = getattr(rms_mod, subclass_name)
         with pytest.raises(TypeError):
             cls(64, **{dispatch_kwarg: "nvidia-triton"})
+
+
+# ---------------------------------------------------------------------------
+# Public operator exports and import order
+# ---------------------------------------------------------------------------
+
+
+def test_tilelang_export_survives_default_submodule_import(tmp_path, monkeypatch):
+    """An explicit default-module import must preserve TileLang's unavailable entry."""
+    package_name = "_liger_tilelang_ops_test"
+    source = (Path(__file__).resolve().parents[2] / "src/liger_kernel/ops/__init__.py").read_text()
+    initializer = tmp_path / "__init__.py"
+    initializer.write_text(source.replace("liger_kernel.ops.", package_name + "."))
+    (tmp_path / "fused_linear_score_centering.py").write_text("def fused_linear_score_centering(): return 'native'\n")
+    monkeypatch.setenv("LIGER_KERNEL_IMPL", "ascend-tilelang")
+    monkeypatch.setattr("liger_kernel.utils.infer_device", lambda: "npu")
+
+    impl = ModuleType(package_name + ".selected")
+    impl.__all__ = []
+    monkeypatch.setitem(sys.modules, impl.__name__, impl)
+    backends = ModuleType(package_name + ".backends")
+    backends.LIGER_KERNEL_IMPL_ENV = "LIGER_KERNEL_IMPL"
+    backends.select_impl = lambda device, explicit: SimpleNamespace(name=explicit, module_path=impl.__name__)
+    monkeypatch.setitem(sys.modules, backends.__name__, backends)
+    spec = importlib.util.spec_from_file_location(package_name, initializer, submodule_search_locations=[str(tmp_path)])
+    package = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, package_name, package)
+    try:
+        spec.loader.exec_module(package)
+        public = package.fused_linear_score_centering
+        module_path = f"{package_name}.fused_linear_score_centering"
+        assert module_path not in sys.modules
+        module = importlib.import_module(module_path)
+        assert module.fused_linear_score_centering() == "native"
+        assert package.fused_linear_score_centering is public
+        with pytest.raises(ImplNotAvailableError, match="does not provide operator"):
+            package.fused_linear_score_centering()
+    finally:
+        for name in tuple(sys.modules):
+            if name == package_name or name.startswith(f"{package_name}."):
+                sys.modules.pop(name, None)
