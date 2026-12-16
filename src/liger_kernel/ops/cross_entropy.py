@@ -483,7 +483,7 @@ def cross_entropy_forward(
         loss = torch.sum(loss_1d)
         z_loss = torch.sum(z_loss_1d) if return_z_loss else None
         # For accuracy, we compute the mean across all non-ignored tokens
-        token_accuracy = torch.sum(token_accuracy_1d) / n_non_ignore if return_token_accuracy else None
+        token_accuracy = (torch.sum(token_accuracy_1d) / n_non_ignore if n_non_ignore > 0 else torch.zeros((), device=_input.device, dtype=torch.float32)) if return_token_accuracy else None
 
     if loss_dtype is None:
         loss = loss.to(_input.dtype)
@@ -571,6 +571,12 @@ def cross_entropy_backward(_input, grad_output, in_place=False):
 
 
 class LigerCrossEntropyFunction(torch.autograd.Function):
+    @classmethod
+    def apply(cls, _input, *args, **kwargs):
+        if not torch.is_grad_enabled() and isinstance(_input, torch.Tensor) and _input.requires_grad:
+            _input = _input.detach()
+        return super().apply(_input, *args, **kwargs)
+
     """
     This class implements a custom autograd function for the Liger Cross Entropy loss.
     It overrides the forward and backward methods of the torch.autograd.Function class.
@@ -618,8 +624,9 @@ class LigerCrossEntropyFunction(torch.autograd.Function):
         input_requires_grad = _input.requires_grad
         assert isinstance(in_place, bool), f"in_place must be a bool. Got: {in_place}"
 
+        work_input = _input.detach() if not input_requires_grad else (_input if in_place else _input.detach().clone().requires_grad_(True))
         loss, z_loss, token_accuracy, predicted_tokens, _input = cross_entropy_forward(
-            _input,
+            work_input,
             target,
             weight,
             ignore_index,
