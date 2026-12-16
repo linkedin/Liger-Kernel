@@ -127,6 +127,41 @@ def _kldiv_kernel_backward(
         tl.store(new_grads_ptr + offsets, res, mask=mask)
 
 
+@triton.jit
+def _kldiv_kernel_backward_scaled(
+    target_ptr,
+    target_stride,
+    grad_output_ptr,
+    dx_ptr,
+    dx_stride,
+    n_cols,
+    scale,
+    BLOCK_SIZE: tl.constexpr,
+    log_target: tl.constexpr,
+    APPLY_SCALE: tl.constexpr,
+):
+    # One pass: dx = (-d/dy loss) * grad_output [* scale], stored in the input dtype.
+    # Same fp32 op order as the unfused path (negate, * grad_output, * scale, cast),
+    # so the result is bit-identical.
+    pid = tl.program_id(0).to(tl.int64)
+    target_ptr += pid * target_stride
+    dx_ptr += pid * dx_stride
+    g = tl.load(grad_output_ptr).to(tl.float32)
+
+    for i in range(0, n_cols, BLOCK_SIZE):
+        offsets = i + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_cols
+        target = tl.load(target_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        if not log_target:
+            res = target * -1
+        else:
+            res = -tl.exp(target)
+        res = res * g
+        if APPLY_SCALE:
+            res = res * scale
+        tl.store(dx_ptr + offsets, res.to(dx_ptr.dtype.element_ty), mask=mask)
+
+
 def kldiv_forward_triton(y_pred, y_true, log_target, reduction, eps):  # [BT, V]
     BT, V = y_pred.shape
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
@@ -247,6 +282,40 @@ class LigerKLDivLossFunction(torch.autograd.Function):
             tuple[torch.Tensor, None, None, None, None]: The gradient of the loss with respect to the inputs and None for the other arguments of the forward method.
         """
         (y_true,) = ctx.saved_tensors
+
+        if grad_output.numel() == 1 and ctx.reduction != "none" and infer_device() == "cuda":
+            # Scalar upstream grad: fuse the grad_output multiply, the reduction scale and
+            # the cast to the input dtype into the kernel (one pass over BT x V instead of
+            # four, and no host sync from comparing grad_output to 1.0).
+            BT, V = y_true.shape
+            if ctx.reduction == "batchmean":
+                denom = BT
+            elif ctx.reduction == "mean":
+                denom = BT * V
+            else:
+                denom = None
+            # torch divides by a CPU scalar as a multiply by its fp32 reciprocal; match it.
+            scale = (
+                float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(float(denom), dtype=torch.float32))
+                if denom
+                else 1.0
+            )
+            dx = torch.empty_like(y_true, dtype=ctx.input_dtype)
+            BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+            _kldiv_kernel_backward_scaled[(BT,)](
+                y_true,
+                y_true.stride(0),
+                grad_output.reshape(1).to(torch.float32),
+                dx,
+                dx.stride(0),
+                V,
+                scale,
+                BLOCK_SIZE=BLOCK_SIZE,
+                num_warps=get_num_warps(BLOCK_SIZE),
+                log_target=ctx.log_target,
+                APPLY_SCALE=denom is not None,
+            )
+            return dx, None, None, None, None
 
         grad_dtype = torch.promote_types(torch.float32, torch.promote_types(ctx.input_dtype, y_true.dtype))
         new_grads = torch.empty_like(y_true, dtype=grad_dtype)

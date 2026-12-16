@@ -1,5 +1,9 @@
+import tempfile
+
 import pytest
 import torch
+import torch.multiprocessing as mp
+import torch.nn as nn
 
 from test.utils import supports_bfloat16
 from transformers.models.llama.configuration_llama import LlamaConfig
@@ -8,6 +12,7 @@ from liger_kernel.transformers.geglu import LigerGEGLUMLP
 from liger_kernel.transformers.swiglu import LigerSwiGLUMLP
 from liger_kernel.transformers.tiled_mlp import LigerTiledGEGLUMLP
 from liger_kernel.transformers.tiled_mlp import LigerTiledSwiGLUMLP
+from liger_kernel.utils import infer_comm_backend
 from liger_kernel.utils import infer_device
 
 device = infer_device()
@@ -195,3 +200,164 @@ def test_tiled_swiglu_correctness(
         )
 
     torch.testing.assert_close(x1.grad, x2.grad, atol=atol, rtol=rtol, msg="Input gradients don't match")
+
+
+class _TiledMLPBlock(nn.Module):
+    """Toy residual block: a projection feeding an MLP, then a head.
+
+    With ``freeze_proj`` the MLP input does not require grad, which is the
+    case where the MLP weights used to get no gradients before #1520.
+    """
+
+    def __init__(self, mlp: nn.Module, hidden_size: int):
+        super().__init__()
+        self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.mlp = mlp
+        self.head = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(self, x):
+        h = self.proj(x)
+        return self.head(h + self.mlp(h))
+
+
+def _make_tiled_mlp_blocks(mlp_type, hidden_size, intermediate_size, num_shards, freeze_proj):
+    if mlp_type == "swiglu":
+        config = LlamaConfig(hidden_size=hidden_size, intermediate_size=intermediate_size, hidden_act="silu")
+        ref_cls, tiled_cls = LigerSwiGLUMLP, LigerTiledSwiGLUMLP
+    else:
+        config = LlamaConfig(
+            hidden_size=hidden_size, intermediate_size=intermediate_size, hidden_act="gelu_pytorch_tanh"
+        )
+        ref_cls, tiled_cls = LigerGEGLUMLP, LigerTiledGEGLUMLP
+
+    torch.manual_seed(0)
+    ref = _TiledMLPBlock(ref_cls(config=config), hidden_size)
+    tiled = _TiledMLPBlock(tiled_cls(config=config, num_shards=num_shards), hidden_size)
+    tiled.load_state_dict(ref.state_dict())
+    if freeze_proj:
+        ref.proj.weight.requires_grad_(False)
+        tiled.proj.weight.requires_grad_(False)
+    return ref, tiled, tiled_cls
+
+
+def _full_params(model, strategy):
+    """Return {name: full unsharded tensor} for a wrapped model."""
+    if strategy == "ddp":
+        return {n: p.detach().clone() for n, p in model.module.named_parameters()}
+    if strategy == "fsdp1":
+        from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+        with FSDP.summon_full_params(model):
+            return {n.replace("_fsdp_wrapped_module.", ""): p.detach().clone() for n, p in model.named_parameters()}
+    # fsdp2: parameters are DTensors sharded on dim 0
+    return {n: p.detach().full_tensor().clone() for n, p in model.named_parameters()}
+
+
+def _test_tiled_mlp_distributed(
+    rank, world_size, strategy, mlp_type, freeze_proj, bsz, seq_len, hidden_size, intermediate_size, file_name
+):
+    torch.distributed.init_process_group(
+        backend=infer_comm_backend(),
+        init_method=f"file://{file_name}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        device = f"{infer_device()}:{rank}"
+        getattr(torch, infer_device()).set_device(rank)
+
+        ref, tiled, tiled_cls = _make_tiled_mlp_blocks(mlp_type, hidden_size, intermediate_size, 4, freeze_proj)
+        ref = ref.to(device)
+        tiled = tiled.to(device)
+
+        if strategy == "ddp":
+            from torch.nn.parallel import DistributedDataParallel as DDP
+
+            model = DDP(tiled, device_ids=[rank])
+        elif strategy == "fsdp1":
+            from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+            from torch.distributed.fsdp.wrap import ModuleWrapPolicy
+
+            # Wrap the tiled MLP in its own FSDP unit so its parameters are resharded
+            # after forward and must be gathered again for the per-shard recompute.
+            model = FSDP(tiled, auto_wrap_policy=ModuleWrapPolicy({tiled_cls}), device_id=rank, use_orig_params=True)
+        else:
+            try:
+                from torch.distributed.fsdp import fully_shard
+            except ImportError:
+                from torch.distributed._composable.fsdp import fully_shard
+
+            fully_shard(tiled.mlp)
+            fully_shard(tiled)
+            model = tiled
+
+        ref_opt = torch.optim.SGD([p for p in ref.parameters() if p.requires_grad], lr=0.5)
+        opt = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.5)
+
+        for step in range(3):
+            # Every rank builds the same global batch and trains on its own slice;
+            # the reference trains on the whole batch in a single process.
+            gen = torch.Generator(device="cpu").manual_seed(1234 + step)
+            x = torch.randn(world_size * bsz, seq_len, hidden_size, generator=gen).to(device)
+            x_local = x[rank * bsz : (rank + 1) * bsz]
+
+            ref_before = {n: p.detach().clone() for n, p in ref.named_parameters()}
+            before = _full_params(model, strategy)
+
+            ref_loss = ref(x).pow(2).mean()
+            ref_loss.backward()
+            ref_opt.step()
+            ref_opt.zero_grad(set_to_none=True)
+
+            loss = model(x_local).pow(2).mean()
+            loss.backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+
+            global_loss = loss.detach().clone()
+            torch.distributed.all_reduce(global_loss)
+            torch.testing.assert_close(global_loss / world_size, ref_loss.detach(), atol=1e-5, rtol=1e-4)
+
+            # With plain SGD the update is -lr * grad, so comparing updates checks the
+            # all-reduced gradients at a scale-free tolerance, whatever the sharding.
+            after = _full_params(model, strategy)
+            for name, ref_param in ref.named_parameters():
+                ref_update = ref_param.detach() - ref_before[name]
+                update = after[name] - before[name]
+                if not ref_param.requires_grad:
+                    # A frozen parameter must stay untouched on every rank.
+                    assert torch.equal(update, torch.zeros_like(update)), f"[{strategy}] frozen {name} was updated"
+                    continue
+                assert ref_update.abs().max() > 0, f"reference {name} got no update"
+                torch.testing.assert_close(
+                    update,
+                    ref_update,
+                    atol=1e-3 * ref_update.abs().max().item(),
+                    rtol=1e-3,
+                    msg=lambda m, n=name: (
+                        f"[{strategy}, step {step}] {n} update differs from the single-process reference: {m}"
+                    ),
+                )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("strategy", ["ddp", "fsdp1", "fsdp2"])
+@pytest.mark.parametrize("mlp_type", ["swiglu", "geglu"])
+@pytest.mark.parametrize("freeze_proj", [False, True])
+def test_tiled_mlp_distributed(strategy, mlp_type, freeze_proj):
+    """TiledMLP under DDP / FSDP must train exactly like a non-tiled MLP on one device."""
+    world_size = 2
+    device_type = infer_device()
+    device_module = getattr(torch, device_type, None)
+    device_count = device_module.device_count() if hasattr(device_module, "device_count") else 0
+    if device_count < world_size:
+        pytest.skip(f"Requires {world_size} {device_type.upper()} devices, but only {device_count} are available.")
+
+    with tempfile.NamedTemporaryFile() as f:
+        mp.spawn(
+            _test_tiled_mlp_distributed,
+            args=(world_size, strategy, mlp_type, freeze_proj, 2, 256, 128, 256, f.name),
+            nprocs=world_size,
+            join=True,
+        )

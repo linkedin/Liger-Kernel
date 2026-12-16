@@ -285,6 +285,33 @@ def test_cutedsl_jsd_matches_triton(dtype):
 @cuda_required
 @skip_no_cutedsl
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("beta", [0.25, 0.5, 0.75])
+def test_cutedsl_jsd_low_probability_vocab_is_finite(dtype, beta):
+    """Elements where both P and Q underflow to 0 must give finite loss and dx.
+
+    log(M) is computed in max-shifted space; the unshifted log(0) = -inf would
+    make the loss and dx 0 * inf = NaN for every low-probability vocab element.
+    """
+    from liger_kernel.backends import dispatch
+
+    logits = torch.full((4, 4096), -120.0, device="cuda")
+    logits[:, 0] = 0.0
+    stu = logits.log_softmax(-1).to(dtype)
+    tea = logits.sub(1.0).log_softmax(-1).to(dtype)
+    sc, tc = _clone_args((stu, tea))
+    st, tt = _clone_args((stu, tea))
+    (loss_c, dx_c), fell_back = _dispatch_cutedsl_detecting_fallback("jsd_loss_and_grad", sc, tc, None, beta, -100, 4.0)
+    assert not fell_back
+    loss_t, dx_t = dispatch("jsd_loss_and_grad", st, tt, None, beta, -100, 4.0, impl="nvidia-triton")
+    assert torch.isfinite(loss_c).all() and torch.isfinite(dx_c).all()
+    tol_fwd, tol_bwd = _TOL[dtype]
+    torch.testing.assert_close(loss_c, loss_t, atol=tol_fwd, rtol=tol_fwd)
+    torch.testing.assert_close(dx_c.float(), dx_t.float(), atol=tol_bwd, rtol=tol_bwd)
+
+
+@cuda_required
+@skip_no_cutedsl
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
 @pytest.mark.parametrize("label_mode", ["packed", "ignored", "no-labels"])
 def test_cutedsl_jsd_loss_and_grad_primitive_matches_triton(dtype, beta, label_mode):
