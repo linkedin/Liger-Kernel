@@ -158,6 +158,22 @@ def test_vp_class_dominant_target_does_not_collapse(dtype, rtol):
     )
 
 
+def test_vp_smoothing_extreme_logits_and_repeated_backward():
+    # The vocabulary spans multiple blocks with a partial tail. exp(-120) underflows in fp32.
+    x = torch.full((3, 1, 32771), -115.0, device=device, requires_grad=True)
+    with torch.no_grad():
+        x[..., -1] = 5.0
+    target = torch.tensor([[32770], [0], [-100]], device=device)
+    ref = _reference_pytorch_loss(x, target, ignore_index=-100, label_smoothing=0.1)
+    got = LigerVocabParallelCrossEntropy(label_smoothing=0.1)(x, target)
+    torch.testing.assert_close(got, ref)
+    for scale in (1.0, -0.5):
+        grad = torch.full_like(ref, scale)
+        expected = torch.autograd.grad(ref, x, grad, retain_graph=True)[0]
+        actual = torch.autograd.grad(got, x, grad, retain_graph=True)[0]
+        torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-5)
+
+
 @pytest.mark.parametrize("ignore_index", [-100, 0])
 def test_vp_class_respects_ignore_index(ignore_index):
     s, b, v = 16, 2, 1024
@@ -607,11 +623,8 @@ def test_vp_class_correctness_forward_only():
 # F.cross_entropy on the full logits (rescaled alpha when Megatron formula).
 #
 # The "partition" mode with label_smoothing>0 produces per-rank loss values that
-# differ across ranks (Megatron's documented behavior). For those cases we still
-# check the BACKWARD gradient on each rank's vocab slice matches the corresponding
-# slice of the F.cross_entropy reference's gradient — gradients match even when
-# losses don't, because the gradient w.r.t. logits is the same shape across the
-# two formulations once you rescale.
+# differ across ranks (Megatron's documented behavior). Check the local uniform
+# term explicitly and adjust the gradient for the local smoothing denominator.
 # ===========================================================================
 
 
@@ -672,23 +685,18 @@ def _tp_ce_worker(
         label_smoothing=alpha_ref,
     ).reshape(s, b)
 
-    # Forward parity skipped for "partition" smoothing (loss diverges per rank by design).
-    if not (mode == "partition" and label_smoothing > 0):
-        torch.testing.assert_close(loss_liger.float(), loss_ref.float(), atol=1e-4, rtol=1e-3)
-
-    # Backward: gradient on this rank's vocab slice must match the global reference slice.
     loss_liger.sum().backward()
     loss_ref.sum().backward()
-    grad_local_ref = ref.grad[..., rank * v_local : (rank + 1) * v_local]
-    # Same caveat — under "partition" smoothing the gradient also differs slightly across
-    # the formulations (the smoothing contribution is computed per-partition, not per-global).
-    if not (mode == "partition" and label_smoothing > 0):
-        torch.testing.assert_close(
-            logits_local.grad.float(),
-            grad_local_ref.float(),
-            atol=1e-4,
-            rtol=1e-3,
-        )
+    shard = slice(rank * v_local, (rank + 1) * v_local)
+    grad_local_ref = ref.grad[..., shard]
+    if mode == "partition" and label_smoothing > 0:
+        # Replace the global uniform term by the mean over this rank's log probabilities.
+        log_probs = logits_global.log_softmax(dim=-1)
+        loss_ref = loss_ref.detach() + alpha_ref * (log_probs.mean(-1) - log_probs[..., shard].mean(-1))
+        grad_local_ref = grad_local_ref + alpha_ref * (1 / v_global - 1 / v_local)
+
+    torch.testing.assert_close(loss_liger.float(), loss_ref.float(), atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(logits_local.grad.float(), grad_local_ref.float(), atol=1e-6, rtol=1e-3)
 
     dist.destroy_process_group()
 
