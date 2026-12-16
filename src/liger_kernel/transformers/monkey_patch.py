@@ -3387,6 +3387,189 @@ def apply_liger_kernel_to_qwen3_5_moe(
                     _patch_swiglu_module(experts, LigerExperts)
 
 
+def _qwen4_text_model(model, model_classes, error_name):
+    """The text decoder (`*TextModel`) of a Qwen4 / Qwen4-MoE model instance."""
+    for_causal_lm, text_model, model_cls, for_conditional_generation = model_classes
+    if isinstance(model, for_conditional_generation):
+        return model.model.language_model
+    if isinstance(model, model_cls):
+        return model.language_model
+    if isinstance(model, (for_causal_lm, text_model)):
+        return getattr(model, model.base_model_prefix, model)
+    raise TypeError(f"Unsupported {error_name} model type. Got: {type(model)}")
+
+
+def _patch_qwen4_rms_norm_modules(text_model):
+    """Patch the per-head norms of Qwen4's attention layers and QSA indexers. Its other norms are grouped
+    (hyper-connections and PLE), which the Liger kernel does not cover, and stay as they are."""
+    for decoder_layer in text_model.layers:
+        attn = getattr(decoder_layer, "self_attn", None)
+        if attn is None:
+            continue
+        for norm in (attn.q_norm, attn.k_norm, attn.indexer.q_layernorm, attn.indexer.k_layernorm):
+            _patch_rms_norm_module(norm, offset=1.0, casting_mode="gemma", in_place=False)
+
+
+def apply_liger_kernel_to_qwen4(
+    rope: bool = True,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    rms_norm: bool = True,
+    swiglu: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to replace original implementation in HuggingFace Qwen4 (dense) models.
+
+    Supports the text-only (`Qwen4ForCausalLM`, `Qwen4TextModel`) and the multimodal
+    (`Qwen4ForConditionalGeneration`, `Qwen4Model`) classes.
+
+    Args:
+        rope (bool): Whether to apply Liger's rotary position embedding to the text attention's query / key pairs
+            and the vision attention. The QSA indexer's query-only rotation stays in PyTorch. Default is True.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+        rms_norm (bool): Whether to apply Liger's RMSNorm to the per-head attention and indexer norms. The grouped
+            hyper-connection norms keep the PyTorch implementation. Default is True.
+        swiglu (bool): Whether to apply Liger's SwiGLUMLP. Default is True.
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
+        loaded. Default is None.
+    """
+    assert not (cross_entropy and fused_linear_cross_entropy), (
+        "cross_entropy and fused_linear_cross_entropy cannot both be True."
+    )
+
+    from transformers.models.qwen4 import modeling_qwen4
+    from transformers.models.qwen4.modeling_qwen4 import Qwen4ForCausalLM
+    from transformers.models.qwen4.modeling_qwen4 import Qwen4ForConditionalGeneration
+    from transformers.models.qwen4.modeling_qwen4 import Qwen4Model
+    from transformers.models.qwen4.modeling_qwen4 import Qwen4TextModel
+
+    from liger_kernel.transformers.model.qwen4 import lce_forward as qwen4_lce_forward
+    from liger_kernel.transformers.model.qwen4 import lce_forward_for_multimodal as qwen4_lce_forward_for_multimodal
+    from liger_kernel.transformers.rms_norm import LigerRMSNormForQwen4
+    from liger_kernel.transformers.rope import liger_rotary_pos_emb_qwen4
+    from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
+
+    if rope:
+        modeling_qwen4.apply_rotary_pos_emb = liger_rotary_pos_emb_qwen4
+        modeling_qwen4.apply_rotary_pos_emb_vision = liger_rotary_pos_emb_vision
+    if rms_norm:
+        modeling_qwen4.Qwen4TextRMSNorm = LigerRMSNormForQwen4
+    if cross_entropy:
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
+    if fused_linear_cross_entropy:
+        if model is not None:
+            if isinstance(model, Qwen4ForCausalLM):
+                model.forward = MethodType(qwen4_lce_forward, model)
+            elif isinstance(model, Qwen4ForConditionalGeneration):
+                model.forward = MethodType(qwen4_lce_forward_for_multimodal, model)
+            # Qwen4Model / Qwen4TextModel have no LM head: FLCE does not apply.
+        else:
+            modeling_qwen4.Qwen4ForCausalLM.forward = qwen4_lce_forward
+            modeling_qwen4.Qwen4ForConditionalGeneration.forward = qwen4_lce_forward_for_multimodal
+    if swiglu:
+        modeling_qwen4.Qwen4TextMLP = LigerQwen3MoeSwiGLUMLP
+
+    if model is not None:
+        text_model = _qwen4_text_model(
+            model, (Qwen4ForCausalLM, Qwen4TextModel, Qwen4Model, Qwen4ForConditionalGeneration), "qwen4"
+        )
+        if rms_norm:
+            _patch_qwen4_rms_norm_modules(text_model)
+        if swiglu:
+            for decoder_layer in text_model.layers:
+                _patch_swiglu_module(decoder_layer.mlp, LigerQwen3MoeSwiGLUMLP)
+
+
+def apply_liger_kernel_to_qwen4_moe(
+    rope: bool = True,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    rms_norm: bool = True,
+    swiglu: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to replace original implementation in HuggingFace Qwen4 MoE models (e.g. Qwen4-35B-A3B).
+
+    Supports the text-only (`Qwen4MoeForCausalLM`, `Qwen4MoeTextModel`) and the multimodal
+    (`Qwen4MoeForConditionalGeneration`, `Qwen4MoeModel`) classes.
+
+    Args:
+        rope (bool): Whether to apply Liger's rotary position embedding to the text attention's query / key pairs
+            and the vision attention. The QSA indexer's query-only rotation stays in PyTorch. Default is True.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+        rms_norm (bool): Whether to apply Liger's RMSNorm to the per-head attention and indexer norms. The grouped
+            hyper-connection and PLE norms keep the PyTorch implementation. Default is True.
+        swiglu (bool): Whether to apply Liger's SwiGLU to the experts and the shared expert. Default is True.
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
+        loaded. Default is None.
+    """
+    assert not (cross_entropy and fused_linear_cross_entropy), (
+        "cross_entropy and fused_linear_cross_entropy cannot both be True."
+    )
+
+    from transformers.models.qwen4_moe import modeling_qwen4_moe
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForConditionalGeneration
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeModel
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel
+
+    from liger_kernel.transformers.model.qwen4_moe import lce_forward as qwen4_moe_lce_forward
+    from liger_kernel.transformers.model.qwen4_moe import (
+        lce_forward_for_multimodal as qwen4_moe_lce_forward_for_multimodal,
+    )
+    from liger_kernel.transformers.rms_norm import LigerRMSNormForQwen4
+    from liger_kernel.transformers.rope import liger_rotary_pos_emb_qwen4
+    from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
+
+    if rope:
+        modeling_qwen4_moe.apply_rotary_pos_emb = liger_rotary_pos_emb_qwen4
+        modeling_qwen4_moe.apply_rotary_pos_emb_vision = liger_rotary_pos_emb_vision
+    if rms_norm:
+        modeling_qwen4_moe.Qwen4MoeTextRMSNorm = LigerRMSNormForQwen4
+    if cross_entropy:
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
+    if fused_linear_cross_entropy:
+        if model is not None:
+            if isinstance(model, Qwen4MoeForCausalLM):
+                model.forward = MethodType(qwen4_moe_lce_forward, model)
+            elif isinstance(model, Qwen4MoeForConditionalGeneration):
+                model.forward = MethodType(qwen4_moe_lce_forward_for_multimodal, model)
+            # Qwen4MoeModel / Qwen4MoeTextModel have no LM head: FLCE does not apply.
+        else:
+            modeling_qwen4_moe.Qwen4MoeForCausalLM.forward = qwen4_moe_lce_forward
+            modeling_qwen4_moe.Qwen4MoeForConditionalGeneration.forward = qwen4_moe_lce_forward_for_multimodal
+    if swiglu:
+        modeling_qwen4_moe.Qwen4MoeTextMLP = LigerQwen3MoeSwiGLUMLP
+        modeling_qwen4_moe.Qwen4MoeTextExperts = LigerExperts
+
+    if model is not None:
+        text_model = _qwen4_text_model(
+            model,
+            (Qwen4MoeForCausalLM, Qwen4MoeTextModel, Qwen4MoeModel, Qwen4MoeForConditionalGeneration),
+            "qwen4_moe",
+        )
+        if rms_norm:
+            _patch_qwen4_rms_norm_modules(text_model)
+        if swiglu:
+            for decoder_layer in text_model.layers:
+                _patch_swiglu_module(decoder_layer.mlp.shared_expert, LigerQwen3MoeSwiGLUMLP)
+                _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
+
+
 def apply_liger_kernel_to_hunyuan_v1_dense(
     rope: bool = True,
     cross_entropy: bool = False,
@@ -3882,6 +4065,10 @@ MODEL_TYPE_TO_APPLY_LIGER_FN = {
     "qwen3_5_text": apply_liger_kernel_to_qwen3_5,
     "qwen3_5_moe": apply_liger_kernel_to_qwen3_5_moe,
     "qwen3_5_moe_text": apply_liger_kernel_to_qwen3_5_moe,
+    "qwen4": apply_liger_kernel_to_qwen4,
+    "qwen4_text": apply_liger_kernel_to_qwen4,
+    "qwen4_moe": apply_liger_kernel_to_qwen4_moe,
+    "qwen4_moe_text": apply_liger_kernel_to_qwen4_moe,
     "qwen3_vl": apply_liger_kernel_to_qwen3_vl,
     "qwen3_vl_text": apply_liger_kernel_to_qwen3_vl,
     "qwen3_vl_moe": apply_liger_kernel_to_qwen3_vl_moe,

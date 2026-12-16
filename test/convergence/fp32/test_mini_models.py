@@ -62,6 +62,8 @@ from liger_kernel.transformers import apply_liger_kernel_to_qwen3_moe
 from liger_kernel.transformers import apply_liger_kernel_to_qwen3_next
 from liger_kernel.transformers import apply_liger_kernel_to_qwen3_vl
 from liger_kernel.transformers import apply_liger_kernel_to_qwen3_vl_moe
+from liger_kernel.transformers import apply_liger_kernel_to_qwen4
+from liger_kernel.transformers import apply_liger_kernel_to_qwen4_moe
 from liger_kernel.transformers import apply_liger_kernel_to_smollm3
 from liger_kernel.utils import infer_device
 from test.utils import DEFAULT_DATASET_PATH
@@ -108,6 +110,8 @@ from test.utils import revert_liger_kernel_to_qwen3_moe
 from test.utils import revert_liger_kernel_to_qwen3_next
 from test.utils import revert_liger_kernel_to_qwen3_vl
 from test.utils import revert_liger_kernel_to_qwen3_vl_moe
+from test.utils import revert_liger_kernel_to_qwen4
+from test.utils import revert_liger_kernel_to_qwen4_moe
 from test.utils import revert_liger_kernel_to_smollm3
 from test.utils import set_seed
 from test.utils import simple_collate_fn
@@ -346,6 +350,22 @@ try:
     QWEN3_5_AVAILABLE = True
 except ImportError:
     QWEN3_5_AVAILABLE = False
+
+try:
+    from transformers.models.qwen4.configuration_qwen4 import Qwen4TextConfig
+    from transformers.models.qwen4.modeling_qwen4 import Qwen4ForCausalLM
+
+    QWEN4_AVAILABLE = True
+except ImportError:
+    QWEN4_AVAILABLE = False
+
+try:
+    from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
+
+    QWEN4_MOE_AVAILABLE = True
+except ImportError:
+    QWEN4_MOE_AVAILABLE = False
 
 try:
     from transformers.models.hunyuan_v1_dense.configuration_hunyuan_v1_dense import HunYuanDenseV1Config
@@ -1612,6 +1632,109 @@ if QWEN3_5_AVAILABLE:
         ),
     )
 
+if QWEN4_AVAILABLE:
+    MINI_MODEL_SETUPS["mini_qwen4"] = MiniModelConfig(
+        liger_kernel_patch_func=apply_liger_kernel_to_qwen4,
+        liger_kernel_patch_revert_func=revert_liger_kernel_to_qwen4,
+        model_class=Qwen4ForCausalLM,
+        mini_model_config=Qwen4TextConfig(
+            intermediate_size=4864,
+            vocab_size=32000,
+            hidden_size=896,
+            num_hidden_layers=4,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            hidden_act="silu",
+            max_position_embeddings=32768,
+            initializer_range=0.02,
+            rms_norm_eps=1e-6,
+            use_cache=True,
+            tie_word_embeddings=False,
+            attention_bias=False,
+            attention_dropout=0.0,
+            head_dim=128,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=64,
+            linear_value_head_dim=64,
+            linear_num_key_heads=8,
+            linear_num_value_heads=8,
+            # flash-linear-attention's gated delta rule has no fp32 kernel: indexed attention layers only
+            layer_types=["indexed_attention"] * 4,
+            hc_count=4,
+            hc_lowrank=64,
+            # A budget below the sequence length, so the QSA indexer selects
+            indexer_n_heads=2,
+            indexer_head_dim=128,
+            indexer_budget=64,
+            indexer_compress_ratio=4,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 10000000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [6, 5, 5],
+                "mrope_interleaved": True,
+            },
+            eos_token_id=2,
+            # config.dtype must be set if fla installed since there's a bug in the original code (No torch.get_current_dtype())
+            dtype=torch.float32,
+        ),
+    )
+
+if QWEN4_MOE_AVAILABLE:
+    MINI_MODEL_SETUPS["mini_qwen4_moe"] = MiniModelConfig(
+        liger_kernel_patch_func=apply_liger_kernel_to_qwen4_moe,
+        liger_kernel_patch_revert_func=revert_liger_kernel_to_qwen4_moe,
+        model_class=Qwen4MoeForCausalLM,
+        mini_model_config=Qwen4MoeTextConfig(
+            moe_intermediate_size=768,
+            shared_expert_intermediate_size=768,
+            num_experts_per_tok=2,
+            num_experts=8,
+            output_router_logits=False,
+            router_aux_loss_coef=0.001,
+            # PLE (n-gram embedding) layers must be linear attention, which the fp32 mini model has none of
+            ple_layer_ids=[],
+            vocab_size=32000,
+            hidden_size=896,
+            num_hidden_layers=4,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            hidden_act="silu",
+            max_position_embeddings=32768,
+            initializer_range=0.02,
+            rms_norm_eps=1e-6,
+            use_cache=True,
+            tie_word_embeddings=False,
+            attention_bias=False,
+            attention_dropout=0.0,
+            head_dim=128,
+            linear_conv_kernel_dim=4,
+            linear_key_head_dim=64,
+            linear_value_head_dim=64,
+            linear_num_key_heads=8,
+            linear_num_value_heads=8,
+            # flash-linear-attention's gated delta rule has no fp32 kernel: indexed attention layers only
+            layer_types=["indexed_attention"] * 4,
+            hc_count=4,
+            hc_lowrank=64,
+            # A budget below the sequence length, so the QSA indexer selects
+            indexer_n_heads=2,
+            indexer_head_dim=128,
+            indexer_budget=64,
+            indexer_compress_ratio=4,
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 10000000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [6, 5, 5],
+                "mrope_interleaved": True,
+            },
+            eos_token_id=2,
+            # config.dtype must be set if fla installed since there's a bug in the original code (No torch.get_current_dtype())
+            dtype=torch.float32,
+        ),
+    )
+
 if HUNYUAN_V1_AVAILABLE:
     MINI_MODEL_SETUPS["mini_hunyuan_v1"] = MiniModelConfig(
         liger_kernel_patch_func=apply_liger_kernel_to_hunyuan_v1_dense,
@@ -2383,6 +2506,42 @@ def run_mini_model(
                 pytest.mark.skip(
                     reason="flash-linear-attention's ChunkGatedDeltaRuleFunction does not support float32.\n"
                     + " Torch's implementation takes too long"
+                ),
+            ],
+        ),
+        pytest.param(
+            "mini_qwen4",
+            32,
+            1e-5,
+            torch.float32,
+            1e-8,
+            1e-5,
+            5e-3,
+            1e-5,
+            5e-3,
+            1e-5,
+            marks=[
+                pytest.mark.skipif(
+                    not QWEN4_AVAILABLE,
+                    reason="Qwen4 not available in this version of transformers",
+                ),
+            ],
+        ),
+        pytest.param(
+            "mini_qwen4_moe",
+            32,
+            1e-5,
+            torch.float32,
+            1e-5,  # LigerExperts sums the experts in another order: the first loss moves ~3e-5 relative
+            1e-3,
+            5e-3,
+            1e-2,  # as mini_qwen3_moe: the same LigerExperts drift after 32 steps
+            5e-3,
+            1e-5,
+            marks=[
+                pytest.mark.skipif(
+                    not QWEN4_MOE_AVAILABLE,
+                    reason="Qwen4Moe not available in this version of transformers",
                 ),
             ],
         ),
