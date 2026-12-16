@@ -572,7 +572,7 @@ def trl_reference_grpo_loss(
     elif loss_type == "dapo" or loss_type == "vespo":
         loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
     elif loss_type == "luspo":
-        loss = (per_token_loss * completion_mask.sum(-1, keepdim=True)).mean()
+        loss = (per_token_loss * completion_mask).sum(-1).mean()
 
     return loss
 
@@ -785,7 +785,7 @@ def trl_reference_grpo_loss_with_vllm_is(
     elif loss_type == "dapo":
         loss = (per_token_loss * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
     elif loss_type == "luspo":
-        loss = (per_token_loss * completion_mask.sum(-1, keepdim=True)).mean()
+        loss = (per_token_loss * completion_mask).sum(-1).mean()
 
     return loss
 
@@ -1279,8 +1279,8 @@ def test_luspo_token_level_reduced_backward_matches_reference(B, T, V, beta, pad
     )
     triton_loss.backward()
 
-    # Reference: token-level clipped objective, padded positions contribute zero loss (as in the
-    # Triton forward kernel), each sequence scaled by its valid length, mean over B * L.
+    # Reference: token-level clipped objective, masked per token, summed per sequence and averaged
+    # over B, as TRL computes LUSPO.
     logits_ref = logits.clone().requires_grad_(True)
     logp = torch.log_softmax(logits_ref[:, :-1] / temperature, -1).gather(-1, completion_ids[..., None])[..., 0]
     coef_1 = torch.exp(logp - old_logp)
@@ -1289,7 +1289,7 @@ def test_luspo_token_level_reduced_backward_matches_reference(B, T, V, beta, pad
     per_token_loss = -torch.min(coef_1 * adv, coef_2 * adv)
     if beta != 0.0:
         per_token_loss = per_token_loss + beta * (torch.exp(ref_logp - logp) - (ref_logp - logp) - 1.0)
-    reference_loss = (per_token_loss * completion_mask * completion_mask.sum(-1, keepdim=True)).mean()
+    reference_loss = (per_token_loss * completion_mask).sum(-1).mean()
     reference_loss.backward()
 
     torch.testing.assert_close(triton_loss, reference_loss, rtol=1e-5, atol=1e-5)
