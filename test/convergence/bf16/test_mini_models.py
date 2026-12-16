@@ -34,6 +34,7 @@ from liger_kernel.transformers import apply_liger_kernel_to_gemma2
 from liger_kernel.transformers import apply_liger_kernel_to_gemma3_text
 from liger_kernel.transformers import apply_liger_kernel_to_gemma4_text
 from liger_kernel.transformers import apply_liger_kernel_to_glm4
+from liger_kernel.transformers import apply_liger_kernel_to_glm4_moe
 from liger_kernel.transformers import apply_liger_kernel_to_glm4v
 from liger_kernel.transformers import apply_liger_kernel_to_glm4v_moe
 from liger_kernel.transformers import apply_liger_kernel_to_gpt_oss
@@ -81,6 +82,7 @@ from test.utils import revert_liger_kernel_to_gemma2
 from test.utils import revert_liger_kernel_to_gemma3_text
 from test.utils import revert_liger_kernel_to_gemma4_text
 from test.utils import revert_liger_kernel_to_glm4
+from test.utils import revert_liger_kernel_to_glm4_moe
 from test.utils import revert_liger_kernel_to_glm4v
 from test.utils import revert_liger_kernel_to_glm4v_moe
 from test.utils import revert_liger_kernel_to_gpt_oss
@@ -263,6 +265,14 @@ try:
     GLM4_AVAILABLE = True
 except ImportError:
     GLM4_AVAILABLE = False
+
+try:
+    from transformers.models.glm4_moe.configuration_glm4_moe import Glm4MoeConfig
+    from transformers.models.glm4_moe.modeling_glm4_moe import Glm4MoeForCausalLM
+
+    GLM4_MOE_AVAILABLE = True
+except ImportError:
+    GLM4_MOE_AVAILABLE = False
 
 try:
     # Glm4v is only available in transformers>=4.51.3
@@ -1341,6 +1351,45 @@ if GLM4_AVAILABLE:
         ),
     )
 
+if GLM4_MOE_AVAILABLE:
+    MINI_MODEL_SETUPS["mini_glm4_moe"] = MiniModelConfig(
+        liger_kernel_patch_func=apply_liger_kernel_to_glm4_moe,
+        liger_kernel_patch_revert_func=revert_liger_kernel_to_glm4_moe,
+        model_class=Glm4MoeForCausalLM,
+        mini_model_config=Glm4MoeConfig(
+            bos_token_id=1,  # None
+            eos_token_id=2,  # 151329, 151336, 151338
+            pad_token_id=2,  # 151329
+            partial_rotary_factor=0.5,
+            hidden_act="silu",
+            hidden_size=512,  # 5120
+            initializer_range=0.02,
+            intermediate_size=1024,  # 12288
+            moe_intermediate_size=256,  # 1536
+            n_routed_experts=8,  # 160
+            n_shared_experts=1,
+            num_experts_per_tok=2,  # 8
+            first_k_dense_replace=1,  # 3
+            n_group=1,
+            topk_group=1,
+            norm_topk_prob=True,
+            routed_scaling_factor=1.0,  # 2.5
+            output_router_logits=False,
+            max_position_embeddings=4096,  # 131072
+            num_attention_heads=8,  # 96
+            num_hidden_layers=4,  # 92
+            num_key_value_heads=2,  # 8
+            rms_norm_eps=1e-5,
+            tie_word_embeddings=False,
+            use_cache=True,
+            use_qk_norm=True,
+            vocab_size=32000,  # 151552
+            attention_bias=True,
+            attention_dropout=0.0,
+            attn_implementation="sdpa",  # default value, pytorch native attention
+        ),
+    )
+
 if GLM4V_AVAILABLE:
     MINI_MODEL_SETUPS["mini_glm4v"] = MiniModelConfig(
         liger_kernel_patch_func=apply_liger_kernel_to_glm4v,
@@ -1924,7 +1973,7 @@ def run_mini_model(
         }
 
         if (
-            "glm4" in model_name
+            ("glm4" in model_name and "glm4_moe" not in model_name)
             or "qwen3_next" in model_name
             or "qwen3_5" in model_name
             or "deepseek_v3" in model_name
@@ -2362,6 +2411,25 @@ def run_mini_model(
                 pytest.mark.skipif(
                     not GLM4_AVAILABLE,
                     reason="Glm4 not available in this version of transformers",
+                ),
+            ],
+        ),
+        pytest.param(
+            "mini_glm4_moe",
+            32,
+            1e-5,
+            torch.bfloat16,
+            1e-2,
+            5e-2,
+            1e-1,
+            1e-2,
+            1e-2,
+            1e-2,
+            marks=[
+                pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+                pytest.mark.skipif(
+                    not GLM4_MOE_AVAILABLE,
+                    reason="Glm4Moe not available in this version of transformers",
                 ),
             ],
         ),
