@@ -54,6 +54,7 @@ from liger_kernel.transformers import apply_liger_kernel_to_olmo2
 from liger_kernel.transformers import apply_liger_kernel_to_olmo3
 from liger_kernel.transformers import apply_liger_kernel_to_phi3
 from liger_kernel.transformers import apply_liger_kernel_to_qwen2
+from liger_kernel.transformers import apply_liger_kernel_to_qwen2_5_omni
 from liger_kernel.transformers import apply_liger_kernel_to_qwen2_5_vl
 from liger_kernel.transformers import apply_liger_kernel_to_qwen2_vl
 from liger_kernel.transformers import apply_liger_kernel_to_qwen3
@@ -101,6 +102,7 @@ from test.utils import revert_liger_kernel_to_olmo2
 from test.utils import revert_liger_kernel_to_olmo3
 from test.utils import revert_liger_kernel_to_phi3
 from test.utils import revert_liger_kernel_to_qwen2
+from test.utils import revert_liger_kernel_to_qwen2_5_omni
 from test.utils import revert_liger_kernel_to_qwen2_5_vl
 from test.utils import revert_liger_kernel_to_qwen2_vl
 from test.utils import revert_liger_kernel_to_qwen3
@@ -165,6 +167,18 @@ try:
     QWEN2_5_VL_AVAILABLE = version.parse(transformers.__version__) >= version.parse("4.52.4")
 except ImportError:
     QWEN2_5_VL_AVAILABLE = False
+
+try:
+    # The Liger patch targets the transformers v5 Qwen2.5-Omni Thinker layout
+    import transformers
+
+    from packaging import version
+    from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import Qwen2_5OmniThinkerConfig
+    from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import Qwen2_5OmniThinkerForConditionalGeneration
+
+    QWEN2_5_OMNI_AVAILABLE = version.parse(transformers.__version__) >= version.parse("5.24.0")
+except ImportError:
+    QWEN2_5_OMNI_AVAILABLE = False
 
 
 try:
@@ -940,6 +954,62 @@ if QWEN2_VL_AVAILABLE:
                 "spatial_merge_size": 2,
                 "spatial_patch_size": 14,
                 "temporal_patch_size": 2,
+            },
+        ),
+    )
+
+if QWEN2_5_OMNI_AVAILABLE:
+    MINI_MODEL_SETUPS["mini_qwen2_5_omni"] = MiniModelConfig(
+        liger_kernel_patch_func=apply_liger_kernel_to_qwen2_5_omni,
+        liger_kernel_patch_revert_func=revert_liger_kernel_to_qwen2_5_omni,
+        model_class=Qwen2_5OmniThinkerForConditionalGeneration,
+        mini_model_config=Qwen2_5OmniThinkerConfig(
+            attn_implementation="sdpa",
+            # Read by get_rope_index but not a declared field of the Thinker config in transformers 5.24.0
+            vision_start_token_id=151652,
+            text_config={
+                "attention_dropout": 0.0,
+                # bos and eos set to match the Mistral-7B tokenizer used to create the test dataset
+                "bos_token_id": 1,  # 151643
+                "eos_token_id": 2,  # 151645
+                "hidden_act": "silu",
+                "hidden_size": 1536,  # 3584
+                "initializer_range": 0.02,
+                "intermediate_size": 4864,  # 18944
+                "max_position_embeddings": 32768,
+                "max_window_layers": 4,  # 28
+                "num_attention_heads": 12,  # 28
+                "num_hidden_layers": 4,  # 28
+                "num_key_value_heads": 2,  # 4
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {"mrope_section": [16, 24, 24]},  # (temporal, height, width)
+                "sliding_window": 4096,
+                "tie_word_embeddings": False,
+                "use_cache": True,
+                "vocab_size": 32768,  # 152064  # >32k, Mistral-7B tokenizer vocab size
+                "use_sliding_window": False,
+            },
+            vision_config={
+                "depth": 4,  # 32
+                "hidden_act": "silu",
+                "hidden_size": 128,  # 1280
+                "intermediate_size": 256,  # 3420
+                "num_heads": 16,
+                "in_channels": 3,
+                "out_hidden_size": 1536,  # 3584, must match the text hidden size
+                "patch_size": 14,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2,
+                "window_size": 112,
+                "fullatt_block_indexes": [1, 3],  # [7, 15, 23, 31]
+            },
+            audio_config={
+                "encoder_layers": 2,  # 32
+                "encoder_attention_heads": 4,  # 20
+                "encoder_ffn_dim": 256,  # 5120
+                "d_model": 128,  # 1280
+                "num_mel_bins": 128,
+                "output_dim": 1536,  # 3584, must match the text hidden size
             },
         ),
     )
@@ -2183,6 +2253,25 @@ def run_mini_model(
                 pytest.mark.skipif(
                     not QWEN2_VL_AVAILABLE,
                     reason="Qwen2-VL not available in this version of transformers",
+                ),
+            ],
+        ),
+        pytest.param(
+            "mini_qwen2_5_omni",
+            32,
+            1e-5,
+            torch.bfloat16,
+            1e-2,
+            5e-2,
+            1e-1,
+            1e-2,
+            1e-2,
+            1e-2,
+            marks=[
+                pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+                pytest.mark.skipif(
+                    not QWEN2_5_OMNI_AVAILABLE,
+                    reason="Qwen2.5-Omni not available in this version of transformers",
                 ),
             ],
         ),

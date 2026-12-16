@@ -874,6 +874,17 @@ def revert_liger_kernel_to_qwen2_vl(model_config: MiniModelConfig):
     print("Liger kernel patches have been reverted.")
 
 
+def revert_liger_kernel_to_qwen2_5_omni(model_config: MiniModelConfig):
+    """
+    Revert all Liger kernel patches applied to Qwen2.5-Omni.
+    """
+    from transformers.models.qwen2_5_omni import modeling_qwen2_5_omni
+
+    importlib.reload(modeling_qwen2_5_omni)
+    model_config.model_class = modeling_qwen2_5_omni.Qwen2_5OmniThinkerForConditionalGeneration
+    print("Liger kernel patches have been reverted.")
+
+
 def revert_liger_kernel_to_qwen2_5_vl(model_config: MiniModelConfig):
     """
     Revert all Liger kernel patches applied to Qwen2.5-VL.

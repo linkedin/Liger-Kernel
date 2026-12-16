@@ -62,6 +62,12 @@ try:
 except Exception:
     _PaliGemmaCausalLMOutputWithPast = None
 
+# Newer transformers versions return the shared multimodal output (e.g. from the Qwen2.5-Omni Thinker).
+try:
+    from transformers.modeling_outputs import MultimodalCausalLMOutputWithPast as _MultimodalCausalLMOutputWithPast
+except ImportError:
+    _MultimodalCausalLMOutputWithPast = None
+
 try:
     from transformers.models.qwen2_5_vl import modeling_qwen2_5_vl
 
@@ -181,6 +187,14 @@ if _PaliGemmaCausalLMOutputWithPast is not None:
 
     @dataclass
     class LigerPaliGemmaCausalLMOutputWithPast(_PaliGemmaCausalLMOutputWithPast):
+        token_accuracy: Optional[torch.FloatTensor] = None
+        predicted_tokens: Optional[torch.LongTensor] = None
+
+
+if _MultimodalCausalLMOutputWithPast is not None:
+
+    @dataclass
+    class LigerMultimodalCausalLMOutputWithPast(_MultimodalCausalLMOutputWithPast):
         token_accuracy: Optional[torch.FloatTensor] = None
         predicted_tokens: Optional[torch.LongTensor] = None
 

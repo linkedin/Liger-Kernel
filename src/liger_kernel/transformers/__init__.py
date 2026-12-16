@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_phi3  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_pixtral  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_qwen2  # noqa: F401
+    from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_qwen2_5_omni  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_qwen2_5_vl  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_qwen2_vl  # noqa: F401
     from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_qwen3  # noqa: F401
@@ -158,6 +159,7 @@ def __getattr__(name: str):
         "apply_liger_kernel_to_phi3",
         "apply_liger_kernel_to_pixtral",
         "apply_liger_kernel_to_qwen2",
+        "apply_liger_kernel_to_qwen2_5_omni",
         "apply_liger_kernel_to_qwen2_5_vl",
         "apply_liger_kernel_to_qwen2_vl",
         "apply_liger_kernel_to_qwen3",
@@ -261,6 +263,7 @@ if _TRANSFORMERS_AVAILABLE:
             "apply_liger_kernel_to_phi3",
             "apply_liger_kernel_to_pixtral",
             "apply_liger_kernel_to_qwen2",
+            "apply_liger_kernel_to_qwen2_5_omni",
             "apply_liger_kernel_to_qwen2_5_vl",
             "apply_liger_kernel_to_qwen2_vl",
             "apply_liger_kernel_to_qwen3",
