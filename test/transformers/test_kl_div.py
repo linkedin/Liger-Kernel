@@ -12,12 +12,17 @@ device = infer_device()
 
 @pytest.mark.parametrize("student_dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("target_dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("reduction", ["none", "sum", "mean", "batchmean"])
 @pytest.mark.parametrize("log_target", [False, True])
-@pytest.mark.parametrize("upstream_scale", [1.0, 2.0])
+@pytest.mark.parametrize(
+    "reduction,upstream_kind",
+    [(reduction, kind) for reduction in ("none", "sum", "mean", "batchmean") for kind in ("unit", "double")]
+    + [("sum", "negative_view"), ("batchmean", "learned")],
+)
 def test_mixed_dtype_backward_preserves_small_gradients(
-    student_dtype, target_dtype, reduction, log_target, upstream_scale
+    student_dtype, target_dtype, reduction, log_target, upstream_kind
 ):
+    if upstream_kind in ("negative_view", "learned") and device != "cuda":
+        pytest.skip("CUDA scalar backward dispatch")
     if torch.bfloat16 in (student_dtype, target_dtype) and not supports_bfloat16():
         pytest.skip("bfloat16 not supported on this GPU")
     shape = (2, 32768)
@@ -28,13 +33,24 @@ def test_mixed_dtype_backward_preserves_small_gradients(
         target = target.log()
     actual = LigerKLDIVLoss(reduction=reduction, log_target=log_target)(x, target)
     expected = KLDivLoss(reduction=reduction, log_target=log_target)(ref_x, target.double())
-    upstream = torch.full_like(actual, upstream_scale)
-    actual.backward(upstream)
-    expected.backward(upstream.to(expected.dtype))
-    assert x.grad.dtype == student_dtype
+    if upstream_kind == "negative_view":
+        # The imaginary part of a conjugate is a lazy negative view of positive storage.
+        upstream = torch.tensor(2j, device=device).conj().imag
+    else:
+        upstream = torch.full_like(actual, 1.0 if upstream_kind == "unit" else 2.0)
+    learned_scale = upstream_kind == "learned"
+    upstream.requires_grad_(learned_scale)
+    dx = torch.autograd.grad(actual, x, upstream, create_graph=learned_scale)[0]
+    ref_dx = torch.autograd.grad(expected, ref_x, upstream.double(), create_graph=learned_scale)[0]
+    assert dx.dtype == student_dtype
+    grads = (dx,)
+    ref_grads = (ref_dx.to(student_dtype),)
+    if learned_scale:
+        grads += torch.autograd.grad(dx.sum(), upstream)
+        ref_grads += torch.autograd.grad(ref_dx.sum(), upstream)
     # Avoid an absolute tolerance that would accept complete gradient loss.
     rtol = max(1e-5, 2 * torch.finfo(student_dtype).eps)
-    torch.testing.assert_close(x.grad, ref_x.grad.to(student_dtype), rtol=rtol, atol=0)
+    torch.testing.assert_close(grads, ref_grads, rtol=rtol, atol=0)
 
 
 _SHAPE_PARAMS = (
@@ -89,9 +105,7 @@ def _test_correctness_once(
     output2 = target_kldiv(x2, target)
     assert torch.allclose(output, output2, atol=atol, rtol=rtol)
 
-    if (
-        not is_last_layer
-    ):  # if the loss is the last layer, grad_output is 1.0 and mul op is skipped, testing for that reason
+    if not is_last_layer:
         output = output * 2.0
         output2 = output2 * 2.0
 
@@ -142,7 +156,7 @@ def test_torch_compile_matches_eager(log_target, reduction):
     torch._dynamo.reset()
     torch.manual_seed(0)
     liger_kldiv = LigerKLDIVLoss(reduction=reduction, log_target=log_target)
-    compiled = torch.compile(liger_kldiv)
+    compiled = torch.compile(liger_kldiv, fullgraph=True)
     input = torch.randn(64, 1271, device=device, dtype=torch.float32).log_softmax(dim=-1)
     with torch.no_grad():
         target = torch.randn(64, 1271, device=device).softmax(dim=-1)
@@ -154,8 +168,9 @@ def test_torch_compile_matches_eager(log_target, reduction):
     out2 = compiled(x2, target)
     if reduction == "none":
         assert torch.equal(out1, out2)
-        return
-    torch.testing.assert_close(out2, out1)
-    out1.backward()
-    out2.backward()
+    else:
+        torch.testing.assert_close(out2, out1)
+    upstream = torch.randn_like(out1)
+    out1.backward(upstream)
+    out2.backward(upstream)
     torch.testing.assert_close(x2.grad, x1.grad)
