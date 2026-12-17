@@ -31,6 +31,7 @@ _TRITON_SOFTMAX_TOLERANCES = {
 @register_op(
     "softmax",
     impl_name="nvidia-triton",
+    compile_traceable=True,
     capability=Capability(modules=["triton"]),
     modes=("default",),
     default_mode="default",
