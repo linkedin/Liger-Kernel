@@ -208,3 +208,159 @@ def test_K_equals_E():
     out = LigerFusedMoEFunction.apply(x, gate_up_proj, down_proj, top_k_index, top_k_weights)
     ref = _reference_moe_forward(x, gate_up_proj, down_proj, top_k_index, top_k_weights)
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.skipif(device == "npu", reason="Triton GPU kernel test")
+def test_router_scatter_large_T_non_pow2_K():
+    """Regression test for #1731: T * K_POW2 >= 2^31 overflows int32 when K is not a power of 2."""
+    from liger_kernel.ops.fused_moe_kernels import _moe_router_scatter_kernel
+
+    T = 2**28
+    E, K, K_POW2, TPB, BLOCK_M_TOKEN = 1, 5, 8, 16, 64
+    topk_indices = torch.zeros((TPB, K), dtype=torch.int32, device=device)
+    s_scatter = torch.full((TPB * K,), 999999, dtype=torch.int32, device=device)
+    s_rev = torch.full((TPB * K,), 999999, dtype=torch.int32, device=device)
+    x_gather = torch.full((TPB * K,), 999999, dtype=torch.int32, device=device)
+    tile_row_start = torch.full((4,), 999999, dtype=torch.int32, device=device)
+    tile_expert = torch.full((4,), 999999, dtype=torch.int32, device=device)
+    partial_sum = torch.zeros((E, 1), dtype=torch.int32, device=device)
+    expert_offs = torch.zeros((E,), dtype=torch.int32, device=device)
+    expert_tile_off = torch.zeros((E,), dtype=torch.int32, device=device)
+
+    _moe_router_scatter_kernel[(1,)](
+        s_scatter,
+        s_rev,
+        x_gather,
+        tile_row_start,
+        tile_expert,
+        topk_indices,
+        T,
+        partial_sum,
+        1,
+        expert_offs,
+        expert_tile_off,
+        K_POW2=K_POW2,
+        K=K,
+        TOKENS_PER_BLOCK=TPB,
+        BLOCK_M_TOKEN=BLOCK_M_TOKEN,
+    )
+
+    assert s_scatter[:8].tolist() == [0, 1, 2, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.skipif(device == "npu", reason="Triton GPU kernel test")
+def test_grouped_gemm_row_start_near_int32_max():
+    """Regression test for #1731: row_start + m_offs must widen before addition to avoid int32 wrap."""
+    from liger_kernel.ops.fused_moe_kernels import _fused_down_proj_kernel
+    from liger_kernel.ops.fused_moe_kernels import _fused_up_proj_swiglu_kernel
+    from liger_kernel.ops.fused_moe_kernels import _moe_bwd_down_proj_kernel
+    from liger_kernel.ops.fused_moe_kernels import _moe_bwd_dX_expanded_kernel
+
+    row_start = torch.tensor([2**31 - 16], dtype=torch.int32, device=device)
+    expert_idx = torch.tensor([0], dtype=torch.int32, device=device)
+    expert_start = torch.tensor([0, 2**31 - 16], dtype=torch.int32, device=device)
+    dtype = torch.float16
+
+    x = torch.zeros((16, 16), dtype=dtype, device=device)
+    w1 = torch.zeros((1, 32, 16), dtype=dtype, device=device)
+    w2 = torch.zeros((1, 16, 16), dtype=dtype, device=device)
+    pre_act = torch.zeros((16, 32), dtype=dtype, device=device)
+    post_act = torch.zeros((16, 16), dtype=dtype, device=device)
+    Y = torch.zeros((16, 16), dtype=dtype, device=device)
+    dO = torch.zeros((16, 16), dtype=dtype, device=device)
+    d_pre_act = torch.zeros((16, 32), dtype=dtype, device=device)
+    wact = torch.zeros((16, 16), dtype=dtype, device=device)
+    dS = torch.zeros((16,), dtype=torch.float32, device=device)
+    dX_exp = torch.zeros((16, 16), dtype=dtype, device=device)
+    x_gather = torch.zeros((16,), dtype=torch.int32, device=device)
+    s_scatter = torch.zeros((16,), dtype=torch.int32, device=device)
+    topk_w = torch.zeros((16,), dtype=dtype, device=device)
+
+    _fused_up_proj_swiglu_kernel[(1, 1)](
+        x,
+        w1,
+        x_gather,
+        expert_start,
+        row_start,
+        expert_idx,
+        pre_act,
+        post_act,
+        H_dim=16,
+        I_dim=16,
+        stride_x_T=16,
+        stride_x_H=1,
+        stride_w_E=512,
+        stride_w_N=16,
+        stride_w_K=1,
+        stride_pre_TK=32,
+        stride_pre_N=1,
+        stride_post_TK=16,
+        stride_post_N=1,
+        BLOCK_M=64,
+    )
+    _fused_down_proj_kernel[(1, 1)](
+        post_act,
+        w2,
+        expert_start,
+        row_start,
+        expert_idx,
+        Y,
+        H_dim=16,
+        I_dim=16,
+        stride_post_TK=16,
+        stride_post_I=1,
+        stride_w_E=256,
+        stride_w_H=16,
+        stride_w_I=1,
+        stride_Y_TK=16,
+        stride_Y_H=1,
+        BLOCK_M=64,
+    )
+    _moe_bwd_down_proj_kernel[(1, 1)](
+        dO,
+        x_gather,
+        s_scatter,
+        topk_w,
+        w2,
+        pre_act,
+        expert_start,
+        row_start,
+        expert_idx,
+        d_pre_act,
+        wact,
+        dS,
+        H_dim=16,
+        I_dim=16,
+        stride_dO_T=16,
+        stride_dO_H=1,
+        stride_w_E=256,
+        stride_w_H=16,
+        stride_w_I=1,
+        stride_pre_TK=32,
+        stride_pre_N=1,
+        stride_d_pre_TK=32,
+        stride_d_pre_N=1,
+        stride_wact_TK=16,
+        stride_wact_I=1,
+        BLOCK_M=64,
+    )
+    _moe_bwd_dX_expanded_kernel[(1, 1)](
+        d_pre_act,
+        w1,
+        expert_start,
+        row_start,
+        expert_idx,
+        dX_exp,
+        H_dim=16,
+        I_dim=16,
+        stride_d_pre_TK=32,
+        stride_d_pre_N=1,
+        stride_w_E=512,
+        stride_w_N=16,
+        stride_w_K=1,
+        stride_dxe_TK=16,
+        stride_dxe_H=1,
+        BLOCK_M=64,
+    )
+    if device == "cuda":
+        torch.cuda.synchronize()
