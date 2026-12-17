@@ -117,6 +117,19 @@ torch_to_triton_dtype = {
 }
 
 
+def fused_linear_backward(ctx, grad_output, backward_fn):
+    """Scale saved gradients out of place when another backward may need them."""
+    grads = ctx.saved_tensors
+    # Only the final eager backward can safely reuse the saved buffers.
+    if not _is_compiling():
+        keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)
+        if keep_graph is not None and not keep_graph():
+            return backward_fn(grad_output, *grads)
+
+    # Even a unit-scale result must not alias a buffer a later backward can overwrite.
+    return tuple(g * grad_output if g is not None else None for g in grads)
+
+
 @triton.jit
 def element_mul_kernel(
     X_ptr,
