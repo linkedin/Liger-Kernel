@@ -105,6 +105,7 @@ class LigerLMHeadCE(torch.nn.Module):
         ignore_index: int = -100,
         accum_dtype=None,
         chunk_mem_const: int | None = None,
+        low_memory: bool = False,
     ):
         super().__init__()
         self.lin = torch.nn.Linear(in_features=H, out_features=V, bias=False, dtype=dtype)
@@ -112,7 +113,7 @@ class LigerLMHeadCE(torch.nn.Module):
         self.accum_dtype = accum_dtype
         self.chunk_mem_const = chunk_mem_const
         self.ce_loss = LigerFusedLinearCrossEntropyLoss(
-            ignore_index=ignore_index, reduction="mean", accum_dtype=accum_dtype
+            ignore_index=ignore_index, reduction="mean", accum_dtype=accum_dtype, low_memory=low_memory
         )
 
     def forward(self, x, y):
@@ -154,6 +155,8 @@ def setup_fused_linear_cross_entropy(input: SingleBenchmarkRunInput):
         lm_head_ce = LigerLMHeadCE(H=H, V=V, dtype=dtype).to(device)
     elif input.kernel_provider == "liger-fp32-accum":
         lm_head_ce = LigerLMHeadCE(H=H, V=V, dtype=dtype, accum_dtype=torch.float32).to(device)
+    elif input.kernel_provider == "liger-low-mem":
+        lm_head_ce = LigerLMHeadCE(H=H, V=V, dtype=dtype, low_memory=True).to(device)
     else:
         lm_head_ce = TorchLMHeadCE(H=H, V=V, dtype=dtype).to(device)
     return _input, lambda _: lm_head_ce(_input, target)
@@ -212,7 +215,7 @@ if __name__ == "__main__":
         ]
     else:
         common_configs["kernel_providers"] = (
-            ["torch", "liger"] if cutile_backend else ["torch", "liger", "liger-fp32-accum"]
+            ["torch", "liger"] if cutile_backend else ["torch", "liger", "liger-fp32-accum", "liger-low-mem"]
         )
 
     run_benchmarks(
