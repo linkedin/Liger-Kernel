@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import device_context
@@ -47,13 +48,15 @@ def _geglu_tanh_forward_kernel(a, b, c, stride, n_cols: tl.constexpr, BLOCK_SIZE
 
 
 @triton.jit
-def _geglu_tanh_backward_kernel(dc, a, b, stride, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+def _geglu_tanh_backward_kernel(dc, a, b, da, db, stride, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr):
     program_id = tl.program_id(0).to(tl.int64)
 
     # locate start index
     dc += program_id * stride
     a += program_id * stride
     b += program_id * stride
+    da += program_id * stride
+    db += program_id * stride
 
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
@@ -80,8 +83,8 @@ def _geglu_tanh_backward_kernel(dc, a, b, stride, n_cols: tl.constexpr, BLOCK_SI
     term2 = 0.5 * a_row * (1 - tanh_sq) * (sqrt_2_over_pi * (1 + 3 * 0.044715 * a_row * a_row))
     da_row = dc_row * b_row * (term1 + term2)
 
-    tl.store(a + col_offsets, da_row, mask=mask)
-    tl.store(b + col_offsets, db_row.to(dc_row.dtype), mask=mask)
+    tl.store(da + col_offsets, da_row, mask=mask)
+    tl.store(db + col_offsets, db_row.to(dc_row.dtype), mask=mask)
 
 
 def geglu_forward(a, b):
@@ -108,11 +111,17 @@ def geglu_forward(a, b):
     return a, b, c.view(*ori_shape)
 
 
-def geglu_backward(a, b, dc):
+def geglu_backward(a, b, dc, in_place: bool = True):
+    """Returns ``(da, db)``. With ``in_place`` (the eager default) they overwrite ``a`` and ``b`` to save memory.
+
+    Under torch.compile the gradients go to fresh buffers instead: overwriting the saved inputs makes Inductor
+    clone them, and fails outright when they are leaf tensors that require grad.
+    """
     ori_shape = dc.shape
     n_cols = ori_shape[-1]
     dc = dc.view(-1, n_cols)
     n_rows = dc.shape[0]
+    da, db = (a, b) if in_place else (torch.empty_like(a), torch.empty_like(b))
 
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
@@ -121,13 +130,15 @@ def geglu_backward(a, b, dc):
             dc,
             a,
             b,
+            da,
+            db,
             dc.stride(-2),
             n_cols=n_cols,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
         )
 
-    return a.view(*ori_shape), b.view(*ori_shape)
+    return da.view(*ori_shape), db.view(*ori_shape)
 
 
 class LigerGELUMulFunction(torch.autograd.Function):
@@ -142,5 +153,5 @@ class LigerGELUMulFunction(torch.autograd.Function):
     @ensure_contiguous
     def backward(ctx, dc):
         a, b = ctx.saved_tensors
-        a, b = geglu_backward(a, b, dc)
+        a, b = geglu_backward(a, b, dc, in_place=not _is_compiling())
         return a, b
