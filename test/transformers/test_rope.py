@@ -649,3 +649,41 @@ def test_seqlen1_packed_layout_is_not_copied():
     q_out, k_out = liger_rotary_pos_emb(qv, kv, cos, sin)
     assert q_out.data_ptr() == q_base.data_ptr()
     assert k_out.data_ptr() == k_base.data_ptr()
+
+
+def test_rope_seqlen_1_transposed_cossin_cache():
+    """Regression: seq_len==1 per-batch cos/sin slices (e.g. cache[0:1].transpose(0, 1))
+    report is_contiguous()==True with non-canonical stride(-2), which previously read
+    out-of-view from subsequent cache slots."""
+    torch.manual_seed(0)
+    s_max, bsz, n_q_heads, n_kv_heads, head_dim = 4, 2, 4, 4, 64
+    q_init = torch.randn(bsz, n_q_heads, 1, head_dim, device=device, dtype=torch.bfloat16)
+    k_init = torch.randn(bsz, n_kv_heads, 1, head_dim, device=device, dtype=torch.bfloat16)
+
+    cos_cache = torch.randn(s_max, bsz, head_dim, device=device, dtype=torch.bfloat16)
+    sin_cache = torch.randn(s_max, bsz, head_dim, device=device, dtype=torch.bfloat16)
+    # Shape (bsz, 1, head_dim), stride (head_dim, bsz * head_dim, 1); is_contiguous() is True.
+    cos_step = cos_cache[0:1].transpose(0, 1)
+    sin_step = sin_cache[0:1].transpose(0, 1)
+    assert cos_step.is_contiguous() and sin_step.is_contiguous()
+
+    cos_ref = cos_step.clone(memory_format=torch.contiguous_format)
+    sin_ref = sin_step.clone(memory_format=torch.contiguous_format)
+
+    q1 = q_init.clone().requires_grad_(True)
+    k1 = k_init.clone().requires_grad_(True)
+    q2 = q_init.clone().requires_grad_(True)
+    k2 = k_init.clone().requires_grad_(True)
+
+    ref_q, ref_k = _hf_partial_rope(q1, k1, cos_ref, sin_ref)
+    tt_q, tt_k = liger_rotary_pos_emb(q2, k2, cos_step, sin_step)
+
+    assert torch.allclose(ref_q, tt_q, atol=1e-1, rtol=1e-5)
+    assert torch.allclose(ref_k, tt_k, atol=1e-1, rtol=1e-5)
+
+    dq = torch.randn_like(ref_q)
+    dk = torch.randn_like(ref_k)
+    q1_g, k1_g = torch.autograd.grad((ref_q, ref_k), (q1, k1), (dq, dk))
+    q2_g, k2_g = torch.autograd.grad((tt_q, tt_k), (q2, k2), (dq.clone(), dk.clone()))
+    assert torch.allclose(q1_g, q2_g, atol=1e-1, rtol=1e-5)
+    assert torch.allclose(k1_g, k2_g, atol=1e-1, rtol=1e-5)
