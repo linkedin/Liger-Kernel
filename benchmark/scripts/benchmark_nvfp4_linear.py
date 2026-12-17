@@ -51,7 +51,7 @@ def setup_nvfp4_linear(input: SingleBenchmarkRunInput):
     nvfp4 = LigerNVFP4Linear.from_linear(dense)
     # "liger" uses the default dispatch (fused decode GEMM for short batches,
     # Triton dequantize + cuBLAS for long ones); "liger_fused" forces the fused kernels.
-    os.environ["LIGER_NVFP4_FUSED_MAX_M"] = str(1 << 30) if input.kernel_provider == "liger_fused" else "512"
+    os.environ["LIGER_NVFP4_FUSED_MAX_M"] = str(1 << 30) if input.kernel_provider == "liger_fused" else "256"
     if input.kernel_provider in ("liger", "liger_fused"):
         layer = nvfp4
     elif input.kernel_provider == "torch_dequant":

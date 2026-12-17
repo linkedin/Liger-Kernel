@@ -26,6 +26,7 @@ buffer, used by one cuBLAS GEMM and freed. The persistent weight stays 4-bit eit
 The base weight is frozen, so there is no weight gradient.
 """
 
+import functools
 import os
 
 import torch
@@ -41,12 +42,15 @@ E4M3_MAX = 448.0
 NVFP4_BLOCK = 16
 
 # Batches with more rows than this use dequantize + cuBLAS instead of the fused decode GEMM.
-_DEFAULT_FUSED_MAX_M = 512
+_DEFAULT_FUSED_MAX_M = 256
 
 
 def _fused_max_m():
     return int(os.environ.get("LIGER_NVFP4_FUSED_MAX_M", _DEFAULT_FUSED_MAX_M))
 
+
+# LIGER_NVFP4_SPLIT=0 turns off the split reduction used to fill the GPU on short batches.
+_SPLIT_ENABLED = os.environ.get("LIGER_NVFP4_SPLIT", "1").lower() not in ("0", "false", "no")
 
 # LIGER_NVFP4_AUTOTUNE=0 pins one config per batch-size bucket and skips the benchmark loop.
 _AUTOTUNE_DISABLED = os.environ.get("LIGER_NVFP4_AUTOTUNE", "1").lower() in ("0", "false", "no")
@@ -127,7 +131,7 @@ def _prune_configs(configs, named_args, **kwargs):
 
 @triton.autotune(
     configs=_get_autotune_configs(),
-    key=["M_BUCKET", "N", "K"],
+    key=["M_BUCKET", "N", "K", "SPLIT_LEN"],
     prune_configs_by={"early_config_prune": _prune_configs},
 )
 @triton.jit
@@ -142,20 +146,25 @@ def _nvfp4_linear_fwd_kernel(
     K,
     stride_xm,
     stride_ym,
+    stride_ys,  # between split-K partials (fp32 workspace); unused when SPLIT_LEN >= K
     M_BUCKET,
+    SPLIT_LEN,  # K columns reduced per program along grid axis 2 (multiple of 128)
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
+    pid_s = tl.program_id(2)
     offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
     offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
     m_mask = offs_m < M
     global_scale = tl.load(g_ptr)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k0 in range(0, K, BLOCK_K):
+    k_lo = pid_s * SPLIT_LEN
+    k_hi = tl.minimum(k_lo + SPLIT_LEN, K)
+    for k0 in range(k_lo, k_hi, BLOCK_K):
         offs_k = k0 + tl.arange(0, BLOCK_K)
         x = tl.load(
             x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :],
@@ -166,7 +175,7 @@ def _nvfp4_linear_fwd_kernel(
         acc = tl.dot(x, tl.trans(w), acc=acc)
 
     tl.store(
-        y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :],
+        y_ptr + pid_s * stride_ys + offs_m[:, None] * stride_ym + offs_n[None, :],
         acc.to(y_ptr.dtype.element_ty),
         mask=m_mask[:, None] & (offs_n[None, :] < N),
     )
@@ -174,7 +183,7 @@ def _nvfp4_linear_fwd_kernel(
 
 @triton.autotune(
     configs=_get_autotune_configs(),
-    key=["M_BUCKET", "N", "K"],
+    key=["M_BUCKET", "N", "K", "SPLIT_LEN"],
     prune_configs_by={"early_config_prune": _prune_configs},
 )
 @triton.jit
@@ -189,13 +198,16 @@ def _nvfp4_linear_bwd_dx_kernel(
     K,
     stride_dym,
     stride_dxm,
+    stride_dxs,  # between split-N partials (fp32 workspace); unused when SPLIT_LEN >= N
     M_BUCKET,
+    SPLIT_LEN,  # N rows reduced per program along grid axis 2 (multiple of 128)
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,  # output tile along K
     BLOCK_K: tl.constexpr,  # reduction tile along N
 ):
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
+    pid_s = tl.program_id(2)
     offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
     k_start = pid_k * BLOCK_N
     offs_k = k_start + tl.arange(0, BLOCK_N)
@@ -203,7 +215,9 @@ def _nvfp4_linear_bwd_dx_kernel(
     global_scale = tl.load(g_ptr)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for n0 in range(0, N, BLOCK_K):
+    n_lo = pid_s * SPLIT_LEN
+    n_hi = tl.minimum(n_lo + SPLIT_LEN, N)
+    for n0 in range(n_lo, n_hi, BLOCK_K):
         offs_n = (n0 + tl.arange(0, BLOCK_K)).to(tl.int64)
         dy = tl.load(
             dy_ptr + offs_m[:, None] * stride_dym + offs_n[None, :],
@@ -214,7 +228,7 @@ def _nvfp4_linear_bwd_dx_kernel(
         acc = tl.dot(dy, w, acc=acc)
 
     tl.store(
-        dx_ptr + offs_m[:, None] * stride_dxm + offs_k[None, :],
+        dx_ptr + pid_s * stride_dxs + offs_m[:, None] * stride_dxm + offs_k[None, :],
         acc.to(dx_ptr.dtype.element_ty),
         mask=m_mask[:, None] & (offs_k[None, :] < K),
     )
@@ -269,6 +283,41 @@ def _check_weights(weight, weight_scale, weight_scale_2):
     return N, K
 
 
+_SPLIT_ALIGN = 128  # largest BLOCK_K, so each split starts on a tile (and NVFP4 group) boundary
+_MIN_SPLIT_LEN = 512
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_count(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _split_len(M, out_dim, red_dim, device):
+    """Reduction length per program. Short batches give too few output tiles to fill the GPU,
+    so the reduction is split across programs and the fp32 partials are summed afterwards."""
+    tiles = triton.cdiv(M, 16 if M <= 32 else 64) * triton.cdiv(out_dim, 64)
+    target = 2 * _sm_count(device)
+    split = min(max(target // tiles, 1), max(red_dim // _MIN_SPLIT_LEN, 1))
+    if split <= 1:
+        return red_dim
+    return triton.cdiv(triton.cdiv(red_dim, split), _SPLIT_ALIGN) * _SPLIT_ALIGN
+
+
+def _launch_split(kernel, a, out, M, out_dim, red_dim, kernel_args):
+    """Run ``kernel`` writing [M, out_dim], splitting the reduction when the grid is small."""
+    split_len = _split_len(M, out_dim, red_dim, a.device) if _SPLIT_ENABLED else red_dim
+    split = triton.cdiv(red_dim, split_len)
+    target = out if split == 1 else torch.empty((split, M, out_dim), dtype=torch.float32, device=a.device)
+    stride_s = 0 if split == 1 else target.stride(0)
+    with device_context(a.device):
+        kernel[lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(out_dim, meta["BLOCK_N"]), split)](
+            *kernel_args(target), stride_s, _m_bucket(M), split_len
+        )
+    if split > 1:
+        out.copy_(target.sum(dim=0))
+    return out
+
+
 def _m_bucket(M):
     return triton.next_power_of_2(min(max(M, 1), 8192))
 
@@ -285,21 +334,15 @@ def nvfp4_linear_forward(x2d, weight, weight_scale, weight_scale_2, fused=None):
     if M == 0:
         return y
     g = weight_scale_2.reshape(()).to(device=x2d.device, dtype=torch.float32)
-    with device_context(x2d.device):
-        _nvfp4_linear_fwd_kernel[lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(N, meta["BLOCK_N"]))](
-            x2d,
-            weight,
-            weight_scale,
-            g,
-            y,
-            M,
-            N,
-            K,
-            x2d.stride(0),
-            y.stride(0),
-            _m_bucket(M),
-        )
-    return y
+    return _launch_split(
+        _nvfp4_linear_fwd_kernel,
+        x2d,
+        y,
+        M,
+        N,
+        K,
+        lambda out: (x2d, weight, weight_scale, g, out, M, N, K, x2d.stride(0), out.stride(-2)),
+    )
 
 
 def nvfp4_linear_backward_dx(dy2d, weight, weight_scale, weight_scale_2, fused=None):
@@ -314,21 +357,15 @@ def nvfp4_linear_backward_dx(dy2d, weight, weight_scale, weight_scale_2, fused=N
     if M == 0:
         return dx
     g = weight_scale_2.reshape(()).to(device=dy2d.device, dtype=torch.float32)
-    with device_context(dy2d.device):
-        _nvfp4_linear_bwd_dx_kernel[lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(K, meta["BLOCK_N"]))](
-            dy2d,
-            weight,
-            weight_scale,
-            g,
-            dx,
-            M,
-            N,
-            K,
-            dy2d.stride(0),
-            dx.stride(0),
-            _m_bucket(M),
-        )
-    return dx
+    return _launch_split(
+        _nvfp4_linear_bwd_dx_kernel,
+        dy2d,
+        dx,
+        M,
+        K,
+        N,
+        lambda out: (dy2d, weight, weight_scale, g, out, M, N, K, dy2d.stride(0), out.stride(-2)),
+    )
 
 
 class LigerNVFP4LinearFunction(torch.autograd.Function):

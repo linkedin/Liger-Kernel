@@ -61,6 +61,7 @@ def test_quantize_error_is_bounded():
         (7, 79, 112),  # odd N, K not a multiple of the tile
         (32, 2048, 512),  # small-batch (decode) tile path
         (33, 512, 2048),  # first large-tile M
+        (5, 1040, 1552),  # split reduction with a ragged last split (fwd over K, bwd over N)
         (1000, 1536, 1024),
         (4096, 768, 2048),
     ],
