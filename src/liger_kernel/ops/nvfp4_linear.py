@@ -555,8 +555,22 @@ def dequantize_nvfp4(weight, weight_scale, weight_scale_2, dtype=torch.float32):
     return (values * scales[..., None]).reshape(N, K).to(dtype)
 
 
+def _e2m1_round_index(a):
+    """Index into E2M1_VALUES of |x| rounded to nearest, ties to even (as ModelOpt and the
+    hardware cvt.rn E2M1 conversion): 0.25->0, 0.75->1, 1.25->1, 1.75->2, 2.5->2, 3.5->4, 5->4."""
+    return (
+        (a > 0.25).long()
+        + (a >= 0.75).long()
+        + (a > 1.25).long()
+        + (a >= 1.75).long()
+        + (a > 2.5).long()
+        + (a >= 3.5).long()
+        + (a > 5.0).long()
+    )
+
+
 def quantize_nvfp4(w):
-    """Quantize a dense [N, K] weight to the ModelOpt NVFP4 layout (round to nearest).
+    """Quantize a dense [N, K] weight to the ModelOpt NVFP4 layout (round to nearest even).
 
     Returns (weight uint8 [N, K//2], weight_scale fp8 [N, K//16], weight_scale_2 fp32 scalar).
     """
@@ -571,12 +585,7 @@ def quantize_nvfp4(w):
     weight_scale = block_scale.to(torch.float8_e4m3fn)
     denom = (weight_scale.float() * weight_scale_2)[..., None]
     scaled = torch.where(denom > 0, blocks / denom, torch.zeros_like(blocks))
-    # Count the E2M1 midpoints below |x|: round to nearest, ties to the smaller magnitude.
-    # (argmin over distances breaks ties differently on CUDA, and requantized weights hit
-    # midpoints exactly.)
-    midpoints = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=w.device)
-    midpoints = (midpoints[1:] + midpoints[:-1]) / 2
-    idx = (scaled.abs()[..., None] > midpoints).sum(-1)
+    idx = _e2m1_round_index(scaled.abs())
     codes = (idx | ((scaled < 0) & (idx > 0)).long() << 3).to(torch.uint8).view(N, K)
     weight = codes[:, 0::2] | (codes[:, 1::2] << 4)
     return weight.contiguous(), weight_scale.contiguous(), weight_scale_2.to(torch.float32)

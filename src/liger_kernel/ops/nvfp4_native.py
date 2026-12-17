@@ -95,15 +95,15 @@ def _quantize_nvfp4_kernel(
     safe = tl.where(denom > 0, denom, 1.0)
     scaled = tl.where(denom[:, :, None] > 0, tl.math.div_rn(blocks, safe[:, :, None]), 0.0)
 
-    # Round to the nearest E2M1 value; ties go to the smaller magnitude (as quantize_nvfp4).
+    # Round to the nearest E2M1 value, ties to even (as quantize_nvfp4, ModelOpt and cvt.rn).
     a = tl.abs(scaled)
     code = (
         (a > 0.25).to(tl.uint8)
-        + (a > 0.75).to(tl.uint8)
+        + (a >= 0.75).to(tl.uint8)
         + (a > 1.25).to(tl.uint8)
-        + (a > 1.75).to(tl.uint8)
+        + (a >= 1.75).to(tl.uint8)
         + (a > 2.5).to(tl.uint8)
-        + (a > 3.5).to(tl.uint8)
+        + (a >= 3.5).to(tl.uint8)
         + (a > 5.0).to(tl.uint8)
     )
     code = code | tl.where((scaled < 0) & (code > 0), 8, 0).to(tl.uint8)

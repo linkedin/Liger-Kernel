@@ -253,6 +253,30 @@ def test_native_matches_fake_quant(M, N, K, dtype):
     torch.testing.assert_close(x.grad.float(), ref_dx, atol=2e-2, rtol=2e-2)
 
 
+@requires_cuda
+def test_requantized_transpose_matches_reference():
+    """W^T requantized along out_features matches quantize_nvfp4 bit for bit.
+
+    Requantizing an FP4 weight along the other axis puts many values exactly on E2M1
+    midpoints, so this pins the tie rule (round half to even) on both sides.
+    """
+    torch.manual_seed(0)
+    w = dequantize_nvfp4(*quantize_nvfp4(torch.randn(1536, 2048, device=device) * 0.05))
+    q, s, g, _ = quantize_nvfp4_swizzled(w.T.contiguous())
+    ref_q, ref_s, ref_g = quantize_nvfp4(w.T.contiguous())
+    torch.testing.assert_close(g, ref_g)
+    assert torch.equal(s.view(torch.uint8), swizzle_scales(ref_s).view(torch.uint8))
+    assert torch.equal(q, ref_q)
+
+
+def test_e2m1_ties_round_to_even():
+    scale = torch.ones(1, 16)
+    x = torch.tensor([[0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -2.5, -5.0, 6.0, 0, 0, 0, 0, 0, 0]])
+    q, s, g = quantize_nvfp4(x * scale)
+    got = dequantize_nvfp4(q, s, g)[0, :10] / (s.float()[0, 0] * g)
+    assert got.tolist() == [0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0, -2.0, -4.0, 6.0]
+
+
 @requires_native_fp4
 def test_native_module_lora_training_step():
     """A LoRA step on the native W4A4 base tracks the dense base closely."""
