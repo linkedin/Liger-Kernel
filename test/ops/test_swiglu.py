@@ -181,3 +181,16 @@ def test_swiglu_global_set_backend(backend):
 
     y_explicit = dispatch("swiglu", a, b, backend=backend)
     torch.testing.assert_close(y_pinned, y_explicit, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("backend", _REGISTERED_BACKENDS or ["__none__"])
+def test_swiglu_rejects_mismatched_shapes(backend):
+    """A PyTorch-broadcastable singleton operand must raise instead of reading out of bounds."""
+    if backend == "__none__":
+        pytest.skip("No swiglu backends registered")
+
+    a = torch.randn(4, 8, 256, device="cuda", dtype=torch.float32)
+    b = torch.randn(1, 8, 256, device="cuda", dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="same shape"):
+        dispatch("swiglu", a, b, backend=backend)

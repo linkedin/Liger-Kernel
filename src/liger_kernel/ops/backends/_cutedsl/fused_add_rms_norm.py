@@ -126,6 +126,10 @@ def _fused_add_rms_norm_cutedsl_forward(
     (saved for the backward), ``W_kernel`` is the kernel weight (raw for Gemma), and ``RSTD``
     is fp32.
     """
+    if X.shape != R.shape:
+        raise ValueError(
+            f"fused_add_rms_norm requires X and R to have the same shape, got {tuple(X.shape)} and {tuple(R.shape)}"
+        )
     shape = X.shape
     N = shape[-1]
 

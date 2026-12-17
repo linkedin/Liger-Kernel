@@ -128,6 +128,8 @@ def geglu_forward(a, b):
     """
     High-performance GEGLU forward pass for NPU using flatten 1D approach.
     """
+    if a.shape != b.shape:
+        raise ValueError(f"geglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     if not a.is_contiguous():
         a = a.contiguous()
     if not b.is_contiguous():

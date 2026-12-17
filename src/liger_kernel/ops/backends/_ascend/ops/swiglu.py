@@ -89,6 +89,8 @@ def get_optimal_block_size(total_elements, is_backward: bool = False):
 
 
 def swiglu_forward(a, b):
+    if a.shape != b.shape:
+        raise ValueError(f"swiglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     if not a.is_contiguous():
         a = a.contiguous()
     if not b.is_contiguous():

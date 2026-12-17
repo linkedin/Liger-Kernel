@@ -164,6 +164,8 @@ def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier,
 
 
 def swiglu_forward(a, b, gate_multiplier: float = 1.0):
+    if a.shape != b.shape:
+        raise ValueError(f"swiglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     ori_shape = a.shape
 
     n_cols = ori_shape[-1]

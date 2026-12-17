@@ -85,6 +85,8 @@ def _geglu_tanh_backward_kernel(dc, a, b, stride, n_cols: tl.constexpr, BLOCK_SI
 
 
 def geglu_forward(a, b):
+    if a.shape != b.shape:
+        raise ValueError(f"geglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     ori_shape = a.shape
 
     n_cols = ori_shape[-1]

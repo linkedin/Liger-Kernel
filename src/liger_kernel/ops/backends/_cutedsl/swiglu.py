@@ -432,6 +432,8 @@ def _swiglu_cutedsl_forward(
     Returns ``(a_eff, b, c)`` where ``a_eff`` is the gate-multiplied ``a``
     saved for the backward.  ``c`` keeps the original shape.
     """
+    if a.shape != b.shape:
+        raise ValueError(f"swiglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     shape = a.shape
     N = shape[-1]
     # Pre-scale a by gate_multiplier so the kernel only sees silu(a') * b.
