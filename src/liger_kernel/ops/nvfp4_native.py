@@ -91,22 +91,24 @@ def _quantize_nvfp4_kernel(
     blocks = tl.reshape(x, (BLOCK_M, G, 16))
     block_scale = tl.minimum(tl.math.div_rn(tl.math.div_rn(tl.max(tl.abs(blocks), axis=2), 6.0), global_scale), 448.0)
     scale_fp8 = block_scale.to(tl.float8e4nv)
-    denom = scale_fp8.to(tl.float32) * global_scale
-    safe = tl.where(denom > 0, denom, 1.0)
-    scaled = tl.where(denom[:, :, None] > 0, tl.math.div_rn(blocks, safe[:, :, None]), 0.0)
+    denom = (scale_fp8.to(tl.float32) * global_scale)[:, :, None]
 
-    # Round to the nearest E2M1 value, ties to even (as quantize_nvfp4, ModelOpt and cvt.rn).
-    a = tl.abs(scaled)
+    # Round |x| / denom to the nearest E2M1 value, ties to even, without dividing: the sign of
+    # fma(-midpoint, denom, |x|) is exact (one rounding never flips a sign), so each midpoint
+    # test matches quantize_nvfp4 bit for bit and costs one FMA.
+    a = tl.abs(blocks)
     code = (
-        (a > 0.25).to(tl.uint8)
-        + (a >= 0.75).to(tl.uint8)
-        + (a > 1.25).to(tl.uint8)
-        + (a >= 1.75).to(tl.uint8)
-        + (a > 2.5).to(tl.uint8)
-        + (a >= 3.5).to(tl.uint8)
-        + (a > 5.0).to(tl.uint8)
+        (tl.fma(-0.25, denom, a) > 0).to(tl.uint8)
+        + (tl.fma(-0.75, denom, a) >= 0).to(tl.uint8)
+        + (tl.fma(-1.25, denom, a) > 0).to(tl.uint8)
+        + (tl.fma(-1.75, denom, a) >= 0).to(tl.uint8)
+        + (tl.fma(-2.5, denom, a) > 0).to(tl.uint8)
+        + (tl.fma(-3.5, denom, a) >= 0).to(tl.uint8)
+        + (tl.fma(-5.0, denom, a) > 0).to(tl.uint8)
     )
-    code = code | tl.where((scaled < 0) & (code > 0), 8, 0).to(tl.uint8)
+    code = tl.where(denom > 0, code, 0).to(tl.uint8)
+    code = code | tl.where((blocks < 0) & (code > 0), 8, 0).to(tl.uint8)
+    code = tl.reshape(code, (BLOCK_M, BLOCK_K))
     lo, hi = tl.split(tl.reshape(code, (BLOCK_M, BLOCK_K // 2, 2)))
     packed = lo | (hi << 4)
     pcols = pid_k * (BLOCK_K // 2) + tl.arange(0, BLOCK_K // 2)

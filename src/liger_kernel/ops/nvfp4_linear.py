@@ -424,18 +424,22 @@ def dequantize_nvfp4(weight, weight_scale, weight_scale_2, dtype=torch.float32):
     return (values * scales[..., None]).reshape(N, K).to(dtype)
 
 
-def _e2m1_round_index(a):
-    """Index into E2M1_VALUES of |x| rounded to nearest, ties to even (as ModelOpt and the
-    hardware cvt.rn E2M1 conversion): 0.25->0, 0.75->1, 1.25->1, 1.75->2, 2.5->2, 3.5->4, 5->4."""
-    return (
-        (a > 0.25).long()
-        + (a >= 0.75).long()
-        + (a > 1.25).long()
-        + (a >= 1.75).long()
-        + (a > 2.5).long()
-        + (a >= 3.5).long()
-        + (a > 5.0).long()
-    )
+# Midpoints between E2M1 values and whether a value exactly on one rounds up (to the even code).
+E2M1_MIDPOINTS = ((0.25, False), (0.75, True), (1.25, False), (1.75, True), (2.5, False), (3.5, True), (5.0, False))
+
+
+def _e2m1_round_index(mag, denom):
+    """Index into E2M1_VALUES of mag / denom rounded to nearest, ties to even (as ModelOpt and
+    the hardware cvt.rn E2M1 conversion).
+
+    Decided exactly as mag vs midpoint * denom in float64 (the product is exact there), not on
+    a rounded quotient, so a value one ulp from a midpoint never flips.
+    """
+    mag, denom = mag.double(), denom.double()
+    idx = torch.zeros(mag.shape, dtype=torch.long, device=mag.device)
+    for t, up in E2M1_MIDPOINTS:
+        idx += (mag >= t * denom if up else mag > t * denom).long()
+    return idx
 
 
 def quantize_nvfp4(w):
@@ -453,8 +457,7 @@ def quantize_nvfp4(w):
     block_scale = (blocks.abs().amax(-1) / E2M1_MAX / weight_scale_2).clamp(max=E4M3_MAX)
     weight_scale = block_scale.to(torch.float8_e4m3fn)
     denom = (weight_scale.float() * weight_scale_2)[..., None]
-    scaled = torch.where(denom > 0, blocks / denom, torch.zeros_like(blocks))
-    idx = _e2m1_round_index(scaled.abs())
-    codes = (idx | ((scaled < 0) & (idx > 0)).long() << 3).to(torch.uint8).view(N, K)
+    idx = torch.where(denom > 0, _e2m1_round_index(blocks.abs(), denom), 0)
+    codes = (idx | ((blocks < 0) & (idx > 0)).long() << 3).to(torch.uint8).view(N, K)
     weight = codes[:, 0::2] | (codes[:, 1::2] << 4)
     return weight.contiguous(), weight_scale.contiguous(), weight_scale_2.to(torch.float32)
