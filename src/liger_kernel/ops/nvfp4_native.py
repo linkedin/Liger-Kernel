@@ -19,6 +19,8 @@ import triton
 import triton.language as tl
 
 from liger_kernel.ops.nvfp4_linear import _AUTOTUNE_DISABLED
+from liger_kernel.ops.nvfp4_linear import _INV_E2M1_MAX
+from liger_kernel.ops.nvfp4_linear import _INV_GLOBAL
 from liger_kernel.ops.nvfp4_linear import NVFP4_BLOCK
 from liger_kernel.ops.nvfp4_linear import _check_weights
 from liger_kernel.ops.nvfp4_linear import nvfp4_dequantize
@@ -84,6 +86,8 @@ def _quantize_nvfp4_kernel(
     stride_xm,
     n_col_blocks,  # ceil(K / 16 / 4)
     M_BUCKET,
+    INV_GLOBAL: tl.constexpr,
+    INV_E2M1_MAX: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
@@ -99,13 +103,15 @@ def _quantize_nvfp4_kernel(
 
     # IEEE divisions (div_rn): Triton's "/" on fp32 is approximate, and requantized weights put
     # many values exactly on E2M1 midpoints, where one ulp flips the rounding.
-    global_scale = tl.math.div_rn(tl.maximum(tl.load(amax_ptr), 1e-12), 6.0 * 448.0)
+    # Same arithmetic as quantize_nvfp4: multiply by the fp32 reciprocals of the constants,
+    # divide (IEEE) by the global scale.
+    global_scale = tl.maximum(tl.load(amax_ptr), 1e-12) * INV_GLOBAL
     if (pid_m == 0) & (pid_k == 0):
         tl.store(g_ptr, global_scale)
         tl.store(alpha_ptr, global_scale * tl.load(other_g_ptr))
     G: tl.constexpr = BLOCK_K // 16
     blocks = tl.reshape(x, (BLOCK_M, G, 16))
-    block_scale = tl.minimum(tl.math.div_rn(tl.math.div_rn(tl.max(tl.abs(blocks), axis=2), 6.0), global_scale), 448.0)
+    block_scale = tl.minimum(tl.math.div_rn(tl.max(tl.abs(blocks), axis=2) * INV_E2M1_MAX, global_scale), 448.0)
     scale_fp8 = block_scale.to(tl.float8e4nv)
     denom = (scale_fp8.to(tl.float32) * global_scale)[:, :, None]
 
@@ -188,6 +194,8 @@ def quantize_nvfp4_swizzled(x2d: torch.Tensor, other_global_scale: torch.Tensor 
             x2d.stride(0),
             n_col_blocks,
             triton.next_power_of_2(min(max(M, 1), 16384)),
+            INV_GLOBAL=_INV_GLOBAL,
+            INV_E2M1_MAX=_INV_E2M1_MAX,
         )
     return q, s, g, alpha
 

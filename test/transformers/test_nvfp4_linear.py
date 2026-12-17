@@ -205,17 +205,18 @@ requires_native_fp4 = pytest.mark.skipif(
 
 
 @requires_cuda
-@pytest.mark.parametrize("M, K", [(1, 64), (130, 160), (257, 4096)])
+@pytest.mark.parametrize("M, K", [(1, 64), (130, 160), (257, 4096), (1000, 1536)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_native_quantize_matches_reference(M, K, dtype):
-    """The Triton activation quantizer equals quantize_nvfp4 plus the cuBLAS scale swizzle."""
-    torch.manual_seed(0)
-    x = (torch.randn(M, K, device=device) * 0.3).to(dtype)
-    q, s, g, _ = quantize_nvfp4_swizzled(x)
-    ref_q, ref_s, ref_g = quantize_nvfp4(x)
-    torch.testing.assert_close(g, ref_g)
-    assert torch.equal(s.view(torch.uint8), swizzle_scales(ref_s).view(torch.uint8))
-    assert torch.equal(q, ref_q)
+    """The Triton activation quantizer equals quantize_nvfp4 plus the cuBLAS scale swizzle, bit for bit."""
+    for seed in range(4):
+        torch.manual_seed(seed)
+        x = (torch.randn(M, K, device=device) * 0.3).to(dtype)
+        q, s, g, _ = quantize_nvfp4_swizzled(x)
+        ref_q, ref_s, ref_g = quantize_nvfp4(x)
+        assert torch.equal(g, ref_g)
+        assert torch.equal(s.view(torch.uint8), swizzle_scales(ref_s).view(torch.uint8))
+        assert torch.equal(q, ref_q)
 
 
 def test_swizzle_layout():

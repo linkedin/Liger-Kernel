@@ -40,6 +40,8 @@ E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 E2M1_MAX = 6.0
 E4M3_MAX = 448.0
 NVFP4_BLOCK = 16
+_INV_GLOBAL = 1.0 / (E2M1_MAX * E4M3_MAX)
+_INV_E2M1_MAX = 1.0 / E2M1_MAX
 
 # Batches with more rows than this use dequantize + cuBLAS instead of the fused decode GEMM.
 _DEFAULT_FUSED_MAX_M = 256
@@ -452,9 +454,12 @@ def quantize_nvfp4(w):
     N, K = w.shape
     w = w.float()
     amax = w.abs().amax().clamp(min=1e-12)
-    weight_scale_2 = (amax / (E2M1_MAX * E4M3_MAX)).reshape(())
+    # Constants are applied as multiplications by their fp32 reciprocals (PyTorch's CUDA
+    # division by a Python scalar does that too), so every device and the Triton quantizer
+    # round the scales identically.
+    weight_scale_2 = (amax * _INV_GLOBAL).reshape(())
     blocks = w.view(N, K // NVFP4_BLOCK, NVFP4_BLOCK)
-    block_scale = (blocks.abs().amax(-1) / E2M1_MAX / weight_scale_2).clamp(max=E4M3_MAX)
+    block_scale = ((blocks.abs().amax(-1) * _INV_E2M1_MAX) / weight_scale_2).clamp(max=E4M3_MAX)
     weight_scale = block_scale.to(torch.float8_e4m3fn)
     denom = (weight_scale.float() * weight_scale_2)[..., None]
     idx = torch.where(denom > 0, _e2m1_round_index(blocks.abs(), denom), 0)
