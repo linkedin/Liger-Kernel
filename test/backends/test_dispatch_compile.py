@@ -1,7 +1,7 @@
 """``dispatch`` under ``torch.compile``: resolution must not break the graph.
 
-CPU-only: toy ops registered under the ``nvidia-triton`` name stand in for
-traceable impls, and under other names for opaque ones.
+CPU-only: toy ops registered with ``compile_traceable=True`` stand in for
+traceable impls, and without it for opaque ones.
 """
 
 from __future__ import annotations
@@ -52,6 +52,8 @@ class _Double(torch.autograd.Function):
 
 
 def _register(op, impl_name, scale, rank, **kw):
+    kw.setdefault("compile_traceable", True)
+
     def fwd(x, *, mode=None):
         return _Double.apply(x) * (scale / 2)
 
@@ -78,7 +80,7 @@ def test_traceable_impl_compiles_without_graph_break(toy_op):
 
 
 def test_opaque_impl_keeps_graph_break(toy_op):
-    _register(toy_op, "nvidia-cutedsl", 3.0, 10)
+    _register(toy_op, "nvidia-cutedsl", 3.0, 10, compile_traceable=False)
     x = torch.randn(4, 8)
     with pytest.raises(Exception):
         torch.compile(_model(toy_op), fullgraph=True, backend="eager")(x)
@@ -87,13 +89,25 @@ def test_opaque_impl_keeps_graph_break(toy_op):
     torch.testing.assert_close(out, torch.sin(x * 3).sum())
 
 
-def test_compile_traceable_override(toy_op):
-    _register(toy_op, "nvidia-cutedsl", 3.0, 10, compile_traceable=True)
-    x = torch.randn(4, 8)
-    out = torch.compile(_model(toy_op), fullgraph=True, backend="eager")(x)
-    torch.testing.assert_close(out, torch.sin(x * 3).sum())
+def _dynamo_guards_environ() -> bool:
+    key = "LIGER_KERNEL_TEST_ENVIRON_GUARD"
+    os.environ.pop(key, None)
+
+    def f(x):
+        return x * (2 if os.environ.get(key) else 3)
+
+    cf = torch.compile(f, backend="eager")
+    x = torch.ones(1)
+    cf(x)
+    os.environ[key] = "1"
+    try:
+        return bool(cf(x).item() == 2)
+    finally:
+        os.environ.pop(key, None)
+        torch._dynamo.reset()
 
 
+@pytest.mark.skipif(not _dynamo_guards_environ(), reason="this torch's Dynamo does not guard on os.environ reads")
 def test_env_override_after_compile_is_honored(toy_op):
     _register(toy_op, "nvidia-triton", 2.0, 50)
     _register(toy_op, "other-triton", 5.0, 90)

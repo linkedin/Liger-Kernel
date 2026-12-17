@@ -110,24 +110,19 @@ class OpImpl:
     preference_rank: int = 100
     tolerances: Mapping[Any, Mapping[str, float]] = field(default_factory=dict)
     notes: str = ""
-    compile_traceable: Optional[bool] = None
+    compile_traceable: bool = False
     """Whether ``torch.compile`` may trace into this impl.
 
-    ``None`` (the default) means: traceable for Triton impls (Dynamo
-    captures user-defined Triton kernels), opaque for everything else.
-    Opaque impls run behind a :func:`torch.compiler.disable` boundary, which
+    Opt-in per impl. Set it only after checking that the impl compiles with
+    zero graph breaks and is no slower compiled than eager (host syncs such as
+    ``.item()`` inside the impl turn into extra breaks). Impls left at
+    ``False`` run behind a :func:`torch.compiler.disable` boundary, which
     costs a graph break per call but is always safe.
     """
 
     @property
     def backend(self) -> str:  # back-compat alias for legacy callers
         return self.impl_name
-
-    @property
-    def traceable_under_compile(self) -> bool:
-        if self.compile_traceable is not None:
-            return self.compile_traceable
-        return self.impl_name.endswith("-triton")
 
     def call(self, *args, **kwargs):
         """Invoke this impl, preferring the autograd_function if present.
@@ -180,7 +175,7 @@ def register_impl(
     tolerances: Optional[Mapping[Any, Mapping[str, float]]] = None,
     notes: str = "",
     backend: Optional[str] = None,  # back-compat alias for impl_name
-    compile_traceable: Optional[bool] = None,
+    compile_traceable: bool = False,
 ):
     """Decorator that registers a kernel implementation in the global registry.
 

@@ -370,9 +370,9 @@ def dispatch(
     used (legacy behavior).
 
     Under ``torch.compile``, resolution happens once at trace time and does not
-    break the graph. Impls whose :attr:`OpImpl.traceable_under_compile` is true
-    (Triton, by default) are traced into the graph; the rest run behind a
-    :func:`torch.compiler.disable` boundary, as every impl did before.
+    break the graph. Impls registered with ``compile_traceable=True`` are traced
+    into the graph; the rest run behind a :func:`torch.compiler.disable`
+    boundary, as every impl did before.
     """
     if impl is None and backend is not None:
         impl = backend
@@ -383,7 +383,7 @@ def dispatch(
         )
         name = _impl_name_for_compile(op_name, explicit, device)
         selected = _REGISTRY[(op_name, name)]
-        if selected.traceable_under_compile:
+        if selected.compile_traceable:
             return selected.call(*args, **kwargs)
         return _call_opaque(selected, *args, **kwargs)
     selected = resolve_impl(op_name, requested=impl, device=device)
