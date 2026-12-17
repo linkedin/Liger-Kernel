@@ -60,12 +60,14 @@ _AUTOTUNE_DISABLED = os.environ.get("LIGER_NVFP4_AUTOTUNE", "1").lower() in ("0"
 
 
 @triton.jit
-def _e2m1_decode(code):
-    """Map 4-bit E2M1 codes (int) to fp32 values."""
-    # Cast before subtracting to avoid unsigned wraparound in masked lanes.
-    n = (code & 7).to(tl.float32)
-    magnitude = tl.where(n < 4.0, n * 0.5, tl.where(n < 6.0, n - 2.0, 2.0 * n - 8.0))
-    return tl.where((code & 8) != 0, -magnitude, magnitude)
+def _e2m1_to_f16_bits(sign_mag):
+    """Place E2M1 codes (bit 3 = sign, bits 0-2 = exponent|mantissa) into fp16 bit patterns.
+
+    Exponent and mantissa land in the low exponent bits and the top mantissa bit, so the
+    fp16 value is the E2M1 value times 2**-14 (code 1 becomes the fp16 subnormal 2**-15).
+    Callers fold the 2**14 back into the block scale. Shifts and masks only, no compares.
+    """
+    return ((sign_mag & 7) << 9) | ((sign_mag & 8) << 12)
 
 
 @triton.jit
@@ -96,10 +98,13 @@ def _decode_tile(
             mask=row_mask & (groups[None, :] < K // 16),
             other=0.0,
         ).to(tl.float32)
-        * global_scale
+        * (global_scale * 16384.0)  # undo the 2**-14 of the fp16 bit placement
     )
     # Low nibble is the even column, high nibble the following one.
-    values = tl.interleave(_e2m1_decode(packed & 15), _e2m1_decode(packed >> 4))
+    p = packed.to(tl.uint16)
+    lo = _e2m1_to_f16_bits(p).to(tl.float16, bitcast=True)
+    hi = _e2m1_to_f16_bits(p >> 4).to(tl.float16, bitcast=True)
+    values = tl.interleave(lo, hi).to(tl.float32)
     values = tl.reshape(values, (R, C // 16, 16)) * scale[:, :, None]
     return tl.reshape(values, (R, C)).to(OUT_DTYPE)
 
