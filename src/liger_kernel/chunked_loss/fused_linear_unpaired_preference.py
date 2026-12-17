@@ -116,7 +116,7 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
 
         if len(argnums) == 0:
 
-            def fused_fwd_bwd(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk):
+            def fused_fwd_bwd(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk, **chunk_loss_kwargs):
                 loss, aux = compute_loss(
                     input_chunk,
                     weight,
@@ -124,11 +124,12 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
                     preference_labels_chunk,
                     bias,
                     ref_input_chunk=ref_input_chunk,
+                    **chunk_loss_kwargs,
                 )
                 return (), (loss, aux)
         else:
 
-            def fused_fwd_bwd(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk):
+            def fused_fwd_bwd(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk, **chunk_loss_kwargs):
                 """
                 Fused forward and backward pass for a chunk of input and target.
                 """
@@ -139,6 +140,7 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
                     preference_labels_chunk,
                     bias,
                     ref_input_chunk=ref_input_chunk,
+                    **chunk_loss_kwargs,
                 )
 
         def accumulate_chunk(
@@ -146,6 +148,7 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
             target_chunk,
             preference_labels_chunk=None,
             ref_input_chunk=None,
+            **chunk_loss_kwargs,
         ):
             (
                 grads,
@@ -159,7 +162,7 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
                         *aux_outputs,
                     ),
                 ),
-            ) = fused_fwd_bwd(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk)
+            ) = fused_fwd_bwd(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk, **chunk_loss_kwargs)
 
             grad_map = dict(zip(argnums, grads))
             chunk_grad_input = grad_map.get(0, None)
@@ -203,6 +206,12 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
         _input_chunks = torch.chunk(_input, chunks=chunks, dim=0)
         _target_chunks = torch.chunk(target, chunks=chunks, dim=0)
         _preference_labels_chunks = torch.chunk(preference_labels, chunks=chunks, dim=0)
+        kl = loss_kwargs.get("kl")
+        _kl_chunks = (
+            torch.chunk(kl, chunks=chunks, dim=0)
+            if isinstance(kl, torch.Tensor) and kl.ndim == 1 and kl.numel() > 1
+            else [kl] * len(_input_chunks)
+        )
 
         if use_ref_model:
             _ref_input_chunks = torch.chunk(ref_input, chunks=chunks, dim=0)
@@ -212,11 +221,13 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
             target_chunk,
             ref_input_chunk,
             preference_labels_chunk,
+            kl_chunk,
         ) in zip(
             _input_chunks,
             _target_chunks,
             (_ref_input_chunks if use_ref_model else [None] * len(_input_chunks)),
             _preference_labels_chunks,
+            _kl_chunks,
         ):
             # mark input_chunk, target_chunk, and target dimension 1 (sequence length) as dynamic to prevent torch.compile recompilation
             torch._dynamo.mark_dynamic(input_chunk, 1)
@@ -226,7 +237,8 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
             torch._dynamo.mark_dynamic(preference_labels_chunk, 1)
 
             # accumulate loss, gradients, and metrics
-            accumulate_chunk(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk)
+            chunk_loss_kwargs = {"kl": kl_chunk} if "kl" in loss_kwargs else {}
+            accumulate_chunk(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk, **chunk_loss_kwargs)
 
         # Aggregate aux outputs lists into tensors
         for i, aux in enumerate(aggregated_aux_outputs):
