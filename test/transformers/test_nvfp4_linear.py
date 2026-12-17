@@ -213,7 +213,7 @@ def test_native_quantize_matches_reference(M, K, dtype):
     """The Triton activation quantizer equals quantize_nvfp4 plus the cuBLAS scale swizzle."""
     torch.manual_seed(0)
     x = (torch.randn(M, K, device=device) * 0.3).to(dtype)
-    q, s, g = quantize_nvfp4_swizzled(x)
+    q, s, g, _ = quantize_nvfp4_swizzled(x)
     ref_q, ref_s, ref_g = quantize_nvfp4(x)
     torch.testing.assert_close(g, ref_g)
     assert torch.equal(s.view(torch.uint8), swizzle_scales(ref_s).view(torch.uint8))

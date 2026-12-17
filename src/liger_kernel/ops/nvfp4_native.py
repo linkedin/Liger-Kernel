@@ -18,8 +18,6 @@ import torch
 import triton
 import triton.language as tl
 
-from liger_kernel.ops.nvfp4_linear import E2M1_MAX
-from liger_kernel.ops.nvfp4_linear import E4M3_MAX
 from liger_kernel.ops.nvfp4_linear import NVFP4_BLOCK
 from liger_kernel.ops.nvfp4_linear import _check_weights
 from liger_kernel.ops.nvfp4_linear import dequantize_nvfp4
@@ -64,6 +62,9 @@ def _quantize_nvfp4_kernel(
     amax_ptr,  # () fp32 tensor amax
     q_ptr,  # (M, K // 2) uint8
     s_ptr,  # flat swizzled float8_e4m3fn scales
+    g_ptr,  # () fp32 out: this tensor's global scale
+    other_g_ptr,  # () fp32 in: the other GEMM operand's global scale
+    alpha_ptr,  # () fp32 out: g * other_g, the GEMM's output scale
     M,
     K,
     stride_xm,
@@ -71,6 +72,9 @@ def _quantize_nvfp4_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
+    # The grid also covers the swizzle padding (rows up to a multiple of 128, scale columns
+    # up to a multiple of 4): those lanes load zeros and write zero scales, so the scale
+    # buffer needs no memset.
     pid_m = tl.program_id(0)
     pid_k = tl.program_id(1)
     rows = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
@@ -81,6 +85,9 @@ def _quantize_nvfp4_kernel(
     # IEEE divisions (div_rn): Triton's "/" on fp32 is approximate, and requantized weights put
     # many values exactly on E2M1 midpoints, where one ulp flips the rounding.
     global_scale = tl.math.div_rn(tl.maximum(tl.load(amax_ptr), 1e-12), 6.0 * 448.0)
+    if (pid_m == 0) & (pid_k == 0):
+        tl.store(g_ptr, global_scale)
+        tl.store(alpha_ptr, global_scale * tl.load(other_g_ptr))
     G: tl.constexpr = BLOCK_K // 16
     blocks = tl.reshape(x, (BLOCK_M, G, 16))
     block_scale = tl.minimum(tl.math.div_rn(tl.math.div_rn(tl.max(tl.abs(blocks), axis=2), 6.0), global_scale), 448.0)
@@ -119,40 +126,52 @@ def _quantize_nvfp4_kernel(
         + (r_in // 32)[:, None] * 4
         + (groups % 4)[None, :]
     )
-    tl.store(s_ptr + offs, scale_fp8, mask=(rows[:, None] < M) & (groups[None, :] < K // 16))
+    tl.store(
+        s_ptr + offs, scale_fp8, mask=(rows[:, None] < tl.cdiv(M, 128) * 128) & (groups[None, :] < n_col_blocks * 4)
+    )
 
 
-def quantize_nvfp4_swizzled(x2d: torch.Tensor):
+def quantize_nvfp4_swizzled(x2d: torch.Tensor, other_global_scale: torch.Tensor = None):
     """Quantize [M, K] to NVFP4 along K.
 
-    Returns (packed uint8 [M, K // 2], flat swizzled e4m3 scales, fp32 global scale tensor).
-    No host sync: the global scale stays on the device.
+    Returns (packed uint8 [M, K // 2], flat swizzled e4m3 scales, fp32 global scale tensor,
+    fp32 alpha = global scale * ``other_global_scale``). Three launches (amax, quantize, and
+    nothing else), no host sync.
     """
     M, K = x2d.shape
     if K % NVFP4_BLOCK:
         raise ValueError(f"NVFP4 needs the reduction dim to be a multiple of {NVFP4_BLOCK}, got {K}")
     if x2d.stride(-1) != 1:
         x2d = x2d.contiguous()
-    amax = x2d.abs().amax().float()
-    q = torch.empty((M, K // 2), dtype=torch.uint8, device=x2d.device)
-    s = torch.zeros(swizzled_scale_numel(M, K // NVFP4_BLOCK), dtype=torch.float8_e4m3fn, device=x2d.device)
+    dev = x2d.device
+    amax = torch.linalg.vector_norm(x2d, float("inf"), dtype=torch.float32)
+    if other_global_scale is None:
+        other_global_scale = torch.ones((), dtype=torch.float32, device=dev)
+    q = torch.empty((M, K // 2), dtype=torch.uint8, device=dev)
+    s = torch.empty(swizzled_scale_numel(M, K // NVFP4_BLOCK), dtype=torch.float8_e4m3fn, device=dev)
+    g = torch.empty((), dtype=torch.float32, device=dev)
+    alpha = torch.empty((), dtype=torch.float32, device=dev)
+    n_col_blocks = triton.cdiv(K // NVFP4_BLOCK, _SWIZZLE_COLS)
     BLOCK_M, BLOCK_K = 32, 128
-    with device_context(x2d.device):
-        _quantize_nvfp4_kernel[(triton.cdiv(M, BLOCK_M), triton.cdiv(K, BLOCK_K))](
+    grid = (triton.cdiv(M, _SWIZZLE_ROWS) * _SWIZZLE_ROWS // BLOCK_M, triton.cdiv(n_col_blocks * 64, BLOCK_K))
+    with device_context(dev):
+        _quantize_nvfp4_kernel[grid](
             x2d,
             amax,
             q,
             s,
+            g,
+            other_global_scale.reshape(()).float(),
+            alpha,
             M,
             K,
             x2d.stride(0),
-            triton.cdiv(K // NVFP4_BLOCK, _SWIZZLE_COLS),
+            n_col_blocks,
             BLOCK_M=BLOCK_M,
             BLOCK_K=BLOCK_K,
             num_warps=4,
         )
-    global_scale = amax.clamp(min=1e-12) / (E2M1_MAX * E4M3_MAX)
-    return q, s, global_scale
+    return q, s, g, alpha
 
 
 def prepare_native_weights(weight, weight_scale, weight_scale_2):
@@ -171,7 +190,7 @@ def prepare_native_weights(weight, weight_scale, weight_scale_2):
     for n0 in range(0, N, _PREP_ROWS):
         n1 = min(n0 + _PREP_ROWS, N)
         wt[:, n0:n1] = dequantize_nvfp4(weight[n0:n1], weight_scale[n0:n1], weight_scale_2).t()
-    wt_q, wt_s, wt_g = quantize_nvfp4_swizzled(wt)
+    wt_q, wt_s, wt_g, _ = quantize_nvfp4_swizzled(wt)
     del wt
     return w_scale_sw, wt_q, wt_s, wt_g
 
@@ -180,38 +199,20 @@ def _fp4(t):
     return t.view(torch.float4_e2m1fn_x2)
 
 
-_FP32_OUT_OK = None  # whether this cuBLAS accepts fp32 output for NVFP4 GEMMs; probed once
-
-
-def native_nvfp4_mm(a_q, a_s, a_g, b_q, b_s, b_g, out_dtype):
-    """(A @ B^T) for NVFP4 A [M, R/2] and B [O, R/2], both packed along the reduction dim.
-
-    The GEMM writes fp32 where cuBLAS allows it, so the global scales are applied
-    before the single rounding to ``out_dtype``.
-    """
-    global _FP32_OUT_OK
-    a, b = _fp4(a_q), _fp4(b_q).t()
-    if _FP32_OUT_OK is not False:
-        try:
-            out = torch._scaled_mm(a, b, a_s, b_s, out_dtype=torch.float32)
-            _FP32_OUT_OK = True
-            return (out * (a_g * b_g)).to(out_dtype)
-        except RuntimeError:
-            if _FP32_OUT_OK:
-                raise
-            _FP32_OUT_OK = False
-    out = torch._scaled_mm(a, b, a_s, b_s, out_dtype=out_dtype)
-    return out * (a_g * b_g).to(out_dtype)
+def native_nvfp4_mm(a_q, a_s, b_q, b_s, alpha, out_dtype):
+    """alpha * (A @ B^T) for NVFP4 A [M, R/2] and B [O, R/2], both packed along the reduction dim."""
+    out = torch._scaled_mm(_fp4(a_q), _fp4(b_q).t(), a_s, b_s, out_dtype=out_dtype)
+    return out.mul_(alpha)
 
 
 def native_nvfp4_linear_forward(x2d, weight, w_scale_sw, weight_scale_2):
-    x_q, x_s, x_g = quantize_nvfp4_swizzled(x2d)
-    return native_nvfp4_mm(x_q, x_s, x_g, weight, w_scale_sw, weight_scale_2.reshape(()).float(), x2d.dtype)
+    x_q, x_s, _, alpha = quantize_nvfp4_swizzled(x2d, weight_scale_2)
+    return native_nvfp4_mm(x_q, x_s, weight, w_scale_sw, alpha, x2d.dtype)
 
 
 def native_nvfp4_linear_backward_dx(dy2d, wt_q, wt_s, wt_g):
-    dy_q, dy_s, dy_g = quantize_nvfp4_swizzled(dy2d)
-    return native_nvfp4_mm(dy_q, dy_s, dy_g, wt_q, wt_s, wt_g, dy2d.dtype)
+    dy_q, dy_s, _, alpha = quantize_nvfp4_swizzled(dy2d, wt_g)
+    return native_nvfp4_mm(dy_q, dy_s, wt_q, wt_s, alpha, dy2d.dtype)
 
 
 class LigerNVFP4NativeLinearFunction(torch.autograd.Function):
