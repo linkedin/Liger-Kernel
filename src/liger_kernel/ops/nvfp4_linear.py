@@ -45,6 +45,9 @@ NVFP4_BLOCK = 16
 _DEFAULT_FUSED_MAX_M = 256
 
 
+_SMALL_TILE_MAX_M = 16
+
+
 def _fused_max_m():
     return int(os.environ.get("LIGER_NVFP4_FUSED_MAX_M", _DEFAULT_FUSED_MAX_M))
 
@@ -122,11 +125,12 @@ def _get_autotune_configs():
 
 
 def _prune_configs(configs, named_args, **kwargs):
-    # Small batches (decode, short rollouts) only want the BLOCK_M=16 tiles and vice versa.
+    # Single-tile batches (decode) want BLOCK_M=16. Past that, every extra M tile decodes the
+    # weights again, so one wider tile beats two narrow ones even with idle MMA rows.
     m = named_args["M"]
     small = [c for c in configs if c.kwargs["BLOCK_M"] == 16]
     large = [c for c in configs if c.kwargs["BLOCK_M"] != 16]
-    return small if m <= 32 else large
+    return small if m <= _SMALL_TILE_MAX_M else large
 
 
 @triton.autotune(
@@ -295,7 +299,7 @@ def _sm_count(device):
 def _split_len(M, out_dim, red_dim, device):
     """Reduction length per program. Short batches give too few output tiles to fill the GPU,
     so the reduction is split across programs and the fp32 partials are summed afterwards."""
-    tiles = triton.cdiv(M, 16 if M <= 32 else 64) * triton.cdiv(out_dim, 64)
+    tiles = triton.cdiv(M, 16 if M <= _SMALL_TILE_MAX_M else 64) * triton.cdiv(out_dim, 64)
     target = 2 * _sm_count(device)
     split = min(max(target // tiles, 1), max(red_dim // _MIN_SPLIT_LEN, 1))
     if split <= 1:
