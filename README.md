@@ -558,6 +558,14 @@ loss.backward()
 |---------------------------------|-------------------------------------------------------------|
 | Embedding                       | `liger_kernel.transformers.experimental.LigerEmbedding`     |
 | Matmul int2xint8                | `liger_kernel.transformers.experimental.matmul` |
+| MXFP8 Linear (Blackwell)        | `liger_kernel.transformers.experimental.LigerMXFP8Linear` |
+| MXFP8 SwiGLU MLP (Blackwell)    | `liger_kernel.transformers.experimental.LigerMXFP8SwiGLUMLP` |
+
+The MXFP8 modules train with block-scaled FP8 GEMMs (E4M3 data, one E8M0 scale per 32 values) on
+sm_100 / sm_103 / sm_120 (B200, B300/GB300, RTX 50xx) and fall back to bf16 elsewhere. Liger's
+kernels fuse the FP8 casts into the surrounding ops: SwiGLU forward and backward write their
+outputs straight to MXFP8, every tensor is quantized in both GEMM orientations in one read, and the
+scales are emitted directly in the swizzled layout cuBLAS consumes.
 
 
 ## Contributing, Acknowledgements, and License
