@@ -8,6 +8,9 @@ from liger_kernel.ops.nvfp4_linear import LigerNVFP4LinearFunction
 from liger_kernel.ops.nvfp4_linear import dequantize_nvfp4
 from liger_kernel.ops.nvfp4_linear import nvfp4_dequantize
 from liger_kernel.ops.nvfp4_linear import quantize_nvfp4
+from liger_kernel.ops.nvfp4_native import native_nvfp4_supported
+from liger_kernel.ops.nvfp4_native import quantize_nvfp4_swizzled
+from liger_kernel.ops.nvfp4_native import swizzle_scales
 from liger_kernel.transformers.functional import liger_nvfp4_linear
 from liger_kernel.transformers.nvfp4_linear import LigerNVFP4Linear
 from liger_kernel.utils import infer_device
@@ -159,7 +162,7 @@ def test_module_from_linear_lora_training_step():
     torch.manual_seed(0)
     in_f, out_f, rank = 256, 384, 8
     dense = torch.nn.Linear(in_f, out_f, bias=False, device=device, dtype=torch.bfloat16)
-    base = LigerNVFP4Linear.from_linear(dense)
+    base = LigerNVFP4Linear.from_linear(dense, native_fp4=False)
     assert not any(p.requires_grad for p in base.parameters())
     ref_base = torch.nn.Linear(in_f, out_f, bias=False, device=device, dtype=torch.bfloat16)
     ref_base.weight.data = base.dequantize(torch.bfloat16)
@@ -192,3 +195,80 @@ def test_rejects_bad_layouts():
         LigerNVFP4LinearFunction.apply(x, weight, weight_scale[:, :1], weight_scale_2)
     with pytest.raises(ValueError):
         LigerNVFP4LinearFunction.apply(x.float(), weight, weight_scale, weight_scale_2)
+
+
+# ---------------------------------------------------------------------------
+# Native NVFP4 tensor-core path (sm_100 / sm_103)
+# ---------------------------------------------------------------------------
+
+requires_native_fp4 = pytest.mark.skipif(
+    not native_nvfp4_supported(), reason="native NVFP4 GEMMs need an sm_100 / sm_103 GPU"
+)
+
+
+@requires_cuda
+@pytest.mark.parametrize("M, K", [(1, 64), (130, 160), (257, 4096)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_native_quantize_matches_reference(M, K, dtype):
+    """The Triton activation quantizer equals quantize_nvfp4 plus the cuBLAS scale swizzle."""
+    torch.manual_seed(0)
+    x = (torch.randn(M, K, device=device) * 0.3).to(dtype)
+    q, s, g = quantize_nvfp4_swizzled(x)
+    ref_q, ref_s, ref_g = quantize_nvfp4(x)
+    torch.testing.assert_close(g, ref_g)
+    assert torch.equal(s.view(torch.uint8), swizzle_scales(ref_s).view(torch.uint8))
+    assert torch.equal(q, ref_q)
+
+
+def test_swizzle_layout():
+    """Scale (r, c) lands at tile (r // 128, c // 4), offset (r % 32) * 16 + (r % 128 // 32) * 4 + c % 4."""
+    rows, cols = 257, 9
+    scale = torch.arange(rows * cols, dtype=torch.float32).view(rows, cols)
+    flat = swizzle_scales(scale)
+    n_col_blocks = (cols + 3) // 4
+    for r in (0, 1, 31, 32, 127, 128, 200, 256):
+        for c in (0, 3, 4, 8):
+            off = ((r // 128) * n_col_blocks + c // 4) * 512 + (r % 32) * 16 + (r % 128 // 32) * 4 + c % 4
+            assert flat[off] == scale[r, c]
+
+
+@requires_native_fp4
+@pytest.mark.parametrize("M, N, K", [(1, 256, 256), (33, 512, 1024), (1000, 1536, 2048)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_native_matches_fake_quant(M, N, K, dtype):
+    """Forward and input gradient equal the fp32 product of the quantized operands."""
+    torch.manual_seed(0)
+    weight, weight_scale, weight_scale_2 = quantize_nvfp4(torch.randn(N, K, device=device) * 0.05)
+    layer = LigerNVFP4Linear.from_packed(weight, weight_scale, weight_scale_2, native_fp4=True)
+    x = torch.randn(M, K, device=device, dtype=dtype, requires_grad=True)
+    y = layer(x)
+    w = dequantize_nvfp4(weight, weight_scale, weight_scale_2)
+    ref_y = dequantize_nvfp4(*quantize_nvfp4(x.detach())) @ w.T
+    torch.testing.assert_close(y.float(), ref_y, atol=2e-2, rtol=2e-2)
+
+    dy = torch.randn(M, N, device=device, dtype=dtype)
+    y.backward(dy)
+    wt = dequantize_nvfp4(*quantize_nvfp4(w.T.contiguous()))  # (K, N), requantized along N
+    ref_dx = dequantize_nvfp4(*quantize_nvfp4(dy)) @ wt.T
+    torch.testing.assert_close(x.grad.float(), ref_dx, atol=2e-2, rtol=2e-2)
+
+
+@requires_native_fp4
+def test_native_module_lora_training_step():
+    """A LoRA step on the native W4A4 base tracks the dense base closely."""
+    torch.manual_seed(0)
+    in_f, out_f, rank = 1024, 2048, 16
+    dense = torch.nn.Linear(in_f, out_f, bias=True, device=device, dtype=torch.bfloat16)
+    base = LigerNVFP4Linear.from_linear(dense)  # native by default on sm_100 / sm_103
+    assert base._use_native(torch.empty(1, device=device))
+    ref = base.dequantize(torch.bfloat16)
+
+    A = (torch.randn(rank, in_f, device=device) * 0.02).to(torch.bfloat16).requires_grad_(True)
+    B = (torch.randn(out_f, rank, device=device) * 0.02).to(torch.bfloat16).requires_grad_(True)
+    x = torch.randn(4, 64, in_f, device=device, dtype=torch.bfloat16, requires_grad=True)
+    y = base(x) + (x @ A.T) @ B.T
+    y_ref = x @ ref.T + base.bias + (x @ A.T) @ B.T
+    cos = torch.nn.functional.cosine_similarity(y.float().flatten(), y_ref.float().flatten(), dim=0)
+    assert cos > 0.99
+    y.float().pow(2).mean().backward()
+    assert torch.isfinite(x.grad).all() and torch.isfinite(A.grad).all() and torch.isfinite(B.grad).all()

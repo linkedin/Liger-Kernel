@@ -14,6 +14,7 @@ from utils import parse_benchmark_script_args
 from utils import run_benchmarks
 
 from liger_kernel.ops.nvfp4_linear import dequantize_nvfp4
+from liger_kernel.ops.nvfp4_native import native_nvfp4_supported
 from liger_kernel.transformers.nvfp4_linear import LigerNVFP4Linear
 from liger_kernel.utils import infer_device
 
@@ -32,6 +33,41 @@ class _DequantizeLinear(nn.Module):
         return nn.functional.linear(x, w)
 
 
+def _to_fp8(t):
+    scale = t.abs().amax().float().clamp(min=1e-12) / torch.finfo(torch.float8_e4m3fn).max
+    return (t.float() / scale).to(torch.float8_e4m3fn), scale
+
+
+class _FP8LinearFunction(torch.autograd.Function):
+    """Baseline: per-tensor FP8 (e4m3, current scaling) GEMMs for forward and input grad."""
+
+    @staticmethod
+    def forward(ctx, x, w_fp8, w_scale, wt_fp8, wt_scale):
+        x2d = x.reshape(-1, x.shape[-1])
+        x_fp8, x_scale = _to_fp8(x2d)
+        y = torch._scaled_mm(x_fp8, w_fp8.t(), x_scale, w_scale, out_dtype=x.dtype)
+        ctx.save_for_backward(wt_fp8, wt_scale)
+        ctx.x_shape = x.shape
+        return y.view(*x.shape[:-1], -1)
+
+    @staticmethod
+    def backward(ctx, dy):
+        wt_fp8, wt_scale = ctx.saved_tensors
+        dy_fp8, dy_scale = _to_fp8(dy.reshape(-1, dy.shape[-1]))
+        dx = torch._scaled_mm(dy_fp8, wt_fp8.t(), dy_scale, wt_scale, out_dtype=dy.dtype)
+        return dx.view(ctx.x_shape), None, None, None, None
+
+
+class _FP8Linear(nn.Module):
+    def __init__(self, w):
+        super().__init__()
+        self.w_fp8, self.w_scale = _to_fp8(w)
+        self.wt_fp8, self.wt_scale = _to_fp8(w.t().contiguous())
+
+    def forward(self, x):
+        return _FP8LinearFunction.apply(x, self.w_fp8, self.w_scale, self.wt_fp8, self.wt_scale)
+
+
 def setup_nvfp4_linear(input: SingleBenchmarkRunInput):
     """Frozen up-projection (hidden -> intermediate), input grad only (adapter training)."""
     cfg = input.extra_benchmark_config
@@ -48,12 +84,15 @@ def setup_nvfp4_linear(input: SingleBenchmarkRunInput):
 
     x = torch.randn(cfg["bsz"], seq_len, hidden_size, device=device, dtype=dtype, requires_grad=True)
     dense = nn.Linear(hidden_size, intermediate_size, bias=False, device=device, dtype=dtype)
-    nvfp4 = LigerNVFP4Linear.from_linear(dense)
-    # "liger" uses the default dispatch (fused decode GEMM for short batches,
-    # Triton dequantize + cuBLAS for long ones); "liger_fused" forces the fused kernels.
+    nvfp4 = LigerNVFP4Linear.from_linear(dense, native_fp4=input.kernel_provider == "liger_native")
+    # "liger" is the W4A16 path with the default dispatch (fused decode GEMM for short
+    # batches, Triton dequantize + cuBLAS for long ones); "liger_fused" forces the fused
+    # kernels; "liger_native" is the NVFP4 tensor-core path (W4A4, sm_100 / sm_103).
     os.environ["LIGER_NVFP4_FUSED_MAX_M"] = str(1 << 30) if input.kernel_provider == "liger_fused" else "256"
-    if input.kernel_provider in ("liger", "liger_fused"):
+    if input.kernel_provider in ("liger", "liger_fused", "liger_native"):
         layer = nvfp4
+    elif input.kernel_provider == "torch_fp8":
+        layer = _FP8Linear(nvfp4.dequantize(torch.float32))
     elif input.kernel_provider == "torch_dequant":
         layer = _DequantizeLinear(nvfp4)
     elif input.kernel_provider == "torch_bf16":
@@ -95,6 +134,8 @@ if __name__ == "__main__":
         )
 
     common_configs["kernel_providers"] = ["liger", "liger_fused", "torch_dequant", "torch_bf16"]
+    if native_nvfp4_supported():
+        common_configs["kernel_providers"] += ["liger_native", "torch_fp8"]
 
     run_benchmarks(
         bench_test_fn=build_speed_bench_fn(setup_nvfp4_linear),
