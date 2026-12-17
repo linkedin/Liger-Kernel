@@ -57,9 +57,7 @@ def test_quantize_error_is_bounded():
 
 
 def _select_path(path, monkeypatch):
-    # gemv covers rows <= 8; bigger batches in that case fall through to the fused kernels.
     monkeypatch.setenv("LIGER_NVFP4_FUSED_MAX_M", "0" if path == "dequant_gemm" else str(1 << 30))
-    monkeypatch.setenv("LIGER_NVFP4_GEMV_MAX_M", "8" if path == "gemv" else "0")
 
 
 @requires_cuda
@@ -87,7 +85,7 @@ def _select_path(path, monkeypatch):
         (torch.float16, 2e-3, 2e-3),
     ],
 )
-@pytest.mark.parametrize("path", ["gemv", "fused", "dequant_gemm"])
+@pytest.mark.parametrize("path", ["fused", "dequant_gemm"])
 def test_correctness(M, N, K, dtype, atol, rtol, path, monkeypatch):
     _select_path(path, monkeypatch)
     weight, weight_scale, weight_scale_2 = _random_packed(N, K)
@@ -115,7 +113,7 @@ def test_gpu_dequantize_matches_reference():
 
 
 @requires_cuda
-@pytest.mark.parametrize("path", ["gemv", "fused", "dequant_gemm"])
+@pytest.mark.parametrize("path", ["fused", "dequant_gemm"])
 def test_identity_basis_is_exact(path, monkeypatch):
     """x = I picks out W.T / W exactly: decode and nibble order are bit-exact."""
     _select_path(path, monkeypatch)

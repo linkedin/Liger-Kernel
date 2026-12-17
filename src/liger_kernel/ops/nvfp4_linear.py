@@ -48,14 +48,6 @@ _DEFAULT_FUSED_MAX_M = 256
 _SMALL_TILE_MAX_M = 16
 
 
-_GEMV_ROW_LIMIT = 8  # the GEMV kernels hold a [rows, 64, 64] product in registers
-
-
-def _gemv_max_m():
-    # Batches up to this many rows use the CUDA-core GEMV kernels (no tensor-core layouts). 0 = off.
-    return min(int(os.environ.get("LIGER_NVFP4_GEMV_MAX_M", 0)), _GEMV_ROW_LIMIT)
-
-
 def _fused_max_m():
     return int(os.environ.get("LIGER_NVFP4_FUSED_MAX_M", _DEFAULT_FUSED_MAX_M))
 
@@ -252,103 +244,6 @@ def _nvfp4_linear_bwd_dx_kernel(
 
 
 @triton.jit
-def _nvfp4_gemv_fwd_kernel(
-    x_ptr,  # (M, K)
-    w_ptr,  # (N, K // 2) uint8
-    s_ptr,  # (N, K // 16) float8_e4m3fn
-    g_ptr,  # () float32
-    y_ptr,  # (M, N)
-    M,
-    N,
-    K,
-    stride_xm,
-    stride_ym,
-    stride_ys,
-    M_BUCKET,
-    SPLIT_LEN,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """y = x @ W.T for a few rows, reduced with CUDA cores instead of tl.dot."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    pid_s = tl.program_id(2)
-    offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-    m_mask = offs_m < M
-    global_scale = tl.load(g_ptr)
-
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    k_lo = pid_s * SPLIT_LEN
-    k_hi = tl.minimum(k_lo + SPLIT_LEN, K)
-    for k0 in range(k_lo, k_hi, BLOCK_K):
-        offs_k = k0 + tl.arange(0, BLOCK_K)
-        x = tl.load(
-            x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :],
-            mask=m_mask[:, None] & (offs_k[None, :] < K),
-            other=0.0,
-        ).to(tl.float32)
-        w = _decode_tile(w_ptr, s_ptr, global_scale, offs_n, k0, N, K, BLOCK_N, BLOCK_K, tl.float32)
-        acc += tl.sum(x[:, None, :] * w[None, :, :], axis=2)
-
-    tl.store(
-        y_ptr + pid_s * stride_ys + offs_m[:, None] * stride_ym + offs_n[None, :],
-        acc.to(y_ptr.dtype.element_ty),
-        mask=m_mask[:, None] & (offs_n[None, :] < N),
-    )
-
-
-@triton.jit
-def _nvfp4_gemv_bwd_dx_kernel(
-    dy_ptr,  # (M, N)
-    w_ptr,  # (N, K // 2) uint8
-    s_ptr,  # (N, K // 16) float8_e4m3fn
-    g_ptr,  # () float32
-    dx_ptr,  # (M, K)
-    M,
-    N,
-    K,
-    stride_dym,
-    stride_dxm,
-    stride_dxs,
-    M_BUCKET,
-    SPLIT_LEN,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,  # output tile along K
-    BLOCK_K: tl.constexpr,  # reduction tile along N
-):
-    """dx = dy @ W for a few rows, reduced with CUDA cores instead of tl.dot."""
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    pid_s = tl.program_id(2)
-    offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-    k_start = pid_k * BLOCK_N
-    offs_k = k_start + tl.arange(0, BLOCK_N)
-    m_mask = offs_m < M
-    global_scale = tl.load(g_ptr)
-
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    n_lo = pid_s * SPLIT_LEN
-    n_hi = tl.minimum(n_lo + SPLIT_LEN, N)
-    for n0 in range(n_lo, n_hi, BLOCK_K):
-        offs_n = (n0 + tl.arange(0, BLOCK_K)).to(tl.int64)
-        dy = tl.load(
-            dy_ptr + offs_m[:, None] * stride_dym + offs_n[None, :],
-            mask=m_mask[:, None] & (offs_n[None, :] < N),
-            other=0.0,
-        ).to(tl.float32)
-        w = _decode_tile(w_ptr, s_ptr, global_scale, offs_n, k_start, N, K, BLOCK_K, BLOCK_N, tl.float32)
-        acc += tl.sum(dy[:, :, None] * w[None, :, :], axis=1)
-
-    tl.store(
-        dx_ptr + pid_s * stride_dxs + offs_m[:, None] * stride_dxm + offs_k[None, :],
-        acc.to(dx_ptr.dtype.element_ty),
-        mask=m_mask[:, None] & (offs_k[None, :] < K),
-    )
-
-
-@triton.jit
 def _nvfp4_dequantize_kernel(
     w_ptr,  # (N, K // 2) uint8
     s_ptr,  # (N, K // 16) float8_e4m3fn
@@ -417,7 +312,7 @@ def _split_len(M, out_dim, red_dim, device):
     return triton.cdiv(triton.cdiv(red_dim, split), _SPLIT_ALIGN) * _SPLIT_ALIGN
 
 
-def _launch_split(kernel, a, out, M, out_dim, red_dim, kernel_args, **consts):
+def _launch_split(kernel, a, out, M, out_dim, red_dim, kernel_args):
     """Run ``kernel`` writing [M, out_dim], splitting the reduction when the grid is small."""
     split_len = _split_len(M, out_dim, red_dim, a.device) if _SPLIT_ENABLED else red_dim
     split = triton.cdiv(red_dim, split_len)
@@ -425,15 +320,11 @@ def _launch_split(kernel, a, out, M, out_dim, red_dim, kernel_args, **consts):
     stride_s = 0 if split == 1 else target.stride(0)
     with device_context(a.device):
         kernel[lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), triton.cdiv(out_dim, meta["BLOCK_N"]), split)](
-            *kernel_args(target), stride_s, _m_bucket(M), split_len, **consts
+            *kernel_args(target), stride_s, _m_bucket(M), split_len
         )
     if split > 1:
         out.copy_(target.sum(dim=0))
     return out
-
-
-def _gemv_consts(M):
-    return dict(BLOCK_M=triton.next_power_of_2(M), BLOCK_N=64, BLOCK_K=64, num_warps=4)
 
 
 def _m_bucket(M):
@@ -452,17 +343,6 @@ def nvfp4_linear_forward(x2d, weight, weight_scale, weight_scale_2, fused=None):
     if M == 0:
         return y
     g = weight_scale_2.reshape(()).to(device=x2d.device, dtype=torch.float32)
-    if M <= _gemv_max_m():
-        return _launch_split(
-            _nvfp4_gemv_fwd_kernel,
-            x2d,
-            y,
-            M,
-            N,
-            K,
-            lambda out: (x2d, weight, weight_scale, g, out, M, N, K, x2d.stride(0), out.stride(-2)),
-            **_gemv_consts(M),
-        )
     return _launch_split(
         _nvfp4_linear_fwd_kernel,
         x2d,
@@ -486,17 +366,6 @@ def nvfp4_linear_backward_dx(dy2d, weight, weight_scale, weight_scale_2, fused=N
     if M == 0:
         return dx
     g = weight_scale_2.reshape(()).to(device=dy2d.device, dtype=torch.float32)
-    if M <= _gemv_max_m():
-        return _launch_split(
-            _nvfp4_gemv_bwd_dx_kernel,
-            dy2d,
-            dx,
-            M,
-            K,
-            N,
-            lambda out: (dy2d, weight, weight_scale, g, out, M, N, K, dy2d.stride(0), out.stride(-2)),
-            **_gemv_consts(M),
-        )
     return _launch_split(
         _nvfp4_linear_bwd_dx_kernel,
         dy2d,
