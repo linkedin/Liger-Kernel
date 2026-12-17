@@ -130,6 +130,28 @@ For training setups that need explicit kernel configuration (custom
 `LigerMegatronCrossEntropy` directly and wire it into your model — see
 `examples/megatron/run_mode2_hand_spec.py`.
 
+To avoid projecting the entire vocabulary shard at once, call the linear loss
+**instead of** the output layer and CE. This explicit path is not a monkey patch.
+
+```python
+from liger_kernel.megatron import LigerMegatronFusedLinearCrossEntropy
+
+criterion = LigerMegatronFusedLinearCrossEntropy(chunk_size=4096)
+# hidden: [sequence, batch, hidden], weight: [vocab / TP, hidden], labels: [batch, sequence]
+loss = criterion(hidden, weight, labels.t(), tp_group).t().contiguous()
+```
+
+Use matching BF16 or FP16 tensors and global int64 labels already shifted by the
+dataset. Apply the usual loss mask and normalization to the FP32 result. All TP
+ranks need the same tokens and upstream gradients. The input gradient is already
+TP-reduced; do not reduce it again. `tp_group=None` means single-rank. This path
+does not implement output bias, sequence gathering or fused `main_grad` updates.
+
+With multiple chunks the loss recomputes logits in backward, reusing the chunk
+for gradients and accumulating the local weight gradient in FP32. A single chunk
+caches logits to skip recomputation. The default limits each projection to 1 GiB,
+not total memory. Set `chunk_size` in tokens to choose a different tradeoff.
+
 ::: liger_kernel.megatron.apply_liger_kernel_to_megatron
     options:
       extra:
