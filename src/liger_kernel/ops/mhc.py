@@ -432,7 +432,7 @@ def _mhc_split_sinkhorn_fwd_kernel(
     TMAX: tl.constexpr,
     STORE_HIST: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     if pid >= N:
         return
 
@@ -518,7 +518,7 @@ def _mhc_sinkhorn_bwd_kernel(
     sinkhorn_eps: tl.constexpr,
     TMAX: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     if pid >= N:
         return
 
@@ -611,7 +611,7 @@ def _mhc_sinkhorn_bwd_hist_kernel(
     sinkhorn_eps: tl.constexpr,
     TMAX: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     if pid >= N:
         return
 
