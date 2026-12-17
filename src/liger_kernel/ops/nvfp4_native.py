@@ -77,14 +77,16 @@ def _quantize_nvfp4_kernel(
     mask = (rows[:, None] < M) & (cols[None, :] < K)
     x = tl.load(x_ptr + rows[:, None] * stride_xm + cols[None, :], mask=mask, other=0.0).to(tl.float32)
 
-    global_scale = tl.maximum(tl.load(amax_ptr), 1e-12) / (6.0 * 448.0)
+    # IEEE divisions (div_rn): Triton's "/" on fp32 is approximate, and requantized weights put
+    # many values exactly on E2M1 midpoints, where one ulp flips the rounding.
+    global_scale = tl.math.div_rn(tl.maximum(tl.load(amax_ptr), 1e-12), 6.0 * 448.0)
     G: tl.constexpr = BLOCK_K // 16
     blocks = tl.reshape(x, (BLOCK_M, G, 16))
-    block_scale = tl.minimum(tl.max(tl.abs(blocks), axis=2) / 6.0 / global_scale, 448.0)
+    block_scale = tl.minimum(tl.math.div_rn(tl.math.div_rn(tl.max(tl.abs(blocks), axis=2), 6.0), global_scale), 448.0)
     scale_fp8 = block_scale.to(tl.float8e4nv)
     denom = scale_fp8.to(tl.float32) * global_scale
     safe = tl.where(denom > 0, denom, 1.0)
-    scaled = tl.where(denom[:, :, None] > 0, blocks / safe[:, :, None], 0.0)
+    scaled = tl.where(denom[:, :, None] > 0, tl.math.div_rn(blocks, safe[:, :, None]), 0.0)
 
     # Round to the nearest E2M1 value; ties go to the smaller magnitude (as quantize_nvfp4).
     a = tl.abs(scaled)
