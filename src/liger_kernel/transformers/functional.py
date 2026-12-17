@@ -22,6 +22,7 @@ from liger_kernel.ops import LigerMHCPostResFunction
 from liger_kernel.ops import LigerMHCPreFunction
 from liger_kernel.ops import LigerModulatedRMSNormFunction
 from liger_kernel.ops import LigerMultiTokenAttentionFunction
+from liger_kernel.ops import LigerNVFP4LinearFunction
 from liger_kernel.ops import LigerPolyNormFunction
 from liger_kernel.ops import LigerQwen2VLMRopeFunction
 from liger_kernel.ops import LigerReLUSquaredFunction
@@ -241,6 +242,11 @@ def liger_fused_linear_kl_div(
         eps,
         accum_dtype,
     )
+
+
+def liger_nvfp4_linear(x, weight, weight_scale, weight_scale_2, bias=None):
+    """x @ W.T (+ bias) for a frozen ModelOpt NVFP4 weight; gradients flow to x (and bias) only."""
+    return LigerNVFP4LinearFunction.apply(x, weight, weight_scale, weight_scale_2, bias)
 
 
 def liger_geglu(a, b):
