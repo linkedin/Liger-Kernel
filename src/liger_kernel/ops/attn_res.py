@@ -47,6 +47,9 @@ def _attn_res_fwd_kernel(
 ):
     """Forward: one program per token position."""
     tok = tl.program_id(0).to(tl.int64)
+    # i * n_tokens in v_off is evaluated before tok is added, so it needs its own
+    # int64 operand: (n_blocks - 1) * n_tokens can exceed 2**31 on its own.
+    n_tokens = tl.cast(n_tokens, tl.int64)
     cols = tl.arange(0, BLOCK_D)
     d_mask = cols < D
 
@@ -133,6 +136,9 @@ def _attn_res_bwd_kernel(
 ):
     """Backward: one program per token."""
     tok = tl.program_id(0).to(tl.int64)
+    # i * n_tokens in v_off is evaluated before tok is added, so it needs its own
+    # int64 operand: (n_blocks - 1) * n_tokens can exceed 2**31 on its own.
+    n_tokens = tl.cast(n_tokens, tl.int64)
     cols = tl.arange(0, BLOCK_D)
     d_mask = cols < D
 
