@@ -173,6 +173,9 @@ def _jsd_kernel(
     # p = softmax(teacher), q = softmax(student). Everything is computed from the logit gap log(q / p) instead of
     # from rounded probabilities (arXiv 2610.31642, Eq. 9), so gradients stay accurate as the student approaches the
     # teacher and are exactly 0 when they match.
+    # Inductor passes Python-float scalars as fp64; cast so the math stays fp32 (see #1350).
+    log_beta = tl.cast(log_beta, tl.float32)
+    log1m_beta = tl.cast(log1m_beta, tl.float32)
     row = tl.program_id(0).to(tl.int64)
     s_ptr += row * s_stride
     t_ptr += row * t_stride

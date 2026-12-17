@@ -64,6 +64,10 @@ def _kl_div_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
 ):
+    # Inductor passes Python-float scalars as fp64; cast so the math stays fp32 (see #1350).
+    temperature = tl.cast(temperature, tl.float32)
+    eps = tl.cast(eps, tl.float32)
+    scale = tl.cast(scale, tl.float32)
     pid = tl.program_id(0).to(tl.int64)
     X_ptr += pid * X_stride
     Q_ptr += pid * Q_stride
