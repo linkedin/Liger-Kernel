@@ -861,7 +861,10 @@ def _grpo_loss_forward_seq_ct(
     tgt = torch.gather(lg, -1, ids).squeeze(-1)
     others_lse = torch.logsumexp(lg.scatter(-1, ids, float("-inf")), dim=-1)
     per_token_logps = -torch.nn.functional.softplus(others_lse - tgt)
-    log_ratio = torch.zeros_like(per_token_logps) if old_logp is None else (per_token_logps - old_logp)
+    if old_logp is None:
+        log_ratio = torch.zeros_like(per_token_logps)
+    else:
+        log_ratio = (per_token_logps - old_logp).masked_fill(mask == 0, 0.0)
     seq_lens = mask.sum(-1).clamp(min=1.0)  # (B,)
     coef_1 = torch.exp((log_ratio * mask).sum(-1) / seq_lens)  # (B,)
     coef_2 = torch.clamp(coef_1, 1.0 - eps_low, 1.0 + eps_high)
