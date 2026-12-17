@@ -571,8 +571,12 @@ def quantize_nvfp4(w):
     weight_scale = block_scale.to(torch.float8_e4m3fn)
     denom = (weight_scale.float() * weight_scale_2)[..., None]
     scaled = torch.where(denom > 0, blocks / denom, torch.zeros_like(blocks))
-    grid = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=w.device)
-    idx = (scaled.abs()[..., None] - grid).abs().argmin(-1)
+    # Count the E2M1 midpoints below |x|: round to nearest, ties to the smaller magnitude.
+    # (argmin over distances breaks ties differently on CUDA, and requantized weights hit
+    # midpoints exactly.)
+    midpoints = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=w.device)
+    midpoints = (midpoints[1:] + midpoints[:-1]) / 2
+    idx = (scaled.abs()[..., None] > midpoints).sum(-1)
     codes = (idx | ((scaled < 0) & (idx > 0)).long() << 3).to(torch.uint8).view(N, K)
     weight = codes[:, 0::2] | (codes[:, 1::2] << 4)
     return weight.contiguous(), weight_scale.contiguous(), weight_scale_2.to(torch.float32)
