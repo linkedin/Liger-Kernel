@@ -622,3 +622,34 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+@pytest.mark.parametrize("autocast", [False, True], ids=["fp16", "fp16_autocast"])
+def test_fp16_grads_survive_loss_scaling(autocast):
+    # Under fp16 the logits gradient is ~1/(BT * V) per entry. Computed in forward, it flushed to zero
+    # before backward applied grad_output (the GradScaler scale): 62% of grad_input entries were zero
+    # and the relative error was 0.9 at this shape (issue #1697).
+    set_seed(42)
+    BT, H, V, scale = 4096, 64, 32000, 2.0**16
+    x = torch.randn(BT, H, device=device)
+    w = torch.randn(V, H, device=device) * 0.02
+    target = torch.softmax(torch.randn(BT, V, device=device), dim=-1)
+
+    x_ref = x.double().requires_grad_()
+    w_ref = w.double().requires_grad_()
+    ref_loss = torch.nn.functional.kl_div((x_ref @ w_ref.t()).log_softmax(-1), target.double(), reduction="batchmean")
+    (ref_loss * scale).backward()
+
+    # fp16 tensors, or fp32 tensors (master weights) under fp16 autocast
+    dtype = torch.float32 if autocast else torch.float16
+    x_test = x.to(dtype).requires_grad_()
+    w_test = w.to(dtype).requires_grad_()
+    with torch.autocast(device, dtype=torch.float16, enabled=autocast):
+        loss = liger_fused_linear_kl_div(x_test, w_test, target.to(dtype), reduction="batchmean")
+    (loss * scale).backward()
+
+    for grad, ref in ((x_test.grad, x_ref.grad), (w_test.grad, w_ref.grad)):
+        grad = grad.double()
+        assert torch.isfinite(grad).all()
+        assert (grad == 0).double().mean().item() < 1e-3
+        assert ((grad - ref).norm() / ref.norm()).item() < 2e-3
