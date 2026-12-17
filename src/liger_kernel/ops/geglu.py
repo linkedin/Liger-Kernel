@@ -78,9 +78,12 @@ def _geglu_tanh_backward_kernel(dc, a, b, stride, n_cols: tl.constexpr, BLOCK_SI
     term1 = 0.5 * (1 + tanh_result)
     tanh_sq = tanh_result * tanh_result
     term2 = 0.5 * a_row * (1 - tanh_sq) * (sqrt_2_over_pi * (1 + 3 * 0.044715 * a_row * a_row))
-    da_row = dc_row * b_row * (term1 + term2)
+    if tl.constexpr(dc_row.dtype == tl.float16):
+        da_row = dc_row.cast(tl.float32) * b_row.cast(tl.float32) * (term1 + term2)
+    else:
+        da_row = dc_row * b_row * (term1 + term2)
 
-    tl.store(a + col_offsets, da_row, mask=mask)
+    tl.store(a + col_offsets, da_row.to(dc_row.dtype), mask=mask)
     tl.store(b + col_offsets, db_row.to(dc_row.dtype), mask=mask)
 
 
