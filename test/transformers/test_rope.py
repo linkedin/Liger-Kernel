@@ -11,6 +11,7 @@ from liger_kernel.transformers.functional import liger_rope
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from liger_kernel.transformers.rope import liger_rotary_pos_emb_gpt_oss
 from liger_kernel.transformers.rope import liger_rotary_pos_emb_vision
+from liger_kernel.utils import get_total_gpu_memory
 from liger_kernel.utils import infer_device
 from liger_kernel.utils import transformers_version_dispatch
 
@@ -649,3 +650,32 @@ def test_seqlen1_packed_layout_is_not_copied():
     q_out, k_out = liger_rotary_pos_emb(qv, kv, cos, sin)
     assert q_out.data_ptr() == q_base.data_ptr()
     assert k_out.data_ptr() == k_base.data_ptr()
+
+
+def _rotate_ones_with_unit_cos_sin(seq_len, head_dim):
+    # cos = sin = 1 turns [x1, x2] into [x1 - x2, x2 + x1], so all-ones q/k become [0, 2].
+    q = torch.ones((2, 1, seq_len, head_dim), device=device, dtype=torch.bfloat16)
+    k = torch.ones_like(q)
+    cos = torch.ones((2, seq_len, head_dim), device=device, dtype=torch.bfloat16)
+    q_out, k_out = liger_rotary_pos_emb(q, k, cos, cos)
+    half = head_dim // 2
+    for out in (q_out, k_out):
+        last = out[1, 0, -1]  # last token of batch 1: the cos/sin row furthest from the start
+        assert torch.equal(last[:half], torch.zeros_like(last[:half]))
+        assert torch.equal(last[half:], torch.full_like(last[half:], 2))
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
+def test_unit_cos_sin_rotation_with_per_batch_cos():
+    _rotate_ones_with_unit_cos_sin(seq_len=16, head_dim=64)
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
+@pytest.mark.skipif(
+    infer_device() == "cpu" or get_total_gpu_memory() < 32,
+    reason="This test requires a GPU with at least 32GB of memory",
+)
+def test_per_batch_cos_offset_does_not_wrap_int32():
+    """Regression for #1730: with per-batch cos/sin, seq_len * row_stride must not wrap int32."""
+    # seq_len * head_dim == 2**31, so batch 1's cos/sin rows start just past INT32_MAX.
+    _rotate_ones_with_unit_cos_sin(seq_len=2**23, head_dim=256)
