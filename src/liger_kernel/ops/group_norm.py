@@ -1,3 +1,4 @@
+import math
 import operator
 
 import torch
@@ -208,10 +209,17 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
     shape = X.shape
     batch_size = shape[0]
     channels_per_group = num_channels // num_groups
+    spatial_size = math.prod(shape[2:])
+    hidden_size = channels_per_group * spatial_size
+    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(hidden_size, 1)))
+    if batch_size == 0 or spatial_size == 0:
+        Y = torch.empty(shape, dtype=X.dtype, device=X.device)
+        fill_value = 0.0 if batch_size == 0 else float("nan")
+        Mean = torch.full((batch_size, num_groups), fill_value, dtype=X.dtype, device=X.device)
+        RSTD = torch.full((batch_size, num_groups), fill_value, dtype=X.dtype, device=X.device)
+        return Y, X, Mean, RSTD, BLOCK_SIZE
     # Reshape X so that the mean and std are computed across the groups
-    X = X.view(batch_size, num_groups, -1).contiguous()
-    hidden_size = X.shape[-1]
-    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(hidden_size))
+    X = X.view(batch_size, num_groups, hidden_size).contiguous()
     Y = torch.empty((batch_size, num_groups, hidden_size), dtype=X.dtype, device=X.device)
     Mean = torch.zeros((batch_size, num_groups), dtype=X.dtype, device=X.device)
     RSTD = torch.zeros((batch_size, num_groups), dtype=X.dtype, device=X.device)
@@ -243,6 +251,13 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
 def group_norm_backward(dY, X, W, B, Mean, RSTD, num_channels, num_groups):
     shape = dY.shape
     batch_size = shape[0]
+    spatial_size = math.prod(shape[2:])
+    if batch_size == 0 or spatial_size == 0:
+        DX = torch.empty(shape, dtype=X.dtype, device=X.device)
+        dw_fill = 0.0 if batch_size == 0 else float("nan")
+        DW = torch.full((num_channels,), dw_fill, dtype=W.dtype, device=W.device)
+        DB = torch.zeros((num_channels,), dtype=B.dtype, device=B.device)
+        return DX, DW, DB
     channels_per_group = num_channels // num_groups
     dY = dY.view(batch_size, num_groups, -1)
     # Number of elements per channel, so it has to be measured after the flatten:

@@ -388,6 +388,35 @@ def cross_entropy_forward(
     BT, V = _input.shape
     n_rows = BT
 
+    assert target.ndim == 1 and target.shape[0] == BT, f"Expected target of shape ({BT},), got {tuple(target.shape)}"
+    if weight is not None:
+        assert weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {weight.shape}"
+        assert torch.is_floating_point(weight), (
+            f"If given, weight has to be a Tensor of floating point dtype. Got: {weight.dtype}"
+        )
+
+    if n_rows == 0:
+        out_dtype = _input.dtype if loss_dtype is None else loss_dtype
+        if reduction == "none":
+            loss = torch.empty((0,), dtype=out_dtype, device=_input.device)
+            z_loss = torch.empty((0,), dtype=out_dtype, device=_input.device) if return_z_loss else None
+            token_accuracy = (
+                torch.empty((0,), dtype=torch.float32, device=_input.device) if return_token_accuracy else None
+            )
+        else:
+            fill_value = float("nan") if reduction == "mean" else 0.0
+            loss = torch.full((), fill_value, dtype=out_dtype, device=_input.device)
+            z_loss = torch.full((), fill_value, dtype=out_dtype, device=_input.device) if return_z_loss else None
+            token_accuracy = (
+                torch.full((), float("nan"), dtype=torch.float32, device=_input.device)
+                if return_token_accuracy
+                else None
+            )
+        predicted_tokens = (
+            torch.empty((0,), dtype=torch.int64, device=_input.device) if return_predicted_tokens else None
+        )
+        return loss, z_loss, token_accuracy, predicted_tokens, torch.empty_like(_input)
+
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
 
     # unreduced loss, kept in fp32 so that the reduction below does not accumulate bf16/fp16 rounding errors
@@ -409,10 +438,6 @@ def cross_entropy_forward(
     sum_non_ignore_weight = n_non_ignore
     weight_sum = 0.0
     if weight is not None:
-        assert weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {weight.shape}"
-        assert torch.is_floating_point(weight), (
-            f"If given, weight has to be a Tensor of floating point dtype. Got: {weight.dtype}"
-        )
         sum_non_ignore_weight = torch.gather(weight, dim=0, index=target.masked_select(target_mask)).sum().item()
         weight_sum = weight.sum().item()
         # ensure weight is contiguous
@@ -520,6 +545,8 @@ def rowwise_element_mul_kernel(
 
 def _cross_entropy_backward(_input, grad_output, in_place=False):
     """Returns (grad, scaled_in_place): whether the saved buffer was modified by this call."""
+    if _input.shape[0] == 0:
+        return torch.empty_like(_input), False
     scaled_in_place = True
     # If reduction is 'none', grad_output holds one value per row. By default the product is out of place, so the
     # saved gradient survives and retain_graph=True keeps working. in_place=True skips the BT x V temporary.

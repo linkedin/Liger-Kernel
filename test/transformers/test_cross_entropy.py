@@ -1666,3 +1666,135 @@ def test_none_reduction_loss_dtype_float32_backward_keeps_input_dtype(in_place):
         logits.clone().requires_grad_(True), target, None, -100, 0.0, 0.0, "none", None, False
     )[4]
     assert torch.equal(grad, (unscaled.float() * g_seen.float().unsqueeze(1)).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float16,
+        pytest.param(
+            torch.bfloat16,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("has_weight", [False, True])
+@pytest.mark.parametrize("return_extras", [False, True])
+def test_cross_entropy_empty_batch(reduction, dtype, has_weight, return_extras):
+    V = 16
+    weight = torch.rand(V, device=device, dtype=torch.float32) if has_weight else None
+    target = torch.empty(0, device=device, dtype=torch.long)
+
+    liger_x = torch.empty(0, V, device=device, dtype=dtype, requires_grad=True)
+    torch_x = torch.empty(0, V, device=device, dtype=dtype, requires_grad=True)
+
+    torch_ce = CrossEntropyWithZLoss(
+        weight=weight,
+        lse_square_scale=1e-4 if return_extras else 0.0,
+        label_smoothing=0.1 if return_extras else 0.0,
+        reduction=reduction,
+        return_z_loss=return_extras,
+        dtype=dtype,
+    )
+    liger_ce = LigerCrossEntropyLoss(
+        weight=weight,
+        lse_square_scale=1e-4 if return_extras else 0.0,
+        label_smoothing=0.1 if return_extras else 0.0,
+        reduction=reduction,
+        softcap=30.0 if return_extras else None,
+        return_z_loss=return_extras,
+        return_token_accuracy=return_extras,
+        return_predicted_tokens=return_extras,
+    )
+
+    if return_extras:
+        ref_loss, ref_z_loss = torch_ce(torch_x, target)
+        out = liger_ce(liger_x, target)
+        assert isinstance(out, CrossEntropyOutput)
+        loss = out.loss
+        assert out.z_loss.shape == ref_z_loss.shape
+        assert out.z_loss.dtype == ref_z_loss.dtype
+        if reduction == "mean":
+            assert torch.isnan(out.z_loss)
+            assert torch.isnan(out.token_accuracy)
+        elif reduction == "sum":
+            assert out.z_loss.item() == 0.0
+            assert torch.isnan(out.token_accuracy)
+        else:
+            assert out.token_accuracy.shape == (0,)
+        assert out.token_accuracy.dtype == torch.float32
+        assert out.predicted_tokens.shape == (0,)
+        assert out.predicted_tokens.dtype == torch.int64
+    else:
+        ref_loss = torch_ce(torch_x, target)
+        loss = liger_ce(liger_x, target)
+
+    assert loss.shape == ref_loss.shape
+    assert loss.dtype == ref_loss.dtype
+    if reduction == "mean":
+        assert torch.isnan(loss) and torch.isnan(ref_loss)
+    elif reduction == "sum":
+        assert loss.item() == 0.0 and ref_loss.item() == 0.0
+
+    grad_output = torch.empty_like(loss) if reduction == "none" else torch.full_like(loss, 2.0)
+    loss.backward(grad_output)
+    ref_loss.backward(grad_output)
+
+    assert liger_x.grad.shape == torch_x.grad.shape == (0, V)
+    assert liger_x.grad.dtype == torch_x.grad.dtype == dtype
+
+    with torch.no_grad():
+        no_grad_out = liger_ce(torch.empty(0, V, device=device, dtype=dtype), target)
+        no_grad_loss = no_grad_out.loss if return_extras else no_grad_out
+        assert no_grad_loss.shape == ref_loss.shape
+        assert no_grad_loss.dtype == ref_loss.dtype
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_cross_entropy_empty_batch_loss_dtype_and_in_place(reduction, in_place):
+    V = 16
+    logits = torch.empty(0, V, device=device, dtype=torch.float16, requires_grad=True)
+    target = torch.empty(0, device=device, dtype=torch.long)
+
+    liger_ce = LigerCrossEntropyLoss(reduction=reduction, loss_dtype=torch.float32, in_place=in_place)
+    loss = liger_ce(logits, target)
+
+    assert loss.dtype == torch.float32
+    if reduction == "mean":
+        assert torch.isnan(loss)
+    elif reduction == "sum":
+        assert loss.item() == 0.0
+    else:
+        assert loss.shape == (0,)
+
+    grad_output = torch.empty_like(loss) if reduction == "none" else torch.full_like(loss, 2.0)
+    loss.backward(grad_output, retain_graph=True)
+    loss.backward(grad_output)
+    assert logits.grad.shape == (0, V)
+    assert logits.grad.dtype == torch.float16
+
+
+def test_cross_entropy_loss_and_grad_triton_empty_chunk():
+    from liger_kernel.ops.backends._triton.cross_entropy import cross_entropy_loss_and_grad_triton
+
+    logits = torch.empty(0, 16, device=device, dtype=torch.float32)
+    target = torch.empty(0, device=device, dtype=torch.long)
+    loss_1d, z_loss_1d, acc_1d, pred_1d, grad = cross_entropy_loss_and_grad_triton(
+        logits, target, None, -100, 0.0, 0.0, "mean", None, 0, 0.0, 0.0, True, True, True, True
+    )
+    assert loss_1d.shape == (0,) and loss_1d.dtype == torch.float32
+    assert z_loss_1d.shape == (0,) and z_loss_1d.dtype == torch.float32
+    assert acc_1d.shape == (0,) and acc_1d.dtype == torch.float32
+    assert pred_1d.shape == (0,) and pred_1d.dtype == torch.int64
+    assert grad.shape == (0, 16)
+
+
+@pytest.mark.parametrize("bad_target_shape", [(4,), (0, 2)])
+def test_cross_entropy_empty_batch_invalid_target_shape_raises(bad_target_shape):
+    logits = torch.empty(0, 16, device=device, dtype=torch.float32)
+    target = torch.zeros(bad_target_shape, device=device, dtype=torch.long)
+    with pytest.raises(AssertionError, match="Expected target of shape"):
+        LigerCrossEntropyLoss()(logits, target)
