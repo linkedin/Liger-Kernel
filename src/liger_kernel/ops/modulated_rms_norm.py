@@ -236,17 +236,69 @@ _str_to_casting_mode = {
 }
 
 
-def _check_modulation_shape(X, scale, shift):
+def _modulation_rows(X, modulation, name):
+    """
+    Validate ``modulation`` against ``X`` and return how many modulation rows it holds.
+
+    The kernels map flattened token row ``r`` to modulation row ``r // (N // rows)``, i.e. each
+    modulation row covers a contiguous block of tokens. Only shapes for which that mapping is
+    the intended broadcast are accepted, given ``X`` of shape ``(*lead, H)`` and ``N`` tokens:
+
+    - ``(H,)`` or any all-ones leading shape such as ``(1, H)`` / ``(1, 1, H)``: one shared row.
+    - ``(*lead, H)`` (same shape as ``X``) or ``(N, H)``: one row per token.
+    - ``(*lead[:k], 1, ..., 1, H)`` with ``k >= 1``, e.g. ``(B, H)`` or ``(B, 1, H)`` for 3D
+      ``X`` of shape ``(B, T, H)``: one row per leading-index prefix (per sample).
+    - For 2D ``X`` of shape ``(N, H)``, ``(M, H)`` with ``M`` dividing ``N``: one row per
+      contiguous block of ``N // M`` tokens (e.g. per-sample modulation over flattened tokens).
+
+    Anything else, such as ``(1, T, H)`` or ``(T, H)`` over ``(B, T, H)``, would be read with
+    the wrong row mapping, so it raises ``ValueError`` instead.
+    """
     dim = X.shape[-1]
-    assert scale.numel() % dim == 0, "Scale element count must be a multiple of the hidden size."
+    lead = tuple(X.shape[:-1])
     n_rows = X.numel() // dim
-    scale_rows = scale.numel() // dim
-    assert scale_rows > 0, "Scale must have at least one row."
-    assert n_rows % scale_rows == 0, "Scale rows must divide hidden state rows for broadcasting."
+    mod_shape = tuple(modulation.shape)
 
+    if modulation.dim() == 0 or mod_shape[-1] != dim:
+        raise ValueError(
+            f"{name} must have hidden size {dim} as its last dimension, got shape {mod_shape} for X of shape {tuple(X.shape)}."
+        )
+    mod_lead = mod_shape[:-1]
+    rows = modulation.numel() // dim
+    if rows == 0 or n_rows == 0:
+        raise ValueError(f"{name} and X must be non-empty, got {name} shape {mod_shape} and X shape {tuple(X.shape)}.")
+
+    if rows == 1 and modulation.dim() <= X.dim():
+        return 1
+    if mod_lead == lead or (modulation.dim() == 2 and rows == n_rows):
+        return n_rows
+    if X.dim() == 2:
+        if modulation.dim() == 2 and rows > 0 and n_rows % rows == 0:
+            return rows
+    elif modulation.dim() <= X.dim():
+        k = len(mod_lead)
+        while k > 0 and mod_lead[k - 1] == 1:
+            k -= 1
+        if k > 0 and mod_lead[:k] == lead[:k]:
+            return rows
+
+    raise ValueError(
+        f"Unsupported {name} shape {mod_shape} for X of shape {tuple(X.shape)}. Supported layouts are "
+        f"(H,), (1, H), a leading-dim prefix of X such as (B, H) or (B, 1, H), the full shape of X, "
+        f"or (N, H) with N = X.numel() // H."
+    )
+
+
+def _check_modulation_shape(X, scale, shift):
+    scale_rows = _modulation_rows(X, scale, "scale")
     if shift is not None:
-        assert shift.numel() == scale_rows * dim, "Shift must use the same broadcast rows as scale."
+        shift_rows = _modulation_rows(X, shift, "shift")
+        if shift_rows != scale_rows:
+            raise ValueError(
+                f"shift must broadcast like scale, got shift shape {tuple(shift.shape)} and scale shape {tuple(scale.shape)}."
+            )
 
+    n_rows = X.numel() // X.shape[-1]
     return scale_rows, n_rows // scale_rows
 
 
@@ -437,10 +489,14 @@ class LigerModulatedRMSNormFunction(torch.autograd.Function):
     Broadcasting of ``scale`` / ``shift`` is determined by the leading shape, given hidden size H
     and a flattened token count N = X.numel() / H:
     - shape ``(H,)`` or ``(1, H)``: shared across every token (N rows reuse one modulation row).
-    - shape ``(B, H)`` with 3D X of shape ``(B, T, H)``: shared along the sequence axis.
+    - shape ``(B, H)`` or ``(B, 1, H)`` with 3D X of shape ``(B, T, H)``: shared along the
+      sequence axis.
     - shape ``(N, H)`` (or matching X): per-token modulation, no atomic accumulation needed.
-    In general, ``scale.numel() // H`` must divide N. ``shift`` (if provided) must broadcast
-    identically to ``scale``.
+    - with 2D X of shape ``(N, H)``, shape ``(M, H)`` where M divides N: each modulation row is
+      shared by a contiguous block of N // M tokens.
+    Other shapes, including PyTorch-broadcastable ones such as ``(1, T, H)`` or ``(T, H)`` over
+    ``(B, T, H)``, raise ``ValueError``. ``shift`` (if provided) must broadcast identically to
+    ``scale``.
     """
 
     @staticmethod
