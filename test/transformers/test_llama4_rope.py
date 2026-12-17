@@ -1,9 +1,11 @@
 import pytest
 import torch
 
+from test.utils import set_seed
 from test.utils import supports_bfloat16
 
 from liger_kernel.ops import LigerLlama4RopeFunction
+from liger_kernel.transformers.llama4_rope import _llama4_vision_rope_reference
 from liger_kernel.transformers.llama4_rope import liger_llama4_text_rotary_pos_emb
 from liger_kernel.utils import get_total_gpu_memory
 from liger_kernel.utils import infer_device
@@ -18,6 +20,40 @@ except Exception:
     IS_LLAMA4_AVAILABLE = False
 
 device = infer_device()
+
+
+def test_transposed_seq_len_one():
+    set_seed(42)
+    batch_size, seq_len, head_dim = 4, 1, 64
+    num_q_heads, num_k_heads = 8, 2
+
+    q = torch.randn(batch_size, num_q_heads, seq_len, head_dim, device=device).transpose(1, 2)
+    k = torch.randn(batch_size, num_k_heads, seq_len, head_dim, device=device).transpose(1, 2)
+    q.requires_grad_(True)
+    k.requires_grad_(True)
+
+    assert q.is_contiguous()
+    assert k.is_contiguous()
+    assert q.stride(1) == head_dim
+    assert k.stride(1) == head_dim
+
+    angles = torch.randn(seq_len, head_dim // 2, device=device)
+    freqs_cis = torch.polar(torch.ones_like(angles), angles)
+
+    q_ref = q.detach().clone().requires_grad_(True)
+    k_ref = k.detach().clone().requires_grad_(True)
+    expected_q, expected_k = _llama4_vision_rope_reference(q_ref, k_ref, freqs_cis)
+    actual_q, actual_k = liger_llama4_text_rotary_pos_emb(q, k, freqs_cis)
+
+    assert torch.allclose(actual_q, expected_q, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(actual_k, expected_k, atol=1e-5, rtol=1e-5)
+
+    dq, dk = torch.randn_like(expected_q), torch.randn_like(expected_k)
+    actual_grads = torch.autograd.grad((actual_q, actual_k), (q, k), (dq.clone(), dk.clone()))
+    expected_grads = torch.autograd.grad((expected_q, expected_k), (q_ref, k_ref), (dq, dk))
+
+    assert torch.allclose(actual_grads[0], expected_grads[0], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(actual_grads[1], expected_grads[1], atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.skipif(not IS_LLAMA4_AVAILABLE, reason="Llama4 is not available in transformers.")
