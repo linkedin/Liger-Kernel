@@ -738,6 +738,71 @@ class _LigerLayerNormCuTeDSLFunction(torch.autograd.Function):
 
 
 # ===========================================================================
+# torch.library custom ops (torch.compile path)
+#
+# Dynamo cannot trace CuTe DSL host code, so under ``torch.compile`` the
+# kernels run as two opaque custom ops (fwd, bwd) with fake impls. Inductor
+# then keeps them in one graph instead of breaking around the whole op. Eager
+# calls keep the autograd Function above (lower host overhead).
+# ===========================================================================
+@torch.library.custom_op("liger::layer_norm_cutedsl_fwd", mutates_args=())
+def _ln_fwd_op(x: Tensor, weight: Tensor, bias: Optional[Tensor], eps: float) -> Tuple[Tensor, Tensor, Tensor]:
+    y, _x_flat, _w, _b, mean, rstd = _layer_norm_cutedsl_forward(x, weight, bias, eps)
+    return y, mean, rstd
+
+
+@_ln_fwd_op.register_fake
+def _(x, weight, bias, eps):
+    M = x.numel() // x.shape[-1]
+    y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    return y, x.new_empty((M,), dtype=torch.float32), x.new_empty((M,), dtype=torch.float32)
+
+
+@torch.library.custom_op("liger::layer_norm_cutedsl_bwd", mutates_args=())
+def _ln_bwd_op(
+    dy: Tensor, x: Tensor, weight: Tensor, bias: Optional[Tensor], mean: Tensor, rstd: Tensor
+) -> Tuple[Tensor, Tensor, Tensor]:
+    N = x.shape[-1]
+    dx, dw, db = _layer_norm_cutedsl_backward(
+        dy.contiguous(),
+        x.reshape(-1, N).contiguous(),
+        weight.contiguous(),
+        bias.contiguous() if bias is not None else None,
+        mean,
+        rstd,
+    )
+    dw = dw.to(weight.dtype)
+    db = db.to(bias.dtype) if bias is not None else dw.new_empty((0,))
+    return dx, dw, db
+
+
+@_ln_bwd_op.register_fake
+def _(dy, x, weight, bias, mean, rstd):
+    db = torch.empty_like(bias) if bias is not None else weight.new_empty((0,))
+    return torch.empty(dy.shape, dtype=dy.dtype, device=dy.device), torch.empty_like(weight), db
+
+
+def _ln_setup_context(ctx, inputs, output):
+    x, weight, bias, _eps = inputs
+    _y, mean, rstd = output
+    ctx.save_for_backward(x, weight, bias, mean, rstd)
+    ctx.has_bias = bias is not None
+
+
+def _ln_backward(ctx, dy, _dmean, _drstd):
+    x, weight, bias, mean, rstd = ctx.saved_tensors
+    dx, dw, db = _ln_bwd_op(dy, x, weight, bias if ctx.has_bias else None, mean, rstd)
+    return dx, dw, (db if ctx.has_bias else None), None
+
+
+_ln_fwd_op.register_autograd(_ln_backward, setup_context=_ln_setup_context)
+
+
+def _layer_norm_cutedsl_compiled(x: Tensor, weight: Tensor, bias: Optional[Tensor], eps: float) -> Tensor:
+    return _ln_fwd_op(x, weight, bias, eps)[0]
+
+
+# ===========================================================================
 # Public registration
 # ===========================================================================
 _CUTEDSL_TOLERANCES = {
@@ -780,6 +845,9 @@ def _fwd_no_grad_band_ok(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tens
 @register_op(
     "layer_norm",
     impl_name="nvidia-cutedsl",
+    # The wrapper below is plain Python; the kernels go through custom ops
+    # under torch.compile, so Dynamo can trace this impl without a break.
+    compile_traceable=True,
     capability=Capability(
         min_cc=(9, 0),
         modules=["cutlass.cute", "torch"],
@@ -830,6 +898,8 @@ def layer_norm_cutedsl(
             fallback_reason = f"hidden size {x.shape[-1]} exceeds CuTe DSL limit {limit}"
         elif limit == _FWD_NO_GRAD_MAX_TILE_CUTEDSL:
             # No-grad band call: forward only, no autograd graph, no bwd fault.
+            if torch.compiler.is_compiling():
+                return _layer_norm_cutedsl_compiled(x, weight, bias, eps)
             return _layer_norm_cutedsl_forward(x, weight, bias, eps)[0]
     if fallback_reason is not None:
         from liger_kernel.ops.backends._triton.layer_norm import layer_norm_triton
@@ -841,4 +911,6 @@ def layer_norm_cutedsl(
             fallback_reason,
         )
         return layer_norm_triton(x, weight, bias, eps, mode=mode)
+    if torch.compiler.is_compiling():
+        return _layer_norm_cutedsl_compiled(x, weight, bias, eps)
     return _LigerLayerNormCuTeDSLFunction.apply(x, weight, bias, eps)
