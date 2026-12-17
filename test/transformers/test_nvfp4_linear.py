@@ -109,7 +109,7 @@ def test_correctness(M, N, K, dtype, atol, rtol, path, monkeypatch):
 @requires_cuda
 def test_gpu_dequantize_matches_reference():
     weight, weight_scale, weight_scale_2 = _random_packed(79, 112, seed=5)
-    for dtype in (torch.bfloat16, torch.float16):
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
         ref = dequantize_nvfp4(weight, weight_scale, weight_scale_2, dtype=dtype)
         assert torch.equal(nvfp4_dequantize(weight, weight_scale, weight_scale_2, dtype=dtype), ref)
 

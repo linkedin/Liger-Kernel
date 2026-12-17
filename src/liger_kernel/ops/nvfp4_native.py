@@ -22,12 +22,13 @@ from liger_kernel.ops.nvfp4_linear import E2M1_MAX
 from liger_kernel.ops.nvfp4_linear import E4M3_MAX
 from liger_kernel.ops.nvfp4_linear import NVFP4_BLOCK
 from liger_kernel.ops.nvfp4_linear import _check_weights
-from liger_kernel.ops.nvfp4_linear import nvfp4_dequantize
+from liger_kernel.ops.nvfp4_linear import dequantize_nvfp4
 from liger_kernel.ops.utils import device_context
 
 # cuBLAS block-scaled layout: 128 rows x 4 scale columns per 512-byte tile (SWIZZLE_32_4_4).
 _SWIZZLE_ROWS = 128
 _SWIZZLE_COLS = 4
+_PREP_ROWS = 2048
 
 
 def native_nvfp4_supported(device=None) -> bool:
@@ -163,7 +164,13 @@ def prepare_native_weights(weight, weight_scale, weight_scale_2):
     """
     N, K = _check_weights(weight, weight_scale, weight_scale_2)
     w_scale_sw = swizzle_scales(weight_scale)
-    wt = nvfp4_dequantize(weight, weight_scale, weight_scale_2, dtype=torch.float32).t().contiguous()  # (K, N)
+    # W's values are exact (E2M1 x scale), and many land exactly on E2M1 midpoints once
+    # rescaled along N, so W^T is rebuilt with the exact PyTorch decode (in row chunks to
+    # bound the transient memory) to make the requantization deterministic.
+    wt = torch.empty((K, N), dtype=torch.float32, device=weight.device)
+    for n0 in range(0, N, _PREP_ROWS):
+        n1 = min(n0 + _PREP_ROWS, N)
+        wt[:, n0:n1] = dequantize_nvfp4(weight[n0:n1], weight_scale[n0:n1], weight_scale_2).t()
     wt_q, wt_s, wt_g = quantize_nvfp4_swizzled(wt)
     del wt
     return w_scale_sw, wt_q, wt_s, wt_g
