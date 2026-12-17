@@ -53,6 +53,12 @@ def test_quantize_error_is_bounded():
     assert ((w2 == 0) | (torch.sign(w2) == torch.sign(w))).all()
 
 
+def _select_path(path, monkeypatch):
+    # gemv covers rows <= 8; bigger batches in that case fall through to the fused kernels.
+    monkeypatch.setenv("LIGER_NVFP4_FUSED_MAX_M", "0" if path == "dequant_gemm" else str(1 << 30))
+    monkeypatch.setenv("LIGER_NVFP4_GEMV_MAX_M", "8" if path == "gemv" else "0")
+
+
 @requires_cuda
 @pytest.mark.parametrize(
     "M, N, K",
@@ -78,9 +84,9 @@ def test_quantize_error_is_bounded():
         (torch.float16, 2e-3, 2e-3),
     ],
 )
-@pytest.mark.parametrize("path", ["fused", "dequant_gemm"])
+@pytest.mark.parametrize("path", ["gemv", "fused", "dequant_gemm"])
 def test_correctness(M, N, K, dtype, atol, rtol, path, monkeypatch):
-    monkeypatch.setenv("LIGER_NVFP4_FUSED_MAX_M", str(1 << 30) if path == "fused" else "0")
+    _select_path(path, monkeypatch)
     weight, weight_scale, weight_scale_2 = _random_packed(N, K)
     w_dense = dequantize_nvfp4(weight, weight_scale, weight_scale_2)
 
@@ -106,10 +112,10 @@ def test_gpu_dequantize_matches_reference():
 
 
 @requires_cuda
-@pytest.mark.parametrize("path", ["fused", "dequant_gemm"])
+@pytest.mark.parametrize("path", ["gemv", "fused", "dequant_gemm"])
 def test_identity_basis_is_exact(path, monkeypatch):
     """x = I picks out W.T / W exactly: decode and nibble order are bit-exact."""
-    monkeypatch.setenv("LIGER_NVFP4_FUSED_MAX_M", str(1 << 30) if path == "fused" else "0")
+    _select_path(path, monkeypatch)
     N, K = 64, 128
     weight, weight_scale, weight_scale_2 = _random_packed(N, K)
     w = dequantize_nvfp4(weight, weight_scale, weight_scale_2, dtype=torch.bfloat16)
