@@ -38,6 +38,7 @@ from typing import Tuple
 
 import torch
 
+from liger_kernel.backends.registry import _REGISTRY
 from liger_kernel.backends.registry import OpImpl
 from liger_kernel.backends.registry import get_registered
 from liger_kernel.backends.registry import list_registered
@@ -328,7 +329,25 @@ def resolve_impl(op_name: str, requested: Optional[str] = None, device=None) -> 
 resolve_backend = resolve_impl
 
 
+@torch._dynamo.assume_constant_result
+def _impl_name_for_compile(op_name: str, explicit: Optional[str], device) -> str:
+    """Resolve an impl while Dynamo traces, as a trace-time constant.
+
+    Resolution takes locks and probes imports, which Dynamo cannot trace. It is
+    also a pure function of its inputs here: ``explicit`` already folds in the
+    ``impl=`` argument, both env vars and the :func:`set_impl` pin (read in
+    traced code by :func:`dispatch`, so Dynamo guards on them and recompiles
+    if they change), and the registry only changes at import time.
+    """
+    return resolve_impl(op_name, requested=explicit, device=device).impl_name
+
+
 @torch.compiler.disable
+def _call_opaque(selected: OpImpl, *args, **kwargs):
+    """Run an impl that ``torch.compile`` must not trace into."""
+    return selected.call(*args, **kwargs)
+
+
 def dispatch(
     op_name: str,
     *args,
@@ -349,10 +368,24 @@ def dispatch(
     processes select based on where the inputs actually live rather than the
     current process device. With no CUDA input tensor, the current device is
     used (legacy behavior).
+
+    Under ``torch.compile``, resolution happens once at trace time and does not
+    break the graph. Impls whose :attr:`OpImpl.traceable_under_compile` is true
+    (Triton, by default) are traced into the graph; the rest run behind a
+    :func:`torch.compiler.disable` boundary, as every impl did before.
     """
     if impl is None and backend is not None:
         impl = backend
     device = _infer_device(args)
+    if torch.compiler.is_compiling():
+        explicit = _resolve_legacy_alias(
+            impl or _per_op_env(op_name) or _global_env() or _GLOBAL_IMPL or _GLOBAL_BACKEND
+        )
+        name = _impl_name_for_compile(op_name, explicit, device)
+        selected = _REGISTRY[(op_name, name)]
+        if selected.traceable_under_compile:
+            return selected.call(*args, **kwargs)
+        return _call_opaque(selected, *args, **kwargs)
     selected = resolve_impl(op_name, requested=impl, device=device)
     return selected.call(*args, **kwargs)
 
