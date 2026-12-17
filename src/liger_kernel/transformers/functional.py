@@ -31,6 +31,7 @@ from liger_kernel.ops import LigerSiLUMulFunction
 from liger_kernel.ops import LigerSoftmaxFunction
 from liger_kernel.ops import LigerSparsemaxFunction
 from liger_kernel.ops import LigerTVDLossFunction
+from liger_kernel.ops import LigerVocabParallelFusedLinearCrossEntropyFunction
 from liger_kernel.ops import fused_linear_score_centering
 
 
@@ -129,6 +130,15 @@ def liger_fused_linear_cross_entropy(
 
     return CrossEntropyOutput(
         loss=loss, z_loss=z_loss, token_accuracy=token_accuracy, predicted_tokens=predicted_tokens
+    )
+
+
+def liger_vocab_parallel_fused_linear_cross_entropy(
+    input, weight, target, tp_group=None, ignore_index=-100, chunk_size=None
+):
+    """Unreduced linear CE on equal vocabulary shards. None means local (TP=1), not WORLD."""
+    return LigerVocabParallelFusedLinearCrossEntropyFunction.apply(
+        input, weight, target, tp_group, ignore_index, chunk_size
     )
 
 
