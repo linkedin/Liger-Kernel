@@ -48,6 +48,7 @@ def _jsd_kernel(
             for i in range(0, n_cols, BLOCK_SIZE):
                 offsets = i + tl.arange(0, BLOCK_SIZE)
                 tl.store(dX_ptr + offsets, 0.0, mask=offsets < n_cols)
+                tl.store(loss_ptr + offsets, 0.0, mask=offsets < n_cols)
             return
 
     for i in range(0, n_cols, BLOCK_SIZE):

@@ -325,6 +325,38 @@ def test_jsd_loss_and_grad_cutile_runtime_scale():
     torch.testing.assert_close(dx_4, dx_8 * 2.0)
 
 
+def test_jsd_loss_and_grad_triton_zeroes_ignored_rows():
+    """The Triton primitive allocates its loss tile with ``torch.empty``, so the
+    kernel itself must write zeros for ignored rows. Poison the caching
+    allocator with NaNs first so a missing store would show up."""
+    BT, V = 16, 4099
+    log_q, log_p = _make_inputs(BT, V, torch.float32)
+    labels = torch.randint(0, V, (BT,), device="cuda")
+    labels[::3] = -100
+    n_non_ignore = float((labels != -100).sum().item())
+    student = log_q.detach().clone()  # the primitive writes dx into this
+
+    poison = torch.full((BT, V), float("nan"), dtype=torch.float32, device="cuda")
+    del poison
+
+    loss, dx = dispatch(
+        "jsd_loss_and_grad",
+        student,
+        log_p,
+        labels,
+        0.5,
+        -100,
+        n_non_ignore,
+        impl="nvidia-triton",
+    )
+    ignored = labels == -100
+    assert torch.isfinite(loss).all()
+    assert (loss[ignored] == 0).all()
+    assert (dx[ignored] == 0).all()
+    expected = _pytorch_jsd_reference(log_q.detach(), log_p, labels, 0.5, -100)
+    torch.testing.assert_close(loss.sum(), expected, atol=1e-5, rtol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # fused_linear_jsd routes through dispatch — make sure both impls produce
 # correct results.
