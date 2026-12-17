@@ -90,6 +90,8 @@ def _geglu_bwd_kernel_ct(
 
 
 def geglu_forward(a, b):
+    if a.shape != b.shape:
+        raise ValueError(f"geglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     ori_shape = a.shape
     n_cols = ori_shape[-1]
     a = a.view(-1, n_cols).contiguous()

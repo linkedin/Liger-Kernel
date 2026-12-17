@@ -229,6 +229,10 @@ _str_to_casting_mode = {
 
 
 def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
+    if X.shape != R.shape:
+        raise ValueError(
+            f"fused_add_rms_norm requires X and R to have the same shape, got {tuple(X.shape)} and {tuple(R.shape)}"
+        )
     if not isinstance(casting_mode, int):
         assert casting_mode in _str_to_casting_mode, f"Invalid casting mode: {casting_mode}"
         casting_mode = _str_to_casting_mode[casting_mode]

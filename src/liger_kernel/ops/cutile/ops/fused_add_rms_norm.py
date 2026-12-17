@@ -452,6 +452,10 @@ _fused_add_rms_norm_bwd_persistent_2c_ct_nww8 = _fused_add_rms_norm_bwd_persiste
 
 
 def _fused_add_rms_norm_forward_ct(X, R, W, eps, offset, casting_mode):
+    if X.shape != R.shape:
+        raise ValueError(
+            f"fused_add_rms_norm requires X and R to have the same shape, got {tuple(X.shape)} and {tuple(R.shape)}"
+        )
     if isinstance(casting_mode, str):
         casting_mode = _STR_TO_CASTING_MODE[casting_mode]
 

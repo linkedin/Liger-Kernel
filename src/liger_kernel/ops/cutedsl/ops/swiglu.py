@@ -866,6 +866,8 @@ def fused_swiglu(a, gate_weight, up_weight=None, *, output_features=None):
 # Public functional API
 # ---------------------------------------------------------------------------
 def swiglu_forward(a, b, gate_multiplier: float = 1.0):
+    if a.shape != b.shape:
+        raise ValueError(f"swiglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     if a.dtype != b.dtype:
         raise TypeError(f"a and b must have the same dtype, got {a.dtype} and {b.dtype}.")
     _validate_supported_dtype(a.dtype)

@@ -441,6 +441,8 @@ def _geglu_cutedsl_forward(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor, Tensor
     Returns ``(a, b, c)`` where ``a`` and ``b`` are the contiguous inputs saved
     for the backward.
     """
+    if a.shape != b.shape:
+        raise ValueError(f"geglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}")
     shape = a.shape
     N = shape[-1]
     a_flat = a.view(-1, N).contiguous()

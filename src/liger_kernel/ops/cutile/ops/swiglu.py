@@ -301,6 +301,10 @@ class LigerSiLUMulFunction(torch.autograd.Function):
     def forward(ctx, a, b, gate_multiplier: float = 1.0, down_multiplier: float = 1.0):
         gate_multiplier = float(gate_multiplier)
         down_multiplier = float(down_multiplier)
+        if a.shape != b.shape:
+            raise ValueError(
+                f"swiglu requires a and b to have the same shape, got {tuple(a.shape)} and {tuple(b.shape)}"
+            )
         ori_shape = a.shape
         n_cols = ori_shape[-1]
         a = a.view(-1, n_cols).contiguous()

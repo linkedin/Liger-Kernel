@@ -114,3 +114,16 @@ def test_geglu_available_backends_includes_triton():
     """Sanity: the Triton implementation should always be available."""
     impls = available_backends("geglu")
     assert any(b in ("triton", "nvidia-triton") for b in impls), f"expected 'triton' / 'nvidia-triton' in {impls}"
+
+
+@pytest.mark.parametrize("backend", _REGISTERED_BACKENDS or ["__none__"])
+def test_geglu_rejects_mismatched_shapes(backend):
+    """A PyTorch-broadcastable singleton operand must raise instead of reading out of bounds."""
+    if backend == "__none__":
+        pytest.skip("No geglu backends registered")
+
+    a = torch.randn(4, 8, 256, device="cuda", dtype=torch.float32)
+    b = torch.randn(1, 8, 256, device="cuda", dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="same shape"):
+        dispatch("geglu", a, b, backend=backend)

@@ -147,3 +147,17 @@ def test_fused_add_rms_norm_available_backends_includes_triton():
     """Sanity: the Triton implementation should always be available."""
     impls = available_backends("fused_add_rms_norm")
     assert any(b in ("triton", "nvidia-triton") for b in impls), f"expected 'triton' / 'nvidia-triton' in {impls}"
+
+
+@pytest.mark.parametrize("backend", _REGISTERED_BACKENDS or ["__none__"])
+def test_fused_add_rms_norm_rejects_mismatched_shapes(backend):
+    """A PyTorch-broadcastable singleton residual must raise instead of reading out of bounds."""
+    if backend == "__none__":
+        pytest.skip("No fused_add_rms_norm backends registered")
+
+    x = torch.randn(4, 8, 256, device="cuda", dtype=torch.float32)
+    r = torch.randn(1, 8, 256, device="cuda", dtype=torch.float32)
+    w = torch.randn(256, device="cuda", dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="same shape"):
+        dispatch("fused_add_rms_norm", x, r, w, 1e-6, 0.0, "llama", False, backend=backend)
