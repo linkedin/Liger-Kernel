@@ -1,3 +1,5 @@
+import os
+
 import torch
 import torch.nn as nn
 
@@ -47,7 +49,10 @@ def setup_nvfp4_linear(input: SingleBenchmarkRunInput):
     x = torch.randn(cfg["bsz"], seq_len, hidden_size, device=device, dtype=dtype, requires_grad=True)
     dense = nn.Linear(hidden_size, intermediate_size, bias=False, device=device, dtype=dtype)
     nvfp4 = LigerNVFP4Linear.from_linear(dense)
-    if input.kernel_provider == "liger":
+    # "liger" uses the default dispatch (fused decode GEMM for short batches,
+    # Triton dequantize + cuBLAS for long ones); "liger_fused" forces the fused kernels.
+    os.environ["LIGER_NVFP4_FUSED_MAX_M"] = str(1 << 30) if input.kernel_provider == "liger_fused" else "512"
+    if input.kernel_provider in ("liger", "liger_fused"):
         layer = nvfp4
     elif input.kernel_provider == "torch_dequant":
         layer = _DequantizeLinear(nvfp4)
@@ -89,7 +94,7 @@ if __name__ == "__main__":
             overwrite=args.overwrite,
         )
 
-    common_configs["kernel_providers"] = ["liger", "torch_dequant", "torch_bf16"]
+    common_configs["kernel_providers"] = ["liger", "liger_fused", "torch_dequant", "torch_bf16"]
 
     run_benchmarks(
         bench_test_fn=build_speed_bench_fn(setup_nvfp4_linear),

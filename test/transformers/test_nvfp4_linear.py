@@ -6,6 +6,7 @@ from test.utils import supports_bfloat16
 from liger_kernel.ops.nvfp4_linear import E2M1_VALUES
 from liger_kernel.ops.nvfp4_linear import LigerNVFP4LinearFunction
 from liger_kernel.ops.nvfp4_linear import dequantize_nvfp4
+from liger_kernel.ops.nvfp4_linear import nvfp4_dequantize
 from liger_kernel.ops.nvfp4_linear import quantize_nvfp4
 from liger_kernel.transformers.functional import liger_nvfp4_linear
 from liger_kernel.transformers.nvfp4_linear import LigerNVFP4Linear
@@ -76,7 +77,9 @@ def test_quantize_error_is_bounded():
         (torch.float16, 2e-3, 2e-3),
     ],
 )
-def test_correctness(M, N, K, dtype, atol, rtol):
+@pytest.mark.parametrize("path", ["fused", "dequant_gemm"])
+def test_correctness(M, N, K, dtype, atol, rtol, path, monkeypatch):
+    monkeypatch.setenv("LIGER_NVFP4_FUSED_MAX_M", str(1 << 30) if path == "fused" else "0")
     weight, weight_scale, weight_scale_2 = _random_packed(N, K)
     w_dense = dequantize_nvfp4(weight, weight_scale, weight_scale_2)
 
@@ -94,8 +97,18 @@ def test_correctness(M, N, K, dtype, atol, rtol):
 
 
 @requires_cuda
-def test_identity_basis_is_exact():
+def test_gpu_dequantize_matches_reference():
+    weight, weight_scale, weight_scale_2 = _random_packed(79, 112, seed=5)
+    for dtype in (torch.bfloat16, torch.float16):
+        ref = dequantize_nvfp4(weight, weight_scale, weight_scale_2, dtype=dtype)
+        assert torch.equal(nvfp4_dequantize(weight, weight_scale, weight_scale_2, dtype=dtype), ref)
+
+
+@requires_cuda
+@pytest.mark.parametrize("path", ["fused", "dequant_gemm"])
+def test_identity_basis_is_exact(path, monkeypatch):
     """x = I picks out W.T / W exactly: decode and nibble order are bit-exact."""
+    monkeypatch.setenv("LIGER_NVFP4_FUSED_MAX_M", str(1 << 30) if path == "fused" else "0")
     N, K = 64, 128
     weight, weight_scale, weight_scale_2 = _random_packed(N, K)
     w = dequantize_nvfp4(weight, weight_scale, weight_scale_2, dtype=torch.bfloat16)

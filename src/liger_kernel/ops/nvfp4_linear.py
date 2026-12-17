@@ -17,6 +17,12 @@ materialized in global memory:
     forward:   y  = x @ W.T     (M x K) @ (K x N)
     backward:  dx = dy @ W      (M x N) @ (N x K)
 
+That fused path wins for short batches (decode, rollouts, small micro-batches), where
+the GEMM is bound by reading W. For long batches the GEMM is compute-bound and the
+in-loop decode costs more than it saves, so above ``LIGER_NVFP4_FUSED_MAX_M`` rows
+the weight is instead dequantized by a Triton kernel into a transient BF16/FP16
+buffer, used by one cuBLAS GEMM and freed. The persistent weight stays 4-bit either way.
+
 The base weight is frozen, so there is no weight gradient.
 """
 
@@ -33,6 +39,14 @@ E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 E2M1_MAX = 6.0
 E4M3_MAX = 448.0
 NVFP4_BLOCK = 16
+
+# Batches with more rows than this use dequantize + cuBLAS instead of the fused decode GEMM.
+_DEFAULT_FUSED_MAX_M = 512
+
+
+def _fused_max_m():
+    return int(os.environ.get("LIGER_NVFP4_FUSED_MAX_M", _DEFAULT_FUSED_MAX_M))
+
 
 # LIGER_NVFP4_AUTOTUNE=0 pins one config per batch-size bucket and skips the benchmark loop.
 _AUTOTUNE_DISABLED = os.environ.get("LIGER_NVFP4_AUTOTUNE", "1").lower() in ("0", "false", "no")
@@ -206,6 +220,39 @@ def _nvfp4_linear_bwd_dx_kernel(
     )
 
 
+@triton.jit
+def _nvfp4_dequantize_kernel(
+    w_ptr,  # (N, K // 2) uint8
+    s_ptr,  # (N, K // 16) float8_e4m3fn
+    g_ptr,  # () float32
+    out_ptr,  # (N, K)
+    N,
+    K,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    rows = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    k_start = pid_k * BLOCK_K
+    cols = k_start + tl.arange(0, BLOCK_K)
+    w = _decode_tile(w_ptr, s_ptr, tl.load(g_ptr), rows, k_start, N, K, BLOCK_N, BLOCK_K, out_ptr.dtype.element_ty)
+    tl.store(out_ptr + rows[:, None] * K + cols[None, :], w, mask=(rows[:, None] < N) & (cols[None, :] < K))
+
+
+def nvfp4_dequantize(weight, weight_scale, weight_scale_2, dtype=torch.bfloat16):
+    """Dense [N, K] weight in ``dtype`` decoded on the GPU (Triton)."""
+    N, K = _check_weights(weight, weight_scale, weight_scale_2)
+    out = torch.empty((N, K), dtype=dtype, device=weight.device)
+    g = weight_scale_2.reshape(()).to(device=weight.device, dtype=torch.float32)
+    BLOCK_N, BLOCK_K = 32, 128
+    with device_context(weight.device):
+        _nvfp4_dequantize_kernel[(triton.cdiv(N, BLOCK_N), triton.cdiv(K, BLOCK_K))](
+            weight, weight_scale, g, out, N, K, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, num_warps=4
+        )
+    return out
+
+
 def _check_weights(weight, weight_scale, weight_scale_2):
     if weight.dtype != torch.uint8 or weight.ndim != 2:
         raise ValueError(f"NVFP4 weight must be a 2D uint8 tensor, got {weight.dtype} {tuple(weight.shape)}")
@@ -226,9 +273,14 @@ def _m_bucket(M):
     return triton.next_power_of_2(min(max(M, 1), 8192))
 
 
-def nvfp4_linear_forward(x2d, weight, weight_scale, weight_scale_2):
+def nvfp4_linear_forward(x2d, weight, weight_scale, weight_scale_2, fused=None):
     N, K = _check_weights(weight, weight_scale, weight_scale_2)
     M = x2d.shape[0]
+    if fused is None:
+        fused = M <= _fused_max_m()
+    if not fused:
+        w = nvfp4_dequantize(weight, weight_scale, weight_scale_2, dtype=x2d.dtype)
+        return torch.matmul(x2d, w.t())
     y = torch.empty((M, N), dtype=x2d.dtype, device=x2d.device)
     if M == 0:
         return y
@@ -250,9 +302,14 @@ def nvfp4_linear_forward(x2d, weight, weight_scale, weight_scale_2):
     return y
 
 
-def nvfp4_linear_backward_dx(dy2d, weight, weight_scale, weight_scale_2):
+def nvfp4_linear_backward_dx(dy2d, weight, weight_scale, weight_scale_2, fused=None):
     N, K = _check_weights(weight, weight_scale, weight_scale_2)
     M = dy2d.shape[0]
+    if fused is None:
+        fused = M <= _fused_max_m()
+    if not fused:
+        w = nvfp4_dequantize(weight, weight_scale, weight_scale_2, dtype=dy2d.dtype)
+        return torch.matmul(dy2d, w)
     dx = torch.empty((M, K), dtype=dy2d.dtype, device=dy2d.device)
     if M == 0:
         return dx
