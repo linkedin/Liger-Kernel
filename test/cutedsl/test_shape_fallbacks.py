@@ -66,7 +66,18 @@ def test_softmax_cutedsl_shape_fallback_matches_triton(dtype, width):
     _assert_gradient_pairs((x, x_ref))
 
 
-@pytest.mark.parametrize("dtype,width", [(torch.bfloat16, 128257), (torch.bfloat16, 32776), (torch.float32, 28676)])
+@pytest.mark.parametrize(
+    "dtype,width",
+    [
+        (torch.bfloat16, 769),
+        (torch.float16, 769),
+        (torch.float32, 769),
+        (torch.bfloat16, 16001),
+        (torch.bfloat16, 128257),
+        (torch.bfloat16, 32776),
+        (torch.float32, 28676),
+    ],
+)
 def test_kl_div_cutedsl_large_vocab_fallback_matches_triton(dtype, width):
     _requires_cutedsl("kl_div")
     y_pred = torch.log_softmax(
@@ -77,9 +88,8 @@ def test_kl_div_cutedsl_large_vocab_fallback_matches_triton(dtype, width):
     y_pred_ref = y_pred.detach().clone().requires_grad_(True)
     y_true_ref = y_true.detach().clone()
 
-    actual = _dispatch_fallback(
-        "kl_div", y_pred, y_true, "batchmean", False, 1e-10, reason="exceeds CuTe DSL fwd limit"
-    )
+    reason = "not divisible by vector width" if width % (16 // y_pred.element_size()) else "exceeds CuTe DSL fwd limit"
+    actual = _dispatch_fallback("kl_div", y_pred, y_true, "batchmean", False, 1e-10, reason=reason)
     expected = dispatch("kl_div", y_pred_ref, y_true_ref, "batchmean", False, 1e-10, impl="nvidia-triton")
     torch.testing.assert_close(actual, expected)
 

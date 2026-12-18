@@ -570,6 +570,24 @@ def kl_div_cutedsl(
             eps,
             mode=mode,
         )
+    vector_width = 16 // min(y_pred.element_size(), y_true.element_size())
+    if y_pred.shape[-1] % vector_width or y_true.shape[-1] % vector_width:
+        from liger_kernel.ops.backends._triton.kl_div import kl_div_triton
+
+        emit_fallback_warning(
+            "kl_div",
+            "nvidia-cutedsl",
+            "nvidia-triton",
+            f"vocab size {y_pred.shape[-1]} is not divisible by vector width {vector_width}",
+        )
+        return kl_div_triton(
+            y_pred,
+            y_true,
+            reduction,
+            log_target,
+            eps,
+            mode=mode,
+        )
     both_fp32 = y_pred.element_size() > 2 and y_true.element_size() > 2
     fwd_limit = _FWD_MAX_TILE_CUTEDSL_FP32 if both_fp32 else _FWD_MAX_TILE_CUTEDSL
     if y_pred.shape[-1] > fwd_limit:
