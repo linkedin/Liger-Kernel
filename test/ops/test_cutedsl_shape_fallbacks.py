@@ -57,6 +57,33 @@ def test_kl_div_cutedsl_large_vocab_fallback_matches_triton():
     torch.testing.assert_close(y_pred.grad, y_pred_ref.grad)
 
 
+@pytest.mark.parametrize(
+    "dtype,width",
+    [
+        (torch.bfloat16, 769),
+        (torch.float16, 769),
+        (torch.float32, 769),
+        (torch.bfloat16, 16001),
+    ],
+)
+def test_kl_div_cutedsl_odd_vocab_fallback_matches_triton(dtype, width):
+    _requires_cutedsl("kl_div")
+    y_pred = torch.log_softmax(
+        torch.randn(2, width, device="cuda", dtype=dtype),
+        dim=-1,
+    ).requires_grad_(True)
+    y_true = torch.softmax(torch.randn_like(y_pred), dim=-1)
+    y_pred_ref = y_pred.detach().clone().requires_grad_(True)
+
+    actual = dispatch("kl_div", y_pred, y_true, "batchmean", False, 1e-10, impl="nvidia-cutedsl")
+    expected = dispatch("kl_div", y_pred_ref, y_true, "batchmean", False, 1e-10, impl="nvidia-triton")
+    torch.testing.assert_close(actual, expected)
+
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(y_pred.grad, y_pred_ref.grad)
+
+
 @pytest.mark.parametrize("width", [769, 32769])
 def test_rms_norm_cutedsl_shape_fallback_matches_triton(width):
     _requires_cutedsl("rms_norm")

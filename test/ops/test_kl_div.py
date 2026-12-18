@@ -186,3 +186,78 @@ def test_kl_div_cutedsl_honors_nondefault_eps(eps):
     actual.backward()
     expected.backward()
     torch.testing.assert_close(y_pred.grad, y_pred_ref.grad, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("vocab_size", [71, 16001])
+@pytest.mark.parametrize("reduction", ["batchmean", "mean", "sum"])
+def test_kl_div_auto_dispatch_odd_vocab_matches_torch(dtype, vocab_size, reduction, monkeypatch):
+    """Under default auto dispatch on SM90+ (where CuTe-DSL has preference_rank=10),
+    odd/unaligned vocabularies <= 28672 must cleanly fall back to Triton and match PyTorch."""
+    import importlib.util
+    import sys
+
+    from liger_kernel.backends import resolve_impl
+    from liger_kernel.functional import kl_div
+    from liger_kernel.transformers.kl_div import LigerKLDIVLoss
+
+    orig_cc = torch.cuda.get_device_capability
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *a, **kw: (9, 0) if "liger_kernel" in sys._getframe(1).f_code.co_filename else orig_cc(*a, **kw),
+    )
+    if importlib.util.find_spec("cutlass.cute") is not None:
+        assert resolve_impl("kl_div").impl_name == "nvidia-cutedsl"
+
+    tols = _tolerances_for("nvidia-triton", dtype)
+    g = torch.Generator(device="cpu").manual_seed(0)
+    yp_base = torch.log_softmax(torch.randn(4, vocab_size, dtype=torch.float32, generator=g), dim=-1)
+    yt_base = torch.softmax(torch.randn(4, vocab_size, dtype=torch.float32, generator=g), dim=-1)
+
+    yp_fn = yp_base.to(device="cuda", dtype=dtype).detach().requires_grad_(True)
+    yp_mod = yp_base.to(device="cuda", dtype=dtype).detach().requires_grad_(True)
+    yp_ref = yp_base.to(device="cuda", dtype=dtype).detach().requires_grad_(True)
+    yt = yt_base.to(device="cuda", dtype=dtype).detach()
+
+    out_fn = kl_div(yp_fn, yt, reduction=reduction)
+    out_mod = LigerKLDIVLoss(reduction=reduction)(yp_mod, yt)
+    out_ref = _kl_div_ref(yp_ref, yt, reduction, log_target=False)
+
+    torch.testing.assert_close(out_fn.float(), out_ref.float(), atol=tols["atol_fwd"], rtol=tols["rtol_fwd"])
+    torch.testing.assert_close(out_mod.float(), out_ref.float(), atol=tols["atol_fwd"], rtol=tols["rtol_fwd"])
+
+    out_fn.backward()
+    out_mod.backward()
+    out_ref.backward()
+
+    torch.testing.assert_close(yp_fn.grad.float(), yp_ref.grad.float(), atol=tols["atol_bwd"], rtol=tols["rtol_bwd"])
+    torch.testing.assert_close(yp_mod.grad.float(), yp_ref.grad.float(), atol=tols["atol_bwd"], rtol=tols["rtol_bwd"])
+
+
+def test_kl_div_auto_dispatch_mixed_dtype_unaligned_target_fallback(monkeypatch):
+    """When y_pred is fp32 (vec=4) and y_true is bf16 (vec=8), V=772 is divisible by 4
+    but not 8 (16-byte unaligned for bf16) and V=769 is odd; both must fall back cleanly."""
+    import sys
+
+    from liger_kernel.functional import kl_div
+
+    orig_cc = torch.cuda.get_device_capability
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *a, **kw: (9, 0) if "liger_kernel" in sys._getframe(1).f_code.co_filename else orig_cc(*a, **kw),
+    )
+    for vocab_size in (769, 772):
+        yp = torch.log_softmax(torch.randn(4, vocab_size, device="cuda", dtype=torch.float32), dim=-1).requires_grad_(
+            True
+        )
+        yt = torch.softmax(torch.randn(4, vocab_size, device="cuda", dtype=torch.float32), dim=-1).to(torch.bfloat16)
+        yp_ref = yp.detach().clone().requires_grad_(True)
+
+        out = kl_div(yp, yt, reduction="batchmean")
+        ref = _kl_div_ref(yp_ref, yt, "batchmean", log_target=False)
+        torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+        out.backward()
+        ref.backward()
+        torch.testing.assert_close(yp.grad.float(), yp_ref.grad.float(), atol=2e-2, rtol=2e-2)
