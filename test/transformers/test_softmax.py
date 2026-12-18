@@ -9,6 +9,9 @@ from test.utils import dominant_target_logits
 from test.utils import set_seed
 from test.utils import supports_bfloat16
 
+from liger_kernel.ops.softmax import _softmax_forward
+from liger_kernel.ops.softmax import _softmax_multi_block_backward_kernel
+from liger_kernel.ops.softmax import _softmax_multi_block_forward_kernel
 from liger_kernel.transformers.functional import liger_softmax
 from liger_kernel.transformers.softmax import LigerSoftmax
 from liger_kernel.utils import infer_device
@@ -165,3 +168,141 @@ def test_dominant_entry_does_not_collapse(V, dtype, rtol):
     liger_softmax(_input).backward(dy)
 
     assert_grad_close_per_row(_input.grad, _ref.grad, rtol)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (2, 65536),  # Single-block upper boundary
+        (2, 65537),  # Multi-block lower boundary (non-power-of-two)
+        (2, 128256),  # Llama-3 vocab size
+        (2, 151936),  # Qwen vocab size
+        (2, 256000),  # Gemma-2 vocab size
+        (2, 262144),  # 256K vocab boundary
+        (2, 2, 128256),  # 3D multi-block input
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        (torch.float16, 1e-2, 1e-2),
+        pytest.param(
+            torch.bfloat16,
+            5e-2,
+            5e-2,
+            marks=pytest.mark.skipif(
+                not supports_bfloat16(),
+                reason="bfloat16 not supported on this device",
+            ),
+        ),
+    ],
+)
+def test_liger_softmax_large_ncols(shape, dtype, atol, rtol):
+    torch.manual_seed(0)
+    x = torch.randn(*shape, dtype=dtype, device=device)
+    x1 = x.clone().requires_grad_(True)
+    x2 = x.clone().requires_grad_(True)
+
+    ref_out = torch.nn.functional.softmax(x1.float(), dim=-1).to(dtype)
+    liger_out = liger_softmax(x2)
+
+    assert_verbose_allclose(ref_out, liger_out, atol=atol, rtol=rtol)
+
+    grad_output = torch.randn_like(ref_out) + 1.0
+    ref_out.backward(grad_output)
+    liger_out.backward(grad_output)
+
+    assert_verbose_allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(device == "npu", reason="Tests Triton CUDA/HIP/XPU multi-block kernels directly")
+def test_liger_softmax_multi_block_dispatch_and_direct_kernels():
+    x_single = torch.randn(2, 65536, device=device, dtype=torch.float32)
+    _, _, _, multi_block_single = _softmax_forward(x_single)
+    assert multi_block_single is False
+
+    x_multi = torch.randn(2, 65537, device=device, dtype=torch.float32)
+    _, _, _, multi_block_multi = _softmax_forward(x_multi)
+    assert multi_block_multi is True
+
+    torch.manual_seed(0)
+    n_cols = 128256
+    x = torch.randn(2, n_cols, device=device, dtype=torch.float32)
+    y = torch.empty_like(x)
+    _softmax_multi_block_forward_kernel[(2,)](y, y.stride(0), x, x.stride(0), n_cols, BLOCK_SIZE=4096, num_warps=8)
+
+    x_ref = x.clone().requires_grad_(True)
+    y_ref = torch.softmax(x_ref, dim=-1)
+    assert_verbose_allclose(y_ref, y, atol=1e-5, rtol=1e-5)
+
+    dy = torch.randn_like(x)
+    dx = torch.empty_like(x)
+    _softmax_multi_block_backward_kernel[(2,)](
+        dy, dy.stride(0), y, y.stride(0), dx, dx.stride(0), n_cols, BLOCK_SIZE=4096, num_warps=8
+    )
+    y_ref.backward(dy)
+    assert_verbose_allclose(x_ref.grad, dx, atol=1e-5, rtol=1e-5)
+
+
+def test_liger_softmax_large_ncols_edge_cases():
+    torch.manual_seed(0)
+
+    # Non-contiguous input with n_cols > 65536
+    x_noncontig = torch.randn(128256, 2, device=device, dtype=torch.float32).T
+    assert not x_noncontig.is_contiguous()
+    x1 = x_noncontig.detach().clone().requires_grad_(True)
+    x2 = x_noncontig.detach().clone().requires_grad_(True)
+    y1 = torch.softmax(x1, dim=-1)
+    y2 = liger_softmax(x2)
+    assert_verbose_allclose(y1, y2, atol=1e-5, rtol=1e-5)
+    dy = torch.randn_like(y1)
+    y1.backward(dy)
+    y2.backward(dy)
+    assert_verbose_allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+
+    # Leading all -inf blocks followed by finite logits must not produce NaN
+    x_leading_neginf = torch.cat(
+        [
+            torch.full((2, 70000), float("-inf"), device=device, dtype=torch.float32),
+            torch.randn(2, 58256, device=device, dtype=torch.float32),
+        ],
+        dim=-1,
+    )
+    x1 = x_leading_neginf.clone().requires_grad_(True)
+    x2 = x_leading_neginf.clone().requires_grad_(True)
+    y1 = torch.softmax(x1, dim=-1)
+    y2 = liger_softmax(x2)
+    assert torch.isfinite(y2).all()
+    assert_verbose_allclose(y1, y2, atol=1e-5, rtol=1e-5)
+    dy = torch.randn_like(y1)
+    y1.backward(dy)
+    y2.backward(dy)
+    assert torch.isfinite(x2.grad).all()
+    assert_verbose_allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+
+    # All -inf row matches torch.softmax NaN behavior
+    x_all_neginf = torch.full((1, 65537), float("-inf"), device=device, dtype=torch.float32)
+    y_all_neginf = liger_softmax(x_all_neginf)
+    assert torch.isnan(y_all_neginf).all()
+
+    # Extreme finite logits without overflow or NaN
+    x_extreme = torch.cat(
+        [
+            torch.full((2, 70000), -1e38, device=device, dtype=torch.float32),
+            torch.full((2, 58256), 1e38, device=device, dtype=torch.float32),
+        ],
+        dim=-1,
+    )
+    y_ext_ref = torch.softmax(x_extreme, dim=-1)
+    y_ext = liger_softmax(x_extreme)
+    assert torch.isfinite(y_ext).all()
+    assert_verbose_allclose(y_ext_ref, y_ext, atol=1e-5, rtol=1e-5)
+
+    # Empty tensors
+    for empty_shape in [(0, 128256), (2, 0)]:
+        xe = torch.empty(empty_shape, device=device, dtype=torch.float32, requires_grad=True)
+        ye = liger_softmax(xe)
+        assert ye.shape == empty_shape
+        ye.backward(torch.empty_like(ye))
+        assert xe.grad.shape == empty_shape
