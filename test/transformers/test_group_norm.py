@@ -64,6 +64,8 @@ def test_liger_group_norm(batch_size, num_channels, num_groups, hidden_size, dty
         ((2, 6, 4, 8), 6, 3),  # convolutional features
         ((4, 32, 16, 16), 32, 8),  # larger spatial plane
         ((2, 8, 2, 4, 4), 8, 4),  # volumetric features
+        ((2, 63, 8, 8), 63, 21),  # non-pow2 CPG=3, masked one-pass (GPB=1)
+        ((2, 60, 8, 8), 60, 20),  # non-pow2 CPG=3, masked one-pass (GPB=2)
     ],
 )
 @pytest.mark.parametrize(
