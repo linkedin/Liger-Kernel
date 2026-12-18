@@ -6,8 +6,10 @@ import triton.language as tl
 
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.utils import infer_device
 
 MAX_FUSED_SIZE = 65536
+_MULTI_BLOCK_SIZE = 4096 if infer_device() == "xpu" else 16384
 
 
 @triton.jit
@@ -42,24 +44,29 @@ def _softmax_multi_block_forward_kernel(
 ):
     row_id = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_SIZE)
+    X_row_ptr = X_ptr + row_id * X_row_stride
+    Y_row_ptr = Y_ptr + row_id * Y_row_stride
 
-    m = float("-inf")
-    d = 0.0
+    m = tl.full((), float("-inf"), dtype=tl.float32)
+    d = tl.full((), 0.0, dtype=tl.float32)
     for start in tl.range(0, n_cols, BLOCK_SIZE):
         idx = start + offs
         mask = idx < n_cols
-        xblk = tl.load(X_ptr + row_id * X_row_stride + idx, mask=mask, other=-float("inf"), cache_modifier=".ca")
+        xblk = tl.load(X_row_ptr + idx, mask=mask, other=float("-inf"), cache_modifier=".ca").to(tl.float32)
         blk_max = tl.max(xblk, axis=0)
         new_m = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - new_m) + tl.sum(tl.exp(xblk - new_m), axis=0)
+        # Guard (-inf) - (-inf) = NaN when leading blocks are all -inf.
+        scale = tl.where(m == float("-inf"), 0.0, tl.exp(m - new_m))
+        exp_x = tl.where(xblk == float("-inf"), 0.0, tl.exp(xblk - new_m))
+        d = d * scale + tl.sum(exp_x, axis=0)
         m = new_m
 
     for start in tl.range(0, n_cols, BLOCK_SIZE):
         idx = start + offs
         mask = idx < n_cols
-        xblk = tl.load(X_ptr + row_id * X_row_stride + idx, mask=mask, other=-float("inf"), cache_modifier=".ca")
+        xblk = tl.load(X_row_ptr + idx, mask=mask, other=float("-inf"), cache_modifier=".ca").to(tl.float32)
         yblk = tl.exp(xblk - m) / d
-        tl.store(Y_ptr + row_id * Y_row_stride + idx, yblk, mask=mask, cache_modifier=".cs")
+        tl.store(Y_row_ptr + idx, yblk, mask=mask, cache_modifier=".cs")
 
 
 @triton.jit
@@ -104,50 +111,57 @@ def _softmax_multi_block_backward_kernel(
 ):
     row_id = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_SIZE)
-    acc = 0.0
-    y_k = -1.0
+    dy_row_ptr = dy_ptr + row_id * dy_stride
+    y_row_ptr = y_ptr + row_id * y_stride
+    dx_row_ptr = dx_ptr + row_id * dx_stride
+
+    acc = tl.full((), 0.0, dtype=tl.float32)
+    y_k = tl.full((), -1.0, dtype=tl.float32)
     argmax = 0
     for start in tl.range(0, n_cols, BLOCK_SIZE):
         idx = start + offs
         mask = idx < n_cols
-        dy_blk = tl.load(dy_ptr + row_id * dy_stride + idx, mask=mask, other=0.0)
-        y_blk = tl.load(y_ptr + row_id * y_stride + idx, mask=mask, other=0.0, cache_modifier=".ca")
+        dy_blk = tl.load(dy_row_ptr + idx, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
+        y_blk = tl.load(y_row_ptr + idx, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
         acc += tl.sum(dy_blk * y_blk, axis=0)
         blk_max = tl.max(tl.where(mask, y_blk, -1.0), axis=0)
-        argmax = tl.where(blk_max > y_k, tl.min(tl.where(y_blk == blk_max, idx, n_cols)), argmax)
+        argmax = tl.where(blk_max > y_k, tl.min(tl.where(mask & (y_blk == blk_max), idx, n_cols)), argmax)
         y_k = tl.maximum(y_k, blk_max)
 
-    dy_k = tl.load(dy_ptr + row_id * dy_stride + argmax).to(tl.float32)
-    dx_k = 0.0
+    dy_k = tl.load(dy_row_ptr + argmax).to(tl.float32)
+    dx_k = tl.full((), 0.0, dtype=tl.float32)
     for start in tl.range(0, n_cols, BLOCK_SIZE):
         idx = start + offs
         mask = idx < n_cols
-        dy_blk = tl.load(dy_ptr + row_id * dy_stride + idx, mask=mask, other=0.0)
-        y_blk = tl.load(y_ptr + row_id * y_stride + idx, mask=mask, other=0.0, cache_modifier=".ca")
+        dy_blk = tl.load(dy_row_ptr + idx, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
+        y_blk = tl.load(y_row_ptr + idx, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
         dx_blk = y_blk * (dy_blk - acc)
         dx_k += tl.sum(tl.where(idx == argmax, 0.0, y_blk * (dy_k - dy_blk)), axis=0)
-        tl.store(dx_ptr + row_id * dx_stride + idx, dx_blk, mask=mask, cache_modifier=".wb")
+        tl.store(dx_row_ptr + idx, dx_blk, mask=mask, cache_modifier=".wb")
 
     # Same argmax correction as the single-block kernel, overwriting what the loop stored there.
     tl.debug_barrier()
-    tl.store(dx_ptr + row_id * dx_stride + argmax, y_k * dx_k)
+    tl.store(dx_row_ptr + argmax, y_k * dx_k)
 
 
 def _softmax_forward(x: torch.Tensor) -> Tuple[torch.Tensor, int, int, bool]:
     *batch, n_cols = x.shape
+    if x.numel() == 0:
+        return torch.empty_like(x), 1, 4, False
+
     x2d = x.contiguous().view(-1, n_cols)
     n_rows = x2d.shape[0]
-
-    # Rows wider than the largest block stream through the multi-block kernels.
-    BLOCK_SIZE, num_warps = calculate_settings(min(n_cols, MAX_FUSED_SIZE))
     y2d = torch.empty_like(x2d)
 
-    if n_cols <= BLOCK_SIZE:
+    if n_cols <= MAX_FUSED_SIZE:
+        BLOCK_SIZE, num_warps = calculate_settings(n_cols)
         _softmax_single_block_forward_kernel[(n_rows,)](
             y2d, y2d.stride(0), x2d, x2d.stride(0), n_cols, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps
         )
         multi_block_launch = False
     else:
+        # Rows wider than the largest single block stream through the multi-block kernels.
+        BLOCK_SIZE, num_warps = calculate_settings(_MULTI_BLOCK_SIZE)
         _softmax_multi_block_forward_kernel[(n_rows,)](
             y2d, y2d.stride(0), x2d, x2d.stride(0), n_cols, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps
         )
@@ -164,6 +178,9 @@ def _softmax_backward(
     multi_block_launch: bool,
 ) -> torch.Tensor:
     *batch, n_cols = dy.shape
+    if dy.numel() == 0:
+        return torch.empty_like(dy)
+
     dy2d = dy.contiguous().view(-1, n_cols)
     y2d = y.contiguous().view(-1, n_cols)
     n_rows = dy2d.shape[0]
