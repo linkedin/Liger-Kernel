@@ -248,7 +248,7 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
 
         for start in range(0, token_count, _FALLBACK_CHUNK_SIZE):
             end = min(start + _FALLBACK_CHUNK_SIZE, token_count)
-            logits = (hidden_states[start:end] @ vocab_weights.t()).float() / temperature
+            logits = (hidden_states[start:end] @ vocab_weights.t()).float().div_(temperature)
             global_max = torch.amax(logits, dim=-1, out=row_max[start:end])
             if world_size > 1:
                 dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=process_group)
@@ -289,7 +289,6 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
         ctx.temperature = temperature
         ctx.vocab_start = vocab_start
         ctx.local_vocab = local_vocab
-        ctx.return_entropy = return_entropy
         ctx.process_group = process_group
         ctx.world_size = world_size
         return (nll, entropy) if return_entropy else nll
@@ -302,19 +301,17 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
             grad_nll = torch.zeros(token_count, dtype=torch.float32, device=hidden_states.device)
         else:
             grad_nll = grad_nll.to(torch.float32)
-        if grad_entropy is None:
-            grad_entropy = torch.zeros_like(grad_nll)
-        else:
+        if grad_entropy is not None:
             grad_entropy = grad_entropy.to(torch.float32)
 
-        grad_hidden_states = torch.zeros_like(hidden_states) if ctx.needs_input_grad[0] else None
-        grad_vocab_weights = torch.zeros_like(vocab_weights, dtype=ctx.accum_dtype) if ctx.needs_input_grad[1] else None
+        grad_hidden_states = torch.empty_like(hidden_states) if ctx.needs_input_grad[0] else None
+        grad_vocab_weights = None
         inverse_temperature = 1.0 / ctx.temperature
 
         for start in range(0, token_count, _FALLBACK_CHUNK_SIZE):
             end = min(start + _FALLBACK_CHUNK_SIZE, token_count)
             hidden_chunk = hidden_states[start:end]
-            logits = (hidden_chunk @ vocab_weights.t()).float() / ctx.temperature
+            logits = (hidden_chunk @ vocab_weights.t()).float().div_(ctx.temperature)
             logits.sub_(row_max[start:end, None])
             probabilities = logits.sub_(shifted_lse[start:end, None]).exp_()
             nll_scale = grad_nll[start:end] * valid[start:end]
@@ -326,18 +323,23 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
             rows = torch.arange(end - start, device=hidden_states.device)
             grad_logits[rows, target_index] -= nll_scale * owns_target
 
-            if ctx.return_entropy:
+            if grad_entropy is not None:
                 entropy_scale = grad_entropy[start:end] * valid[start:end]
-                grad_logits += (
-                    torch.special.entr(probabilities) - probabilities * entropy[start:end, None]
-                ) * entropy_scale[:, None]
+                entropy_grad = torch.special.entr(probabilities)
+                entropy_grad.sub_(probabilities * entropy[start:end, None])
+                grad_logits.addcmul_(entropy_grad, entropy_scale[:, None])
+                del entropy_grad
 
-            grad_logits = (grad_logits * inverse_temperature).to(hidden_states.dtype)
+            grad_logits = grad_logits.mul_(inverse_temperature).to(hidden_states.dtype)
             if grad_hidden_states is not None:
                 grad_hidden_states[start:end] = grad_logits @ vocab_weights
-            if grad_vocab_weights is not None:
-                if grad_vocab_weights.dtype != grad_logits.dtype:
+            if ctx.needs_input_grad[1]:
+                if ctx.accum_dtype != grad_logits.dtype:
+                    if grad_vocab_weights is None:
+                        grad_vocab_weights = torch.zeros_like(vocab_weights, dtype=ctx.accum_dtype)
                     _accumulate_fp32_grad_weight(grad_vocab_weights, grad_logits, hidden_chunk)
+                elif grad_vocab_weights is None:
+                    grad_vocab_weights = (grad_logits.t() @ hidden_chunk).to(ctx.accum_dtype)
                 else:
                     grad_vocab_weights.add_(grad_logits.t() @ hidden_chunk)
 
