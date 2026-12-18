@@ -10,6 +10,7 @@ import liger_kernel.functional  # noqa: F401
 
 from liger_kernel.backends import dispatch
 from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
+from liger_kernel.ops.utils import accumulate_mm_fp32
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
@@ -330,22 +331,7 @@ def fused_linear_cross_entropy_forward(
                 and grad_weight.dtype == torch.float32
                 and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
             ):
-                # FP32 accumulator (accum_dtype=torch.float32, or fp32 params under AMP).
-                # Unlike torch.mm, torch.addmm's out_dtype path does not participate in
-                # autocast operand casting, so under AMP (fp32 params, no bias) _input_chunk
-                # can stay fp32 while grad_logits is the autocast dtype. addmm requires mat1
-                # and mat2 to share a dtype, so align _input_chunk before accumulating.
-                input_chunk = _input_chunk
-                if input_chunk.dtype != grad_logits_t.dtype:
-                    input_chunk = input_chunk.to(grad_logits_t.dtype)
-                torch.addmm(
-                    grad_weight,
-                    grad_logits_t,
-                    input_chunk,
-                    out_dtype=torch.float32,
-                    out=grad_weight,
-                )
-                del input_chunk
+                accumulate_mm_fp32(grad_weight, grad_logits_t, _input_chunk)
             elif (
                 grad_weight.device.type == "cuda"
                 and torch.cuda.get_device_capability(grad_weight.device)[0] >= 8

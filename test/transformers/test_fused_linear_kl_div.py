@@ -9,6 +9,8 @@ from test.utils import set_seed
 from test.utils import supports_bfloat16
 
 from liger_kernel.ops import LigerFusedLinearKLDivFunction
+from liger_kernel.ops.fused_linear_kl_div import _ADDMM_SUPPORTS_OUT_DTYPE
+from liger_kernel.ops.utils import _COMPILED_MM_SUPPORTS_OUT_DTYPE
 from liger_kernel.transformers.functional import liger_fused_linear_kl_div
 from liger_kernel.transformers.fused_linear_kl_div import LigerFusedLinearKLDivLoss
 from liger_kernel.utils import infer_device
@@ -622,3 +624,35 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+@pytest.mark.skipif(
+    not _ADDMM_SUPPORTS_OUT_DTYPE or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="Requires torch >= 2.8 and a CUDA device with compute capability >= 8.0",
+)
+def test_compile_kl_div_fp32_accum():
+    # Keep dW in fp32 so the final cast cannot hide bf16 rounding in individual chunks.
+    x = torch.randn(512, 64, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(2048, 64, device=device, dtype=torch.float32) * 0.125
+    target = torch.randn(512, 2048, device=device).softmax(-1)
+
+    def step(x, w):
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            return liger_fused_linear_kl_div(x, w, target, accum_dtype=torch.float32)
+
+    def run(fn):
+        inputs = x.clone().requires_grad_(), weight.clone().requires_grad_()
+        loss = fn(*inputs)
+        return loss.detach(), *torch.autograd.grad(loss, inputs)
+
+    expected = run(step)
+    # Capture scalar token counts from .item() instead of breaking the graph before accumulation.
+    with torch._dynamo.config.patch(capture_scalar_outputs=True):
+        actual = run(torch.compile(step))
+    torch.testing.assert_close(actual[0], expected[0], atol=1e-5, rtol=1e-3)
+    torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=1e-2)
+    rel_err = (actual[2] - expected[2]).norm() / expected[2].norm()
+    # torch < 2.10: Inductor folds the fp32->bf16 input cast into the fallback's .float(), so dW uses unrounded inputs.
+    # There 5e-3 only checks the compiled path runs and dW is right to ~bf16 input rounding, not eager parity.
+    dw_tol = 2e-4 if _COMPILED_MM_SUPPORTS_OUT_DTYPE else 5e-3
+    assert rel_err < dw_tol, f"dW relative error vs eager too large: {rel_err.item():.3e}"
