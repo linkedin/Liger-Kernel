@@ -241,17 +241,20 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
         token_count = hidden_states.shape[0]
 
         nll = torch.empty(token_count, dtype=torch.float32, device=hidden_states.device)
-        lse = torch.empty_like(nll)
-        entropy = torch.empty_like(nll) if return_entropy else torch.zeros_like(nll)
+        # Keep the max separate so rounding a large offset cannot erase the log normalizer.
+        row_max = torch.empty_like(nll)
+        shifted_lse = torch.empty_like(nll)
+        entropy = torch.empty_like(nll) if return_entropy else None
 
         for start in range(0, token_count, _FALLBACK_CHUNK_SIZE):
             end = min(start + _FALLBACK_CHUNK_SIZE, token_count)
             logits = (hidden_states[start:end] @ vocab_weights.t()).float() / temperature
-            global_max = logits.amax(dim=-1)
+            global_max = torch.amax(logits, dim=-1, out=row_max[start:end])
             if world_size > 1:
                 dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=process_group)
 
-            exp_logits = torch.exp(logits - global_max[:, None])
+            logits.sub_(global_max[:, None])
+            exp_logits = torch.exp(logits)
             local_sum = exp_logits.sum(dim=-1)
             local_target = safe_input_ids[start:end] - vocab_start
             owns_target = valid[start:end] & (local_target >= 0) & (local_target < local_vocab)
@@ -263,26 +266,26 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
             )
 
             if return_entropy:
-                local_weighted_sum = (exp_logits * logits).sum(dim=-1)
-                reduced = torch.stack((local_sum, local_weighted_sum, target_logit))
+                # For q = exp(logit - max), H = log(sum(q)) + sum(entr(q)) / sum(q).
+                local_entropy = torch.special.entr(exp_logits, out=exp_logits).sum(dim=-1)
+                reduced = torch.stack((local_sum, local_entropy, target_logit))
             else:
                 reduced = torch.stack((local_sum, target_logit))
             if world_size > 1:
                 dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=process_group)
 
-            global_lse = global_max + torch.log(reduced[0])
-            chunk_nll = global_lse - reduced[-1]
+            log_sum = torch.log(reduced[0], out=shifted_lse[start:end])
+            chunk_nll = log_sum - reduced[-1]
             nll[start:end] = torch.where(valid[start:end], chunk_nll, torch.zeros_like(chunk_nll))
-            lse[start:end] = global_lse
             if return_entropy:
-                chunk_entropy = global_lse - reduced[1] / reduced[0]
+                chunk_entropy = log_sum + reduced[1] / reduced[0]
                 entropy[start:end] = torch.where(
                     valid[start:end],
                     chunk_entropy,
                     torch.zeros_like(chunk_entropy),
                 )
 
-        ctx.save_for_backward(hidden_states, vocab_weights, safe_input_ids, valid, lse, entropy)
+        ctx.save_for_backward(hidden_states, vocab_weights, safe_input_ids, valid, row_max, shifted_lse, entropy)
         ctx.temperature = temperature
         ctx.vocab_start = vocab_start
         ctx.local_vocab = local_vocab
@@ -293,7 +296,7 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_nll, grad_entropy=None):
-        hidden_states, vocab_weights, input_ids, valid, lse, entropy = ctx.saved_tensors
+        hidden_states, vocab_weights, input_ids, valid, row_max, shifted_lse, entropy = ctx.saved_tensors
         token_count = hidden_states.shape[0]
         if grad_nll is None:
             grad_nll = torch.zeros(token_count, dtype=torch.float32, device=hidden_states.device)
@@ -311,8 +314,9 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
         for start in range(0, token_count, _FALLBACK_CHUNK_SIZE):
             end = min(start + _FALLBACK_CHUNK_SIZE, token_count)
             hidden_chunk = hidden_states[start:end]
-            logits = (hidden_chunk @ vocab_weights.t()).float() * inverse_temperature
-            probabilities = torch.exp(logits - lse[start:end, None])
+            logits = (hidden_chunk @ vocab_weights.t()).float() / ctx.temperature
+            logits.sub_(row_max[start:end, None])
+            probabilities = logits.sub_(shifted_lse[start:end, None]).exp_()
             nll_scale = grad_nll[start:end] * valid[start:end]
             grad_logits = probabilities * nll_scale[:, None]
 
@@ -325,8 +329,8 @@ class _TensorParallelFusedLinearPPOFallbackFunction(torch.autograd.Function):
             if ctx.return_entropy:
                 entropy_scale = grad_entropy[start:end] * valid[start:end]
                 grad_logits += (
-                    probabilities * (lse[start:end, None] - entropy[start:end, None] - logits) * entropy_scale[:, None]
-                )
+                    torch.special.entr(probabilities) - probabilities * entropy[start:end, None]
+                ) * entropy_scale[:, None]
 
             grad_logits = (grad_logits * inverse_temperature).to(hidden_states.dtype)
             if grad_hidden_states is not None:
@@ -363,8 +367,7 @@ def _fallback_forward_chunk(hidden_states, vocab_weights, input_ids, valid, temp
     logits = (hidden_states @ vocab_weights.t()) / temperature
     logits = logits.to(torch.float32)
 
-    probs = logits.softmax(dim=-1)
-    entropy = torch.logsumexp(logits, dim=-1) - torch.sum(probs * logits, dim=-1)
+    entropy = torch.special.entr(logits.softmax(dim=-1)).sum(dim=-1)
     log_probs = logits.log_softmax(dim=-1)
     token_log_probs = log_probs.gather(-1, input_ids.unsqueeze(-1)).squeeze(-1)
 
@@ -403,9 +406,8 @@ def _fallback_backward_chunk(
 
     if grad_entropy is not None:
         grad_entropy = grad_entropy.to(torch.float32) * valid
-        log_probs = logits.log_softmax(dim=-1)
-        entropy = torch.logsumexp(logits, dim=-1) - torch.sum(probs * logits, dim=-1)
-        grad_logits.add_(probs * (log_probs + entropy.unsqueeze(-1)) * (-grad_entropy.unsqueeze(-1)))
+        terms = torch.special.entr(probs)
+        grad_logits.add_((terms - probs * terms.sum(dim=-1, keepdim=True)) * grad_entropy.unsqueeze(-1))
 
     if grad_selected is not None:
         selected_grad = grad_selected.float().masked_fill(~valid[:, None], 0.0)

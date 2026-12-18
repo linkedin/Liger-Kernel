@@ -540,6 +540,10 @@ def test_frontend_fallback_matches_torch_with_entropy_and_ignored_rows():
 
     actual_input = torch.randn(token_count, hidden_size, requires_grad=True)
     actual_weight = torch.randn(vocab_size, hidden_size, requires_grad=True)
+    with torch.no_grad():
+        # One valid row has a large common logit offset.
+        actual_input[1, 0] = 8192
+        actual_weight[:, 0] = 1
     actual_nll, actual_entropy = _FRONTEND.LigerFusedLinearScaledCrossEntropyFunction.apply(
         actual_input,
         actual_weight,
@@ -851,6 +855,7 @@ def test_tp_frontend_uses_liger_fallback_when_native_is_unavailable(monkeypatch,
 
 
 def test_tp_fallback_matches_torch_with_entropy_and_ignored_rows(monkeypatch):
+    torch.manual_seed(42)
     process_group = object()
     token_count, hidden_size, vocab_size = 521, 7, 13
     temperature = 0.7
@@ -864,6 +869,10 @@ def test_tp_fallback_matches_torch_with_entropy_and_ignored_rows(monkeypatch):
 
     actual_input = torch.randn(token_count, hidden_size, requires_grad=True)
     actual_weight = torch.randn(vocab_size, hidden_size, requires_grad=True)
+    with torch.no_grad():
+        # One valid row has a large common logit offset.
+        actual_input[1, 0] = 8192
+        actual_weight[:, 0] = 1
     actual_nll, actual_entropy = _FRONTEND._apply_tp_fallback(
         actual_input,
         actual_weight,
