@@ -325,7 +325,7 @@ def test_ce_forward_only_matches_triton(dtype):
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @pytest.mark.parametrize("reduction", ["mean", "sum"])
 def test_ce_not_last_layer_grad_matches_triton(reduction, dtype):
-    """grad_output != 1.0 (scalar): exercises the in-place CuTe DSL scale kernel."""
+    """grad_output != 1.0 (scalar): exercises the out-of-place CuTe DSL scale kernel."""
     set_seed()
     BT, V = 256, 4096
     base = torch.randn(BT, V, device="cuda", dtype=torch.float32)
@@ -755,3 +755,95 @@ def test_ce_true_class_grad_confident_predictions(dtype, reduction, label_smooth
         f"cutedsl true-class grad error {cutedsl_err:.3e} exceeds torch's {torch_err:.3e} "
         f"(reduction={reduction}, label_smoothing={label_smoothing}, dtype={dtype})"
     )
+
+
+# =============================================================================
+# G. retain_graph=True & saved_tensors_hooks safety when grad_output != 1.0
+# =============================================================================
+@cuda_required
+@pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_ce_retain_graph_non_unit_grad_preserves_saved_and_prior_grads(dtype, reduction, monkeypatch):
+    """Repeated backward(retain_graph=True) with scalar grad_output != 1.0 must neither
+    re-scale ctx.saved_tensors in place nor mutate gradients returned by earlier passes."""
+    from liger_kernel.backends import set_backend
+    from liger_kernel.transformers import LigerCrossEntropyLoss
+
+    _cutedsl_ce()
+    set_seed(0)
+    BT, V = 8, 128
+    base = torch.randn(BT, V, device="cuda", dtype=dtype)
+    target = torch.randint(0, V, (BT,), device="cuda", dtype=torch.long)
+    atol, rtol = _TOL[dtype]
+
+    ref_in = base.detach().double().requires_grad_(True)
+    g_ref_unit = torch.autograd.grad(F.cross_entropy(ref_in, target, reduction=reduction), ref_in)[0].float()
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (9, 0))
+    set_backend("nvidia-cutedsl")
+    try:
+        xw = base.detach().clone().requires_grad_(True)
+        loss = LigerCrossEntropyLoss(reduction=reduction)(xw, target)
+        lw = 0.5 * loss
+
+        gw1 = torch.autograd.grad(lw, xw, retain_graph=True)[0]
+        gw1_snap = gw1.clone()
+        gw2 = torch.autograd.grad(lw, xw, retain_graph=True)[0]
+        gw_double = torch.autograd.grad(
+            loss, xw, grad_outputs=torch.tensor(2.0, device="cuda", dtype=torch.float32), retain_graph=True
+        )[0]
+        gw_unit = torch.autograd.grad(loss, xw, retain_graph=False)[0]
+
+        assert torch.equal(gw1, gw1_snap), "1st backward gradient tensor was mutated in place by later backward"
+        assert torch.equal(gw2, gw1_snap), "2nd backward(retain_graph=True) returned a different gradient than 1st"
+        _assert_close(gw1_snap.float(), 0.5 * g_ref_unit, atol, rtol, "1st 0.5x grad")
+        _assert_close(gw2.float(), 0.5 * g_ref_unit, atol, rtol, "2nd 0.5x grad")
+        _assert_close(gw_double.float(), 2.0 * g_ref_unit, 4 * atol, rtol, "2.0x fp32 upstream grad")
+        _assert_close(gw_unit.float(), g_ref_unit, atol, rtol, "1.0x grad after scaled passes")
+
+        # Also verify .backward(retain_graph=True) gradient accumulation across two scaled passes.
+        xa = base.detach().clone().requires_grad_(True)
+        la = 0.5 * LigerCrossEntropyLoss(reduction=reduction)(xa, target)
+        la.backward(retain_graph=True)
+        la.backward()
+        _assert_close(xa.grad.float(), g_ref_unit, 2 * atol, rtol, "accumulated 2 x 0.5x grad")
+    finally:
+        set_backend(None)
+
+
+@cuda_required
+def test_ce_saved_tensors_hooks_not_mutated_by_non_unit_grad():
+    """ctx.saved_tensors must not be mutated in place under saved_tensors_hooks or direct backward."""
+    mod = _cutedsl_ce_module()
+    fn = _cutedsl_ce()
+    set_seed(0)
+    BT, V = 8, 128
+    x = torch.randn(BT, V, device="cuda", dtype=torch.float32, requires_grad=True)
+    target = torch.randint(0, V, (BT,), device="cuda", dtype=torch.long)
+
+    packed_records = []
+
+    def pack_hook(t):
+        packed_records.append((t, t.clone(), t._version))
+        return t
+
+    def unpack_hook(t):
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook):
+        loss = _apply(fn, x, target, reduction="mean")[0]
+        g1 = torch.autograd.grad(0.5 * loss, x, retain_graph=True)[0]
+        g2 = torch.autograd.grad(0.25 * loss, x, retain_graph=False)[0]
+
+    assert len(packed_records) == 1
+    saved_t, saved_snap, saved_ver = packed_records[0]
+    assert saved_t._version == saved_ver
+    assert torch.equal(saved_t, saved_snap), "saved tensor was mutated in place during scaled backward"
+    torch.testing.assert_close(g1, 0.5 * saved_snap, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(g2, 0.25 * saved_snap, rtol=1e-6, atol=1e-6)
+
+    # Direct unit check on cross_entropy_backward: input buffer must remain untouched.
+    buf = saved_snap.clone()
+    out_scalar = mod.cross_entropy_backward(buf, torch.tensor(0.5, device="cuda"))
+    assert torch.equal(buf, saved_snap)
+    torch.testing.assert_close(out_scalar, 0.5 * saved_snap, rtol=1e-6, atol=1e-6)

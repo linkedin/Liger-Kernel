@@ -149,19 +149,25 @@ def _advance(idx, n: cutlass.Constexpr):
 # Backward scale kernel
 # =============================================================================
 @cute.kernel
-def _scale_in_place_kernel(mX: cute.Tensor, mScale: cute.Tensor):
+def _scale_out_of_place_kernel(mX: cute.Tensor, mOut: cute.Tensor, mScale: cute.Tensor):
     tid, _, _ = cute.arch.thread_idx()
     row, _, _ = cute.arch.block_idx()
     scale = mScale[0].to(Float32)
 
     gX = mX[row, None]
+    gOut = mOut[row, None]
     V = gX.shape[0]
     gX = cute.make_tensor(
         cute.make_ptr(mX.element_type, gX.iterator.toint(), cute.AddressSpace.gmem, assumed_align=16),
         cute.make_layout((V,)),
     )
+    gOut = cute.make_tensor(
+        cute.make_ptr(mOut.element_type, gOut.iterator.toint(), cute.AddressSpace.gmem, assumed_align=16),
+        cute.make_layout((V,)),
+    )
     VEC = const_expr(128 // gX.element_type.width)
     gXv = cute.tiled_divide(gX, (VEC,))
+    gOutv = cute.tiled_divide(gOut, (VEC,))
     num_vec = V // VEC
     x_frag = cute.make_rmem_tensor((VEC,), gX.element_type)
 
@@ -169,27 +175,39 @@ def _scale_in_place_kernel(mX: cute.Tensor, mScale: cute.Tensor):
         vec_idx = tid + i * 1024
         if vec_idx < num_vec:
             cute.autovec_copy(gXv[None, vec_idx], x_frag)
-            x_frag.store((x_frag.load().to(Float32) * scale).to(gX.element_type))
-            cute.autovec_copy(x_frag, gXv[None, vec_idx])
+            x_frag.store((x_frag.load().to(Float32) * scale).to(gOut.element_type))
+            cute.autovec_copy(x_frag, gOutv[None, vec_idx])
 
 
 @cute.jit
-def _scale_in_place_host(mX: cute.Tensor, mScale: cute.Tensor, stream: cuda.CUstream = None):
-    _scale_in_place_kernel(mX, mScale).launch(
+def _scale_out_of_place_host(mX: cute.Tensor, mOut: cute.Tensor, mScale: cute.Tensor, stream: cuda.CUstream = None):
+    _scale_out_of_place_kernel(mX, mOut, mScale).launch(
         grid=[mX.shape[0], 1, 1],
         block=[1024, 1, 1],
         stream=stream,
     )
 
 
-def _scale_in_place(x, scale):
+def _scale_out_of_place(x, scale):
+    if not x.is_cuda:
+        return (x.float() * scale.float()).to(x.dtype)
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if scale.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        scale = scale.to(torch.float32)
+    vec = 16 // x.element_size()
+    if x.numel() == 0 or x.ndim != 2 or x.shape[-1] % vec != 0 or x.stride(0) * x.element_size() % 16 != 0:
+        return (x.float() * scale.float()).to(x.dtype)
+    out = torch.empty_like(x)
     x_ct = to_cute_tensor(x)
+    out_ct = to_cute_tensor(out)
     scale_ct = to_cute_tensor(scale.reshape(1), assumed_align=scale.element_size())
     stream = _cute_stream()
     key = (x.dtype, scale.dtype)
     if key not in _scale_compile_cache:
-        _scale_compile_cache[key] = cute.compile(_scale_in_place_host, x_ct, scale_ct, stream)
-    _scale_compile_cache[key](x_ct, scale_ct, stream)
+        _scale_compile_cache[key] = cute.compile(_scale_out_of_place_host, x_ct, out_ct, scale_ct, stream)
+    _scale_compile_cache[key](x_ct, out_ct, scale_ct, stream)
+    return out
 
 
 # =============================================================================
@@ -945,19 +963,19 @@ def cross_entropy_forward(
 
 
 def cross_entropy_backward(_input, grad_output):
-    """Scale the saved in-place gradient by grad_output (chain rule from upstream)."""
+    """Scale the saved gradient by grad_output out of place (chain rule from upstream)."""
     # CE is usually the last layer -> grad_output == 1.0; skip the mul.
-    if torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
+    if grad_output.ndim == 0 and torch.equal(
+        grad_output, torch.ones((), device=grad_output.device, dtype=grad_output.dtype)
+    ):
         return _input
     # reduction="none": per-row upstream grad.
     if grad_output.ndim > 0:
-        return _input * grad_output.unsqueeze(dim=1)
-    # reduction in {mean, sum}: scalar upstream grad. Scale the saved gradient IN PLACE so we
-    # never materialize a second BT×V buffer (Triton-parity peak memory: 1x logits, not 2x).
-    # A raw CuTe DSL kernel is used instead of `_input *= grad_output` because the torch op
-    # bumps the forward output's autograd version counter and breaks repeated backward.
-    _scale_in_place(_input, grad_output)
-    return _input
+        return (_input * grad_output.unsqueeze(dim=1)).to(_input.dtype)
+    # reduction in {mean, sum}: scalar upstream grad. Scale out of place so ctx.saved_tensors
+    # and any gradient tensor returned by an earlier backward pass are never mutated in place
+    # under retain_graph=True or saved_tensors_hooks.
+    return _scale_out_of_place(_input, grad_output)
 
 
 class LigerCrossEntropyFunction(torch.autograd.Function):
