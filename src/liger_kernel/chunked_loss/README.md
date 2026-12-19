@@ -10,7 +10,7 @@ FlexChunkLoss offers two flexible usage options:
    For example, by simply replacing the HuggingFace `ORPOTrainer` with `LigerORPOTrainer` in your code, you can leverage our optimized ORPO implementation and immediately benefit from improved performance.  
 
 2. **Using `nn.Module` Implementations of Custom Loss Functions**  
-   Explore the [LigerORPOTrainer implementation](https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/transformers/orpo_trainer.py) to see how the modular design integrates custom loss functions seamlessly.  
+   Explore the [LigerORPOTrainer implementation](https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/transformers/trainer/orpo_trainer.py) to see how the modular design integrates custom loss functions seamlessly.  
 
 ### What's under the hood?
 
