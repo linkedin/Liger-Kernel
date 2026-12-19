@@ -446,6 +446,8 @@ def _geglu_cutedsl_forward(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor, Tensor
     a_flat = a.view(-1, N).contiguous()
     b_flat = b.view(-1, N).contiguous()
     c_flat = torch.empty_like(a_flat)
+    if a_flat.shape[0] == 0:
+        return a_flat, b_flat, c_flat.view(shape)
 
     compiled = _get_fwd_kernel(a_flat.dtype, b_flat.dtype, c_flat.dtype, N)
     compiled(a_flat, b_flat, c_flat)
@@ -465,6 +467,8 @@ def _geglu_cutedsl_backward(dc: Tensor, a: Tensor, b: Tensor) -> Tuple[Tensor, T
     b_flat = b.view(-1, N).contiguous()
     da_flat = torch.empty_like(a_flat)
     db_flat = torch.empty_like(b_flat)
+    if dc_flat.shape[0] == 0:
+        return da_flat.view(shape), db_flat.view(shape)
 
     compiled = _get_bwd_kernel(dc_flat.dtype, a_flat.dtype, b_flat.dtype, da_flat.dtype, db_flat.dtype, N)
     compiled(dc_flat, a_flat, b_flat, da_flat, db_flat)
