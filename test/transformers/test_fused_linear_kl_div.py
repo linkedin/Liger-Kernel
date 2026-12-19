@@ -622,3 +622,19 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+@pytest.mark.parametrize("target", [[0.0, 1.0, 0.0, 0.0], [0.0, 0.5, 0.5, 0.0]])
+@pytest.mark.parametrize("margin", [89.0, 100.0, 200.0])
+def test_target_far_below_student_top_logit(target, margin):
+    # The target puts all its mass on tokens whose student logits sit `margin` below the student's top logit. The
+    # gaps on the target's support are equal, so the row takes the near-target form, whose e^mean_gap term passes
+    # float32's range past a margin of about 88. The loss must stay finite and match float64.
+    student = torch.tensor([[margin, 0.0, 0.0, 0.0]], device=device)
+    q = torch.tensor([target], device=device)
+    weight = torch.eye(4, device=device)
+
+    loss = liger_fused_linear_kl_div(student, weight, q, reduction="batchmean")
+    ref_loss = torch.nn.functional.kl_div(student.double().log_softmax(-1), q.double(), reduction="batchmean")
+
+    torch.testing.assert_close(loss.double(), ref_loss, rtol=1e-5, atol=0)
