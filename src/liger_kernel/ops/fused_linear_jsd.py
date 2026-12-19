@@ -205,6 +205,7 @@ def _jsd_kernel(
     mean_gap = 0.0
     gap_max = float("-inf")
     gap_min = float("inf")
+    q_missing = 0.0
     for start in range(0, n_cols, BLOCK_SIZE):
         offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
         p = tl.exp((zt - t_m) - t_log_z)
@@ -213,17 +214,21 @@ def _jsd_kernel(
         mean_gap += tl.sum(tl.where(has_p, p * gap, 0.0), axis=0)
         gap_max = tl.maximum(gap_max, tl.max(tl.where(has_p, gap, float("-inf")), axis=0))
         gap_min = tl.minimum(gap_min, tl.min(tl.where(has_p, gap, float("inf")), axis=0))
+        # student mass on tokens whose teacher probability underflowed to 0
+        q_missing += tl.sum(tl.where(mask & (p == 0.0), tl.exp((zs - s_m) - s_log_z), 0.0), axis=0)
 
     # log(q / p) = gap - log_z_ratio. Near the teacher, log_z_ratio = mean_gap + log1p(sum p expm1(gap - mean_gap))
-    # keeps its small part; elsewhere the two normalizers are far enough apart to subtract.
-    if (gap_max - mean_gap <= 0.5) & (mean_gap - gap_min <= 0.5):
+    # keeps its small part; elsewhere the two normalizers are far enough apart to subtract. The near sum only covers
+    # tokens with p > 0, so it also carries log(1 - q_missing); that term is taken out, and a student with real mass
+    # where the teacher has none is far from it and takes the other branch.
+    if (gap_max - mean_gap <= 0.5) & (mean_gap - gap_min <= 0.5) & (q_missing <= 0.5):
         excess = 0.0
         for start in range(0, n_cols, BLOCK_SIZE):
             offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
             p = tl.exp((zt - t_m) - t_log_z)
             d = tl.minimum(_logit_gap(zs, zt, s_m, t_m) - mean_gap, 0.5)
             excess += tl.sum(tl.where(mask & (p > 0.0), p * expm1(d), 0.0), axis=0)
-        loss = log1p(excess)
+        loss = log1p(excess) - log1p(-q_missing)
         log_z_ratio = mean_gap + loss
     else:
         log_z_ratio = s_log_z - t_log_z
