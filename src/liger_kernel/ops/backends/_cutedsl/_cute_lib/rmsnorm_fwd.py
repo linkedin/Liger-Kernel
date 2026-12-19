@@ -43,6 +43,7 @@ from torch import Tensor
 
 from . import copy_utils
 from . import layout_utils
+from . import utils
 from .compile_utils import make_fake_tensor as fake_tensor
 from .dtype_map import torch2cute_dtype_map
 from .reduce import row_reduce
@@ -282,8 +283,16 @@ class RMSNorm(ReductionBase):
                 if const_expr(mRes is not None):
                     copy(tXgRes, tXrRes)
                     x += tXrRes.load().to(cute.Float32)
+            x_sub_mean = x - mean
+            if const_expr(not is_even_N):
+                # Zero out padded lanes so out-of-bounds zero-filled entries do not
+                # contribute (-mean)^2 to the LayerNorm variance reduction.
+                tXrCentered = cute.make_rmem_tensor_like(tXrX, Float32)
+                tXrCentered.store(x_sub_mean)
+                utils.fill_oob(tXrCentered, tXpX, Float32(0.0))
+                x_sub_mean = tXrCentered.load()
             sum_sq_x_sub_mean = row_reduce(
-                (x - mean) * (x - mean),
+                x_sub_mean * x_sub_mean,
                 cute.ReductionOp.ADD,
                 threads_per_row,
                 reduction_buffer[None, None, 1],

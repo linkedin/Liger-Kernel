@@ -8,6 +8,7 @@ there, not editing this file.
 
 from __future__ import annotations
 
+import contextlib
 import os
 
 from unittest import mock
@@ -261,3 +262,98 @@ def test_layer_norm_explicit_mode(backend, mode, shape):
     # Tolerance relaxed slightly vs the auto-select test because explicit
     # mode may hit a path with different rounding (multi-row vs singlerow).
     assert max_diff < 5e-2, f"[{backend}/{mode} shape={shape}] forward max_diff={max_diff:.4f}"
+
+
+@pytest.mark.parametrize("backend", _REGISTERED_BACKENDS or ["__none__"])
+@pytest.mark.parametrize(
+    "hidden_size,dtype",
+    [
+        (192, torch.bfloat16),
+        (384, torch.bfloat16),
+        (896, torch.bfloat16),
+        (1024, torch.bfloat16),
+        (1664, torch.bfloat16),
+        (3840, torch.bfloat16),
+        (192, torch.float32),
+        (1500, torch.float32),
+        (1024, torch.float32),
+    ],
+)
+def test_layer_norm_shifted_mean_padded_widths(backend, hidden_size, dtype):
+    """Non-zero-mean activations on tile-padded widths must match PyTorch in
+    both forward and backward (regression for unmasked padded lanes in the
+    CuTe DSL LayerNorm variance reduction)."""
+    if backend == "__none__":
+        pytest.skip("No layer_norm backends registered")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    g = torch.Generator(device="cpu").manual_seed(0)
+    x = (torch.randn(32, hidden_size, dtype=dtype, generator=g) + 1.0).to("cuda")
+    w = torch.randn(hidden_size, dtype=dtype, generator=g).to("cuda")
+    b = torch.randn(hidden_size, dtype=dtype, generator=g).to("cuda")
+    dy = torch.randn(32, hidden_size, dtype=dtype, generator=g).to("cuda")
+
+    x_l = x.clone().requires_grad_(True)
+    w_l = w.clone().requires_grad_(True)
+    b_l = b.clone().requires_grad_(True)
+    x_r = x.clone().requires_grad_(True)
+    w_r = w.clone().requires_grad_(True)
+    b_r = b.clone().requires_grad_(True)
+
+    patch_ctx = (
+        mock.patch("liger_kernel.ops.backends._cutedsl.layer_norm.emit_fallback_warning")
+        if backend == "nvidia-cutedsl"
+        else contextlib.nullcontext()
+    )
+    with patch_ctx as fallback_warn:
+        try:
+            y_l = liger_kernel.functional.layer_norm(x_l, w_l, b_l, 1e-6, backend=backend)
+        except RuntimeError as e:
+            if backend != "nvidia-cutedsl" and "only supports hidden dim" in str(e):
+                pytest.skip(f"backend documents range limit: {e}")
+            raise
+        if fallback_warn is not None:
+            fallback_warn.assert_not_called()
+
+    y_r = torch.nn.functional.layer_norm(x_r, (hidden_size,), w_r, b_r, 1e-6)
+    y_l.backward(dy)
+    y_r.backward(dy)
+
+    atol, rtol = (1e-4, 1e-4) if dtype == torch.float32 else (5e-2, 2e-2)
+    torch.testing.assert_close(y_l, y_r, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_l.grad, x_r.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(w_l.grad, w_r.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(b_l.grad, b_r.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "hidden_size,dtype",
+    [
+        (18432, torch.bfloat16),
+        (18432, torch.float16),
+    ],
+)
+def test_layer_norm_cutedsl_wide_shifted_mean_forward(hidden_size, dtype):
+    """Verify multi-cluster / smem-reload forward path (N > 16384) on padded
+    widths with non-zero-mean activations."""
+    if "nvidia-cutedsl" not in _REGISTERED_BACKENDS:
+        pytest.skip("nvidia-cutedsl layer_norm backend not registered")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    g = torch.Generator(device="cpu").manual_seed(0)
+    x = (torch.randn(4, hidden_size, dtype=dtype, generator=g) + 1.5).to("cuda")
+    w = torch.randn(hidden_size, dtype=dtype, generator=g).to("cuda")
+    b = torch.randn(hidden_size, dtype=dtype, generator=g).to("cuda")
+
+    with (
+        torch.no_grad(),
+        mock.patch("liger_kernel.ops.backends._cutedsl.layer_norm.emit_fallback_warning") as fallback_warn,
+    ):
+        y_l = liger_kernel.functional.layer_norm(x, w, b, 1e-6, backend="nvidia-cutedsl")
+        fallback_warn.assert_not_called()
+
+    y_r = torch.nn.functional.layer_norm(x.float(), (hidden_size,), w.float(), b.float(), 1e-6).to(dtype)
+    atol, rtol = (1e-4, 1e-4) if dtype == torch.float32 else (5e-2, 2e-2)
+    torch.testing.assert_close(y_l, y_r, atol=atol, rtol=rtol)
