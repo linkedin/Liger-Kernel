@@ -438,6 +438,9 @@ def _run_fwd(
     if residual is not None:
         assert residual.dtype in supported_types, "Residual must be float16, bfloat16, or float32"
 
+    if x.numel() == 0:
+        return
+
     N = x.size(-1)
     per_head = (weight is not None and weight.dim() == 2) or (bias is not None and bias.dim() == 2)
     dtype, out_dtype, weight_dtype, bias_dtype, res_dtype, res_out_dtype = [
