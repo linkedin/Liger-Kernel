@@ -1358,6 +1358,12 @@ def test_dominant_target_does_not_collapse(reduction, dtype, rtol):
     )
 
 
+def test_cross_entropy_constant_shift():
+    logits = torch.zeros((1, 17), device=device)
+    target = torch.tensor([0], device=device)
+    torch.testing.assert_close(liger_cross_entropy(logits + 1e8, target), F.cross_entropy(logits, target))
+
+
 _LOSS_DTYPE_SHAPES = [(512, 4096), (256, 32001)]
 
 
