@@ -157,11 +157,12 @@ def _replace_with_impl_ops():
     1. Detects the current device (cuda, npu, xpu, etc.).
     2. Selects the active implementation via ``select_impl()``, honoring any
        explicit ``LIGER_KERNEL_IMPL`` override.
-    3. Loads and applies the implementation's operators.
+    3. Applies the device defaults, then any explicitly selected overrides.
 
     Implementations live either at:
         liger_kernel/ops/<name>/ops/                     (DSL alternatives)
         liger_kernel/ops/backends/_<name>/ops/           (hardware backends)
+        liger_kernel/ops/backends/_<name>/ops/<dsl>/     (device-specific DSLs)
 
     If the implementation module defines ``__all__``, only those symbols are
     exported. Otherwise, all public symbols (not starting with ``_``) are
@@ -181,6 +182,14 @@ def _replace_with_impl_ops():
     if impl_info is None:
         return
 
+    if explicit:
+        default = select_impl(device)
+        if default is not None and default != impl_info:
+            _apply_impl_ops(default, explicit=False)
+    _apply_impl_ops(impl_info, explicit=bool(explicit))
+
+
+def _apply_impl_ops(impl_info, *, explicit):
     try:
         import importlib
 

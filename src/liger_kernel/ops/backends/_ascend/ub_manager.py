@@ -198,19 +198,17 @@ class UBManager:
             except ValueError:
                 pass
 
-        # Try to get from get_soc_spec (returns bytes, convert to bits)
         if is_npu_available():
             try:
-                from tbe.common.platform import get_soc_spec
-                from tbe.common.platform import set_current_compile_soc_info
+                soc_info = torch.npu.get_device_name(torch.npu.current_device())
+                if soc_info.startswith("Ascend950"):
+                    # TBE loads a TVM version that conflicts with TileLang.
+                    from asc_op_compile_base.common import platform
+                else:
+                    from tbe.common import platform
 
-                # Set current SOC info for get_soc_spec to work correctly
-                device = getattr(torch, "npu")
-                soc_info = device.get_device_name(device.current_device())
-                set_current_compile_soc_info(soc_info)
-
-                # Query UB size (get_soc_spec returns size in bytes)
-                ub_size_bytes = get_soc_spec("UB_SIZE")
+                platform.set_current_compile_soc_info(soc_info)
+                ub_size_bytes = platform.get_soc_spec("UB_SIZE")
 
                 if ub_size_bytes is None or ub_size_bytes <= 0:
                     raise ValueError(f"Invalid UB_SIZE from get_soc_spec: {ub_size_bytes}")
@@ -219,12 +217,11 @@ class UBManager:
                 ub_capacity_bits = ub_size_bytes * 8
                 return ub_capacity_bits
 
-            except ImportError:
+            except ImportError as e:
                 raise RuntimeError(
-                    "Cannot import tbe.common.platform.get_soc_spec. "
-                    "Please ensure CANN environment variables are sourced "
-                    "(e.g., source /usr/local/Ascend/ascend-toolkit/set_env.sh)"
-                )
+                    f"Cannot import the CANN platform API: {e}. "
+                    "Please source the CANN environment or set ASCEND_UB_CAPACITY_BITS."
+                ) from e
             except Exception as e:
                 raise RuntimeError(
                     f"Failed to detect UB capacity from get_soc_spec: {e}. "
