@@ -123,6 +123,7 @@ def liger_dyt_fwd(x, alpha, gamma, beta):
 
 def liger_dyt_bwd(dy, x, alpha, gamma, beta):
     assert dy.is_contiguous()
+    assert x.is_contiguous()
     input_shape = x.shape
     x = x.view(-1, input_shape[-1])
     M, N = x.shape
