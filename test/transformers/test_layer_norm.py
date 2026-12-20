@@ -36,31 +36,34 @@ def test_liger_layer_norm(
 ) -> None:
     """Test basic layer norm functionality against PyTorch implementation."""
     torch.manual_seed(0)
+    # MPS bf16 LayerNorm backward has larger rounding error than the fp32-computing
+    # Liger kernel, so compare against an fp32 reference on MPS.
+    ref_dtype = torch.float32 if device == "mps" and dtype == torch.bfloat16 else dtype
 
     x = torch.randn(batch_size, seq_len, hidden_size, dtype=dtype, device=device)
 
     liger_x = x.clone().requires_grad_(True)
-    torch_x = x.clone().requires_grad_(True)
+    torch_x = x.clone().to(ref_dtype).requires_grad_(True)
 
     liger_ln = LigerLayerNorm(hidden_size, eps=1e-6).to(dtype).to(device)
-    torch_ln = torch.nn.LayerNorm(hidden_size, eps=1e-6).to(dtype).to(device)
+    torch_ln = torch.nn.LayerNorm(hidden_size, eps=1e-6).to(ref_dtype).to(device)
 
     with torch.no_grad():
-        torch_ln.weight.copy_(liger_ln.weight)
-        torch_ln.bias.copy_(liger_ln.bias)
+        torch_ln.weight.copy_(liger_ln.weight.to(ref_dtype))
+        torch_ln.bias.copy_(liger_ln.bias.to(ref_dtype))
 
     liger_output = liger_ln(liger_x)
     torch_output = torch_ln(torch_x)
 
-    assert torch.allclose(liger_output, torch_output, atol=atol, rtol=rtol)
+    assert torch.allclose(liger_output, torch_output.to(dtype), atol=atol, rtol=rtol)
 
     grad_output = torch.randn_like(x)
     liger_output.backward(grad_output, retain_graph=True)
-    torch_output.backward(grad_output, retain_graph=True)
+    torch_output.backward(grad_output.to(ref_dtype), retain_graph=True)
 
-    assert torch.allclose(liger_x.grad, torch_x.grad, atol=atol, rtol=rtol)
-    assert torch.allclose(liger_ln.weight.grad, torch_ln.weight.grad, atol=atol, rtol=rtol)
-    assert torch.allclose(liger_ln.bias.grad, torch_ln.bias.grad, atol=atol, rtol=rtol)
+    assert torch.allclose(liger_x.grad, torch_x.grad.to(dtype), atol=atol, rtol=rtol)
+    assert torch.allclose(liger_ln.weight.grad, torch_ln.weight.grad.to(dtype), atol=atol, rtol=rtol)
+    assert torch.allclose(liger_ln.bias.grad, torch_ln.bias.grad.to(dtype), atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize(

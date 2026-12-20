@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from test.utils import COLLAPSE_DTYPES
 from test.utils import COLLAPSE_MARGINS
+from test.utils import as_float64
 from test.utils import assert_grpo_dominant_target
 from test.utils import assert_grpo_k3_near_reference
 from test.utils import assert_verbose_allclose
@@ -1492,7 +1493,7 @@ def test_dominant_target_does_not_collapse(importance_sampling_level, dtype, rto
     # the selective log-softmax used for old/ref logps keeps the same logp
     logits, completion_ids, _, ref_logp = dominant_completion_logits(COLLAPSE_MARGINS, dtype, device)
     logp = fused_selective_log_softmax(logits, completion_ids, temperature=1.0)
-    torch.testing.assert_close(logp.double(), ref_logp.detach(), rtol=rtol, atol=0)
+    torch.testing.assert_close(as_float64(logp), ref_logp.detach(), rtol=rtol, atol=0)
 
 
 @pytest.mark.parametrize("importance_sampling_level", ["token", "sequence"])

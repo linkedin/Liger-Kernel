@@ -22,6 +22,7 @@ from liger_kernel.backends.dispatch import available_backends
 from liger_kernel.backends.dispatch import dispatch
 from liger_kernel.backends.registry import get_registered
 
+from .conftest import device
 from .conftest import get_available_backends_for_op
 
 FLJSD_TEST_SHAPES = [
@@ -83,7 +84,6 @@ def test_fused_linear_jsd_correctness(backend, shape, dtype):
         pytest.skip("No fused_linear_jsd backends registered in this environment")
 
     BT, V, H = shape
-    device = "cuda"
     g = torch.Generator(device="cpu").manual_seed(0)
 
     si_cpu = torch.randn(BT, H, dtype=torch.float32, generator=g)

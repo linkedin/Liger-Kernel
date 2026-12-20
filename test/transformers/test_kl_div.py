@@ -1,6 +1,7 @@
 import pytest
 import torch
 
+from test.utils import as_float64
 from test.utils import supports_bfloat16
 from torch.nn import KLDivLoss
 
@@ -22,19 +23,19 @@ def test_mixed_dtype_backward_preserves_small_gradients(
         pytest.skip("bfloat16 not supported on this GPU")
     shape = (2, 32768)
     x = torch.zeros(shape, dtype=student_dtype, device=device, requires_grad=True)
-    ref_x = x.detach().double().requires_grad_()
+    ref_x = as_float64(x.detach()).requires_grad_()
     target = torch.full(shape, 1 / shape[1], dtype=target_dtype, device=device)
     if log_target:
         target = target.log()
     actual = LigerKLDIVLoss(reduction=reduction, log_target=log_target)(x, target)
-    expected = KLDivLoss(reduction=reduction, log_target=log_target)(ref_x, target.double())
+    expected = KLDivLoss(reduction=reduction, log_target=log_target)(ref_x, as_float64(target))
     upstream = torch.full_like(actual, upstream_scale)
     actual.backward(upstream)
-    expected.backward(upstream.to(expected.dtype))
+    expected.backward(as_float64(upstream))
     assert x.grad.dtype == student_dtype
     # Avoid an absolute tolerance that would accept complete gradient loss.
     rtol = max(1e-5, 2 * torch.finfo(student_dtype).eps)
-    torch.testing.assert_close(x.grad, ref_x.grad.to(student_dtype), rtol=rtol, atol=0)
+    torch.testing.assert_close(as_float64(x.grad), as_float64(ref_x.grad.to(student_dtype)), rtol=rtol, atol=0)
 
 
 _SHAPE_PARAMS = (

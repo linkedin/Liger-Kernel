@@ -58,6 +58,7 @@ def _run(fn, x, grad_output):
     return out.detach(), x.grad
 
 
+@pytest.mark.skipif(device != "cuda", reason="torch.compile fullgraph over a Triton autograd.Function requires CUDA")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_device_context_under_torch_compile(dtype):
     torch._dynamo.reset()
