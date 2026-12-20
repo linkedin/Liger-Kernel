@@ -32,7 +32,8 @@ def rope_ascend(
     unsqueeze_dim: int = 1,
     *,
     mode: Optional[str] = None,
+    rotary_dim: Optional[int] = None,
 ):
     if mode not in (None, "default"):
         raise ValueError(f"Ascend rope has only mode='default'; got mode={mode!r}.")
-    return LigerRopeFunction.apply(q, k, cos, sin, position_ids, unsqueeze_dim)
+    return LigerRopeFunction.apply(q, k, cos, sin, position_ids, unsqueeze_dim, rotary_dim)

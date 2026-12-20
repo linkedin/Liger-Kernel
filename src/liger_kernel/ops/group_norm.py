@@ -64,7 +64,8 @@ def _group_norm_forward_kernel(
     for i in tl.range(0, hidden_size, BLOCK_SIZE):
         hidden_size_offsets = i + block_range
         mask = hidden_size_offsets < hidden_size
-        X = tl.load(X_ptr + hidden_size_offsets, mask=mask, other=0.0)
+        # upcast before the sums: fp16 sum(X * X) overflows and bf16 E[X^2] - E[X]^2 cancels
+        X = tl.load(X_ptr + hidden_size_offsets, mask=mask, other=0.0).to(tl.float32)
         s += tl.sum(X)
         # X**2
         squared_sum += tl.sum(X * X)
@@ -75,7 +76,7 @@ def _group_norm_forward_kernel(
     variance = (squared_sum / hidden_size) - (m * m)
 
     # 1/std
-    rstd = rsqrt(variance + eps.to(tl.float32))
+    rstd = rsqrt(variance + tl.cast(eps, tl.float32))
 
     # Normalize — flat loop over full hidden_size (not per-channel)
     # This avoids the nested channel × per_channel_hidden loop where

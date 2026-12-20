@@ -8,8 +8,9 @@ from torch.nn.modules.utils import _pair
 from liger_kernel.ops.softmax import _softmax_forward
 from liger_kernel.ops.sparsemax import _sparsemax_backward
 from liger_kernel.ops.sparsemax import _sparsemax_forward
-from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import ensure_contiguous
+
+_MASK_MAX_BLOCK = 64
 
 
 @triton.jit
@@ -63,6 +64,17 @@ def _mask_bwd_kernel(
     tl.store(out_ptr + batch_id * stride_b + offs, out, mask=in_bounds, cache_modifier=".wb")
 
 
+def _mask_tile_settings(L: int):
+    """Tile size for the 2D causal-mask kernels.
+
+    The mask kernels walk the (L, L) score matrix in BLOCK x BLOCK tiles. Sizing BLOCK with
+    calculate_settings(L), a helper meant for 1D rows, makes each tile next_power_of_2(L) ** 2
+    elements: one program per matrix, and past L = 1024 more than Triton's 1M-element limit
+    per tensor, so compilation fails. A fixed small tile works for any L.
+    """
+    return min(_MASK_MAX_BLOCK, triton.next_power_of_2(L)), 4
+
+
 def _mask_inf_forward(scores: torch.Tensor) -> torch.Tensor:
     *batch, L, _ = scores.shape
     N = int(torch.prod(torch.tensor(batch))) if batch else 1
@@ -70,7 +82,7 @@ def _mask_inf_forward(scores: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(scores_f)
 
     sb, sm, sn = scores_f.stride(0), scores_f.stride(1), scores_f.stride(2)
-    BLOCK_SIZE, num_warps = calculate_settings(L)
+    BLOCK_SIZE, num_warps = _mask_tile_settings(L)
     grid = (triton.cdiv(L, BLOCK_SIZE), triton.cdiv(L, BLOCK_SIZE), N)
     _mask_fwd_kernel[grid](scores_f, out, sb, sm, sn, L, mask_val=-1e9, BLOCK=BLOCK_SIZE, num_warps=num_warps)
     return out.view(*batch, L, L)
@@ -83,7 +95,7 @@ def _mask_inf_backward(grad: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(grad_f)
 
     sb, sm, sn = grad_f.stride(0), grad_f.stride(1), grad_f.stride(2)
-    BLOCK_SIZE, num_warps = calculate_settings(L)
+    BLOCK_SIZE, num_warps = _mask_tile_settings(L)
     grid = (triton.cdiv(L, BLOCK_SIZE), triton.cdiv(L, BLOCK_SIZE), N)
     _mask_bwd_kernel[grid](grad_f, out, sb, sm, sn, L, BLOCK=BLOCK_SIZE, num_warps=num_warps)
     return out.view(*batch, L, L)
@@ -96,7 +108,7 @@ def _mask_zero_forward(scores: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(scores_f)
 
     sb, sm, sn = scores_f.stride(0), scores_f.stride(1), scores_f.stride(2)
-    BLOCK_SIZE, num_warps = calculate_settings(L)
+    BLOCK_SIZE, num_warps = _mask_tile_settings(L)
     grid = (triton.cdiv(L, BLOCK_SIZE), triton.cdiv(L, BLOCK_SIZE), N)
     _mask_fwd_kernel[grid](scores_f, out, sb, sm, sn, L, mask_val=0.0, BLOCK=BLOCK_SIZE, num_warps=num_warps)
     return out.view(*batch, L, L)
@@ -109,7 +121,7 @@ def _mask_zero_backward(grad: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(grad_f)
 
     sb, sm, sn = grad_f.stride(0), grad_f.stride(1), grad_f.stride(2)
-    BLOCK_SIZE, num_warps = calculate_settings(L)
+    BLOCK_SIZE, num_warps = _mask_tile_settings(L)
     grid = (triton.cdiv(L, BLOCK_SIZE), triton.cdiv(L, BLOCK_SIZE), N)
     _mask_bwd_kernel[grid](grad_f, out, sb, sm, sn, L, BLOCK=BLOCK_SIZE, num_warps=num_warps)
     return out.view(*batch, L, L)
@@ -139,8 +151,16 @@ class LigerMultiTokenAttentionFunction(torch.autograd.Function):
             ctx.save_for_backward(scores_inf, activation_output, weight, bias)
             ctx.out_flat_sparse_saved = False
 
+        padding = _pair(padding)
+        query_pad = _pair(dilation)[0] * (weight.shape[-2] - 1)
+        # Keep the output size, but align each query window with its last token.
+        ctx.query_padding = (query_pad, 2 * padding[0] - query_pad)
+        conv_input = (
+            F.pad(activation_output, (0, 0, *ctx.query_padding)) if any(ctx.query_padding) else activation_output
+        )
+        padding = (0, padding[1])
         out_conv = F.conv2d(
-            activation_output,
+            conv_input,
             weight,
             bias,
             stride=stride,
@@ -174,12 +194,15 @@ class LigerMultiTokenAttentionFunction(torch.autograd.Function):
 
         grad_conv = _mask_zero_backward(grad_out)
 
-        grad_probs = F.conv_transpose2d(
-            grad_conv, weight, None, stride=stride, padding=padding, dilation=dilation, groups=groups
+        conv_input = (
+            F.pad(activation_output, (0, 0, *ctx.query_padding)) if any(ctx.query_padding) else activation_output
+        )
+        grad_probs = torch.nn.grad.conv2d_input(
+            conv_input.shape, weight, grad_conv, stride=stride, padding=padding, dilation=dilation, groups=groups
         )
 
         grad_weight = torch.nn.grad.conv2d_weight(
-            input=activation_output,
+            input=conv_input,
             weight_size=weight.shape,
             grad_output=grad_conv,
             stride=stride,
@@ -187,6 +210,8 @@ class LigerMultiTokenAttentionFunction(torch.autograd.Function):
             dilation=dilation,
             groups=groups,
         )
+        if any(ctx.query_padding):
+            grad_probs = F.pad(grad_probs, (0, 0, -ctx.query_padding[0], -ctx.query_padding[1]))
         grad_bias = None
         if bias is not None:
             grad_bias = grad_conv.sum(dim=(0, 2, 3))
