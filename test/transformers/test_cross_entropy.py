@@ -483,9 +483,12 @@ def _test_correctness_not_last_layer_with_other_params_once(
 def _test_correctness_with_forward_only(target_ce, B, T, V, reduction, dtype, scalar, atol, rtol):
     torch.manual_seed(0)
     torch_ce = CrossEntropyLoss(reduction=reduction)
+    # torch MPS fp16/bf16 CE reduction can overflow/precision-loss; use an fp32
+    # torch reference on MPS and cast it back for the comparison.
+    ref_dtype = torch.float32 if device == "mps" and dtype in (torch.float16, torch.bfloat16) else dtype
 
     _tensor = torch.randn(B * T, V, device=device, dtype=dtype) * scalar
-    _input = _tensor.detach().clone()
+    _input = _tensor.detach().clone().to(ref_dtype)
     _input2 = _tensor.detach().clone()
 
     target = torch.randint(0, V, (B * T,), device=device, dtype=torch.long)
@@ -493,7 +496,7 @@ def _test_correctness_with_forward_only(target_ce, B, T, V, reduction, dtype, sc
     with torch.no_grad():
         output = torch_ce(_input, target)
         output2 = target_ce(_input2, target)
-        assert torch.allclose(output, output2, atol=atol, rtol=rtol)
+        assert torch.allclose(output.to(dtype), output2, atol=atol, rtol=rtol)
 
     try:
         # Try running backward on liger output
@@ -1425,16 +1428,16 @@ def test_bf16_default_reduction_is_at_least_as_close_as_per_token_rounding(reduc
     logits = (torch.randn(BT, V, device=device) * 4).to(torch.bfloat16)
     target = torch.randint(0, V, (BT,), device=device)
     target[::11] = -100
-    ref = F.cross_entropy(logits.float(), target, reduction=reduction).double()
+    ref = as_float64(F.cross_entropy(logits.float(), target, reduction=reduction))
 
     # Emulates the previous algorithm: the per-token losses (already divided by n_non_ignore for "mean")
     # were stored in bf16 before being summed.
     per_token = F.cross_entropy(logits.float(), target, reduction="none")
     if reduction == "mean":
         per_token = per_token / (target != -100).sum()
-    previous = per_token.to(torch.bfloat16).sum().double()
+    previous = as_float64(per_token.to(torch.bfloat16).sum())
 
-    out = liger_cross_entropy(logits.clone(), target, reduction=reduction).double()
+    out = as_float64(liger_cross_entropy(logits.clone(), target, reduction=reduction))
     # Rounding the exact value once gives the nearest bf16 number, so it cannot lose to rounding every token first;
     # the slack only covers the kernel's approximate exp.
     assert (out - ref).abs() <= (previous - ref).abs() + 1e-5 * ref.abs()

@@ -133,14 +133,14 @@ def test_rope_cutedsl_rejects_odd_head_dimension():
 def test_partial_rope_correctness(backend, dtype, bsz, n_qh, n_kh, sl, hd, rd):
     if backend == "__none__":
         pytest.skip("No rope backends registered")
-    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("bf16 not supported on this GPU")
 
     torch.manual_seed(0)
-    q = torch.randn(bsz, n_qh, sl, hd, device="cuda", dtype=dtype, requires_grad=True)
-    k = torch.randn(bsz, n_kh, sl, hd, device="cuda", dtype=dtype, requires_grad=True)
-    cos = torch.randn(bsz, sl, rd, device="cuda", dtype=dtype)
-    sin = torch.randn(bsz, sl, rd, device="cuda", dtype=dtype)
+    q = torch.randn(bsz, n_qh, sl, hd, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(bsz, n_kh, sl, hd, device=device, dtype=dtype, requires_grad=True)
+    cos = torch.randn(bsz, sl, rd, device=device, dtype=dtype)
+    sin = torch.randn(bsz, sl, rd, device=device, dtype=dtype)
     q_ref = q.detach().clone().requires_grad_()
     k_ref = k.detach().clone().requires_grad_()
 
@@ -180,15 +180,15 @@ def test_rope_explicit_rotary_dim_with_half_width_cos(backend, dtype, bsz, n_qh,
         pytest.skip("No rope backends registered")
     if backend.startswith("ascend") and rd != hd:
         pytest.skip("Ascend rope rotates the whole head")
-    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("bf16 not supported on this GPU")
 
     torch.manual_seed(0)
-    q = torch.randn(bsz, n_qh, sl, hd, device="cuda", dtype=dtype, requires_grad=True)
-    k = torch.randn(bsz, n_kh, sl, hd, device="cuda", dtype=dtype, requires_grad=True)
+    q = torch.randn(bsz, n_qh, sl, hd, device=device, dtype=dtype, requires_grad=True)
+    k = torch.randn(bsz, n_kh, sl, hd, device=device, dtype=dtype, requires_grad=True)
     # cos/sin hold one entry per rotated pair instead of the duplicated cat(freqs, freqs)
-    cos = torch.randn(bsz, sl, rd // 2, device="cuda", dtype=dtype)
-    sin = torch.randn(bsz, sl, rd // 2, device="cuda", dtype=dtype)
+    cos = torch.randn(bsz, sl, rd // 2, device=device, dtype=dtype)
+    sin = torch.randn(bsz, sl, rd // 2, device=device, dtype=dtype)
     q_ref = q.detach().clone().requires_grad_()
     k_ref = k.detach().clone().requires_grad_()
 

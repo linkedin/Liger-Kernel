@@ -261,7 +261,10 @@ def test_drift_without_centering():  # plain REINFORCE does drift
     assert expected_gradient(None, k=0).abs().max() > 1e-3
 
 
-@pytest.mark.skipif(device == "cpu", reason="peak memory is measured on an accelerator")
+@pytest.mark.skipif(
+    not hasattr(getattr(torch, device), "reset_peak_memory_stats"),
+    reason="device does not provide peak memory statistics",
+)
 def test_peak_memory_does_not_scale_with_tokens_times_vocab():
     B, T, H, V, k = 4, 1024, 256, 32768, 16
     lin = torch.nn.Linear(H, V, bias=False, device=device, dtype=torch.bfloat16)
@@ -381,6 +384,7 @@ def _test_fsdp2_cpu_mesh(rank, world_size, shape, ref_grads, file_name):
     torch.distributed.destroy_process_group()
 
 
+@pytest.mark.skipif(device == "mps", reason="c10d all_reduce is not implemented for MPS tensors")
 def test_fsdp2_cpu_mesh():
     """
     FSDP2 data parallelism on a CPU mesh, with the loss computed on the (shared) accelerator inside the wrapped
