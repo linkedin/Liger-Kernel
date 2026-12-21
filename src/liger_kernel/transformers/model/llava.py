@@ -8,6 +8,7 @@ import torch
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerLlavaCausalLMOutputWithPast
+from liger_kernel.transformers.model.output_classes import base_model_output_kwargs
 
 
 def lce_forward(
@@ -151,10 +152,7 @@ def lce_forward(
     return LigerLlavaCausalLMOutputWithPast(
         loss=loss,
         logits=logits,
-        past_key_values=outputs.past_key_values,
-        hidden_states=outputs.hidden_states,
-        attentions=outputs.attentions,
-        image_hidden_states=outputs.image_hidden_states,
+        **base_model_output_kwargs(outputs, LigerLlavaCausalLMOutputWithPast),
         token_accuracy=token_accuracy,
         predicted_tokens=predicted_tokens,
     )

@@ -53,8 +53,8 @@ setup(
         "apache-tvm-ffi",
     ],
     extras_require={
-        "cu12": ["nvidia-nvshmem-cu12==3.6.5"],
-        "cu13": ["nvidia-nvshmem-cu13==3.6.5"],
+        "cu12": ["nvidia-nvshmem-cu12==3.4.5"],
+        "cu13": ["nvidia-nvshmem-cu13==3.4.5"],
     },
     # Self-contained package: its __init__.py is packaged by build_py and the
     # .so are placed beside it by LckBuildExt. The marker extension makes this a

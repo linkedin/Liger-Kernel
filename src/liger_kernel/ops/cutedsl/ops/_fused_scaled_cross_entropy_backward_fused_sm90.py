@@ -1744,7 +1744,9 @@ class _FusedBackwardSM90:
         dw_m_tiles = cute.ceil_div(dwa.shape[0], self.tile_m)
         dw_n_tiles = cute.ceil_div(xt.shape[0], self.tile_n)
         dw_total = dw_m_tiles * dw_n_tiles
-        dw_iters = cute.ceil_div(dw_total, num_ctas)
+        # Plain integer ceil-div: CuTe DSL 4.9 folds gridDim.x into a static
+        # ``cute.ceil_div`` tiler and then fails to legalize ``cute.derefine``.
+        dw_iters = (dw_total + num_ctas - 1) // num_ctas
 
         num_waves = cute.ceil_div(x.shape[0], self.wave_rows)
 

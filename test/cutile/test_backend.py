@@ -43,6 +43,8 @@ def test_liger_kernel_impl_cutile_routes():
     import liger_kernel.ops as ops
     import liger_kernel.ops.cutile.ops as cutile_ops
 
+    from liger_kernel.ops.fused_linear_scaled_cross_entropy import LigerFusedLinearScaledCrossEntropyFunction
+
     failures = []
 
     # Backend-independent exports such as tiled MLP retain their original module.
@@ -50,6 +52,10 @@ def test_liger_kernel_impl_cutile_routes():
     for name in cutile_ops.__all__:
         actual = getattr(ops, name)
         expected = getattr(cutile_ops, name)
+        if name == "LigerFusedLinearScaledCrossEntropyFunction":
+            assert actual is LigerFusedLinearScaledCrossEntropyFunction
+            assert expected.__module__.startswith(CUTILE_PREFIX)
+            continue
         if actual is not expected:
             failures.append(f"liger_kernel.ops.{name} -> {actual!r} (expected {expected!r})")
         if name not in SHARED_TILED_MLP_EXPORTS and not expected.__module__.startswith(CUTILE_PREFIX):

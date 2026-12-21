@@ -3,6 +3,7 @@ import logging
 
 from functools import partial
 from types import MethodType
+from types import ModuleType
 from typing import Callable
 from typing import Optional
 
@@ -2832,7 +2833,12 @@ def apply_liger_kernel_to_internvl(
     from liger_kernel.transformers.rms_norm import LigerRMSNorm
 
     if layer_norm and model is None:
-        modeling_internvl.nn.LayerNorm = LigerLayerNorm
+        # InternVL imports torch.nn as nn. Replace its local binding, not torch.nn.LayerNorm,
+        # which is also the base class of other models' norms (e.g. NemotronLayerNorm1P).
+        internvl_nn = ModuleType(torch_nn.__name__)
+        internvl_nn.__dict__.update(vars(torch_nn), LayerNorm=LigerLayerNorm)
+        modeling_internvl.nn = internvl_nn
+        modeling_internvl.NORM2FN["layer_norm"] = LigerLayerNorm
 
     if cross_entropy:
         logger.info("Apply liger cross entropy")

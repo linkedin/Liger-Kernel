@@ -172,7 +172,6 @@ struct RemoteReduceView {
 	int size;
 	int previous_world;
 	int next_world;
-	int qp_handle;
 	int team_handle;
 
 	bool enabled() const {

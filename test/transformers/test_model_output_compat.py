@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from transformers import PretrainedConfig
+from transformers.cache_utils import DynamicCache
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
@@ -113,6 +114,43 @@ def test_multimodal_forward_handles_removed_rope_output(
     else:
         assert isinstance(output, tuple)
         torch.testing.assert_close(output[0], expected_logits)
+
+
+@pytest.mark.parametrize("model_name, prefix", [("internvl", "InternVL"), ("llava", "Llava")])
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize("return_dict", [False, True])
+def test_vlm_forward_preserves_native_outputs(model_name, prefix, multimodal, return_dict):
+    modeling = importlib.import_module(f"transformers.models.{model_name}.modeling_{model_name}")
+    forward = importlib.import_module(f"liger_kernel.transformers.model.{model_name}").lce_forward
+    base_output = getattr(modeling, f"{prefix}ModelOutputWithPast")
+    field_names = {field.name for field in fields(base_output)}
+    hidden = torch.randn(1, 2, 4)
+    cache_field = "cache" if "cache" in field_names else "past_key_values"
+    image_field = "image_outputs" if "image_outputs" in field_names else "image_hidden_states"
+    image = BaseModelOutputWithPooling(pooler_output=hidden) if image_field == "image_outputs" else hidden
+    outputs = base_output(
+        last_hidden_state=hidden,
+        hidden_states=(hidden,),
+        **{cache_field: DynamicCache(), image_field: image if multimodal else None},
+    )
+    model = SimpleNamespace(
+        config=PretrainedConfig(vision_feature_layer=-1, vision_feature_select_strategy="default"),
+        model=Mock(return_value=outputs),
+        lm_head=torch.nn.Linear(4, 8, bias=False),
+        training=False,
+    )
+
+    result = forward(model, input_ids=torch.tensor([[0, 1]]), return_dict=return_dict)
+
+    torch.testing.assert_close(result[0], model.lm_head(hidden))
+    if return_dict:
+        assert isinstance(result, getattr(modeling, f"{prefix}CausalLMOutputWithPast"))
+        assert getattr(result, cache_field) is getattr(outputs, cache_field)
+        assert getattr(result, image_field) is (image if multimodal else None)
+        assert result.hidden_states is outputs.hidden_states
+        assert "last_hidden_state" not in result
+    else:
+        assert isinstance(result, tuple)
 
 
 @pytest.mark.parametrize("multimodal", [False, True])

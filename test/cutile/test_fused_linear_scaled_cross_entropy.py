@@ -54,7 +54,7 @@ def test_cutile_matches_verl_fallback_forward_and_combined_backward(shape, dtype
     target = torch.randint(vocab_size, (token_count,), device="cuda", dtype=torch.int64)
     target[::11] = -100
     grad_nll = torch.randn(token_count, device="cuda", dtype=torch.float32)
-    grad_entropy = torch.randn(token_count, device="cuda", dtype=dtype)
+    grad_entropy = torch.randn(token_count, device="cuda", dtype=torch.float32)
 
     actual_input = (torch.randn(token_count, hidden_size, device="cuda", dtype=dtype) * 0.25).requires_grad_(True)
     actual_weight = (
@@ -88,7 +88,8 @@ def test_cutile_matches_verl_fallback_forward_and_combined_backward(shape, dtype
     torch.autograd.backward((expected_nll, expected_entropy), (grad_nll, grad_entropy))
 
     torch.testing.assert_close(actual_nll, expected_nll, atol=atol, rtol=rtol)
-    torch.testing.assert_close(actual_entropy, expected_entropy, atol=atol, rtol=rtol)
+    assert actual_entropy.dtype == torch.float32
+    torch.testing.assert_close(actual_entropy, expected_entropy, atol=2e-4, rtol=2e-4)
     torch.testing.assert_close(actual_input.grad, expected_input.grad, atol=atol, rtol=rtol)
     torch.testing.assert_close(actual_weight.grad, expected_weight.grad, atol=atol, rtol=rtol)
 
