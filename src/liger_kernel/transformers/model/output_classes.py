@@ -111,6 +111,19 @@ except ImportError:
     _Qwen3_5MoeCausalLMOutputWithPast = None
 
 
+try:
+    from transformers.modeling_outputs import MultimodalCausalLMOutputWithPast as _MultimodalCausalLMOutputWithPast
+except ImportError:
+    _MultimodalCausalLMOutputWithPast = None
+
+try:
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        Qwen4MoeCausalLMOutputWithPast as _Qwen4MoeCausalLMOutputWithPast,
+    )
+except ImportError:
+    _Qwen4MoeCausalLMOutputWithPast = None
+
+
 def base_model_output_kwargs(outputs, lm_output_type):
     """Forward populated LM output fields without reading deprecated ModelOutput properties."""
     return {field.name: outputs[field.name] for field in fields(lm_output_type) if field.name in outputs}
@@ -235,5 +248,21 @@ if _Qwen3_5MoeCausalLMOutputWithPast is not None:
     @dataclass
     class LigerQwen3_5MoeCausalLMOutputWithPast(_Qwen3_5MoeCausalLMOutputWithPast):
         rope_deltas: Optional[torch.LongTensor] = None
+        token_accuracy: Optional[torch.FloatTensor] = None
+        predicted_tokens: Optional[torch.LongTensor] = None
+
+
+if _MultimodalCausalLMOutputWithPast is not None:
+
+    @dataclass
+    class LigerMultimodalCausalLMOutputWithPast(_MultimodalCausalLMOutputWithPast):
+        token_accuracy: Optional[torch.FloatTensor] = None
+        predicted_tokens: Optional[torch.LongTensor] = None
+
+
+if _Qwen4MoeCausalLMOutputWithPast is not None:
+
+    @dataclass
+    class LigerQwen4MoeCausalLMOutputWithPast(_Qwen4MoeCausalLMOutputWithPast):
         token_accuracy: Optional[torch.FloatTensor] = None
         predicted_tokens: Optional[torch.LongTensor] = None
