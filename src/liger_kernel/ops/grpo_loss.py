@@ -60,8 +60,10 @@ def _selective_log_softmax_kernel(
         cols = start + tl.arange(0, BLOCK_N)
         logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
         new_m_i = tl.maximum(m_i, tl.max(logits))
-        alpha = tl.exp(m_i - new_m_i)
-        l_others = l_others * alpha + tl.sum(tl.where(cols != ids, tl.exp(logits - new_m_i), 0.0))
+        # Use 0 as the rescale reference until the first finite max is seen.
+        ref_m_i = tl.where(new_m_i == float("-inf"), 0.0, new_m_i)
+        alpha = tl.exp(m_i - ref_m_i)
+        l_others = l_others * alpha + tl.sum(tl.where(cols != ids, tl.exp(logits - ref_m_i), 0.0))
         m_i = new_m_i
 
     x = tl.load(LOGITS + ids).to(tl.float32) / TEMPERATURE
@@ -153,8 +155,10 @@ def _grpo_loss_fwd_kernel(
         cols = start + tl.arange(0, BLOCK_N)
         logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
         new_m_i = tl.maximum(m_i, tl.max(logits))
-        alpha = tl.exp(m_i - new_m_i)
-        l_others = l_others * alpha + tl.sum(tl.where(cols != idx, tl.exp(logits - new_m_i), 0.0))
+        # Use 0 as the rescale reference until the first finite max is seen.
+        ref_m_i = tl.where(new_m_i == float("-inf"), 0.0, new_m_i)
+        alpha = tl.exp(m_i - ref_m_i)
+        l_others = l_others * alpha + tl.sum(tl.where(cols != idx, tl.exp(logits - ref_m_i), 0.0))
         m_i = new_m_i
 
     x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
