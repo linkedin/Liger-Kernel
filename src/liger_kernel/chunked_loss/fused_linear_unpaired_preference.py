@@ -278,7 +278,7 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
 
         per_token_logps_chunk = log_probs_chunk.gather(-1, label_chunk.unsqueeze(-1)).squeeze(-1)
         if average_log_prob:
-            log_probs = (per_token_logps_chunk * loss_mask_chunk).sum(-1) / loss_mask_chunk.sum(-1)
+            log_probs = (per_token_logps_chunk * loss_mask_chunk).sum(-1) / loss_mask_chunk.sum(-1).clamp(min=1)
         else:
             log_probs = (per_token_logps_chunk * loss_mask_chunk).sum(-1)
 
