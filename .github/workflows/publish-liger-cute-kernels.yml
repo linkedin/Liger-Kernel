@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  NVSHMEM_VERSION: 3.6.5
+  NVSHMEM_VERSION: 3.4.5
   TVM_FFI_VERSION: 0.1.14
 
 jobs:
@@ -252,7 +252,7 @@ jobs:
             if len(matches) != 1:
                 raise SystemExit(f"expected one NVSHMEM requirement for {extra}: {nvshmem}")
             requirement = matches[0]
-            if str(requirement.specifier) != "==3.6.5" or requirement.marker is None:
+            if str(requirement.specifier) != f"=={os.environ['NVSHMEM_VERSION']}" or requirement.marker is None:
                 raise SystemExit(f"NVSHMEM must be pinned and optional: {requirement}")
             for selected in ("", "cu12", "cu13"):
                 if requirement.marker.evaluate({"extra": selected}) != (selected == extra):

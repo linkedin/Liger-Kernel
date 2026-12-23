@@ -171,8 +171,9 @@ $ pip install "liger-kernel[lck]" "liger-cute-kernels[cu12]"
 ```
 
 The native LCK release wheel build remains on **CUDA 12.9** (CUDA Toolkit 12.9.1).
-The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.6.5`; `cu13`
-installs `nvidia-nvshmem-cu13==3.6.5` for CUDA 13 source builds. Plain
+The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.4.5`; `cu13`
+installs `nvidia-nvshmem-cu13==3.4.5` for CUDA 13 source builds, matching
+the NVSHMEM version required by PyTorch 2.13/2.14 CUDA 13 packages. Plain
 `liger-cute-kernels` does not install NVSHMEM. Select only one extra, matching
 the native wheel's build toolkit: extras select dependencies, not a different
 compiled wheel. CUDA 13 source builds currently work for Hopper, but the
