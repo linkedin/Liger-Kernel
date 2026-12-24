@@ -1,16 +1,36 @@
 from __future__ import annotations
 
 import importlib.util
+import runpy
+import shutil
+import subprocess
+import sys
 
 from pathlib import Path
 
 import pytest
+import setuptools
 
 _MODULE_PATH = Path(__file__).resolve().parents[1] / "cute_build.py"
 _SPEC = importlib.util.spec_from_file_location("lck_cute_build", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 cute_build = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(cute_build)
+
+
+def test_wheel_offers_optional_cuda_nvshmem_dependencies(monkeypatch):
+    metadata = {}
+    monkeypatch.setattr(setuptools, "setup", lambda **kwargs: metadata.update(kwargs))
+    monkeypatch.syspath_prepend(str(_MODULE_PATH.parent))
+
+    runpy.run_path(str(_MODULE_PATH.parent / "setup.py"), run_name="__main__")
+
+    nvshmem = [requirement for requirement in metadata["install_requires"] if requirement.startswith("nvidia-nvshmem-")]
+    assert nvshmem == []
+    assert metadata["extras_require"] == {
+        "cu12": ["nvidia-nvshmem-cu12==3.4.5"],
+        "cu13": ["nvidia-nvshmem-cu13==3.4.5"],
+    }
 
 
 def test_prepare_nvshmem_home_adapts_versioned_pypi_layout(tmp_path, monkeypatch):
@@ -128,6 +148,85 @@ def test_cmake_args_disable_sm90_nonrdc_moe(monkeypatch):
     monkeypatch.delenv(cute_build.SM90_NONRDC_MOE_BUILD_ENV, raising=False)
 
     assert "-DLIGER_CUTE_ENABLE_SM90_NONRDC_MOE=OFF" in cute_build._cmake_base_args()
+
+
+@pytest.mark.parametrize("cuda_includes", ["/cuda/include", "/cuda/include;/cuda/include/cccl"])
+def test_nonrdc_cuda_include_list(tmp_path, cuda_includes):
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("cmake is required to exercise CUDA include-list expansion")
+    source = (_MODULE_PATH.parent / "csrc/core/CMakeLists.txt").read_text()
+    start = source.index("    set(_nonrdc_moe_include_args")
+    end = source.index("    endforeach()", start) + len("    endforeach()")
+    script = tmp_path / "includes.cmake"
+    output = tmp_path / "includes.txt"
+    script.write_text(
+        f'set(CUDAToolkit_INCLUDE_DIRS "{cuda_includes}")\n'
+        'set(CUTLASS_INCLUDE_DIRS "/cutlass/include;/cutlass/tools/util/include")\n'
+        + source[start:end]
+        + f'\nfile(WRITE "{output.as_posix()}" "${{_nonrdc_moe_include_args}}")\n'
+    )
+
+    subprocess.run([cmake, "-P", str(script)], check=True, capture_output=True, text=True)
+
+    arguments = output.read_text().split(";")
+    assert all(argument.startswith("-I") for argument in arguments)
+    for directory in cuda_includes.split(";"):
+        assert f"-I{directory}" in arguments
+    assert "-I/cutlass/include" in arguments
+    assert "-I/cutlass/tools/util/include" in arguments
+
+
+def test_nonrdc_nvshmem_module_compiles_and_exports_state(tmp_path):
+    nvcc = shutil.which("nvcc")
+    ptxas = shutil.which("ptxas")
+    if nvcc is None or ptxas is None:
+        pytest.skip("CUDA compiler tools are required for the non-RDC module probe")
+    home = next(
+        (path for path in cute_build._nvshmem_home_candidates() if (path / "include" / "nvshmem.h").is_file()),
+        None,
+    )
+    if home is None:
+        pytest.skip("NVSHMEM headers are required for the non-RDC module probe")
+    source = tmp_path / "module.cu"
+    source.write_text(
+        'extern "C" __global__ void probe(unsigned long long* output) {\n'
+        "    *output = reinterpret_cast<unsigned long long>(&nvshmemi_device_state_d);\n"
+        "}\n"
+    )
+    ptx = tmp_path / "module.ptx"
+    visible_ptx = tmp_path / "module.visible.ptx"
+    header = _MODULE_PATH.parent / "csrc/core/src/moe/nonrdc_nvshmem_module_sm90.cuh"
+
+    subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "--ptx",
+            "-arch=sm_90a",
+            f"-I{home / 'include'}",
+            "-DLIGER_CUTE_SM90_NONRDC_BUILD_FINGERPRINT=1ULL",
+            "-include",
+            str(header),
+            str(source),
+            "-o",
+            str(ptx),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(_MODULE_PATH.parent / "cmake/export_nonrdc_nvshmem_ptx.py"),
+            str(ptx),
+            str(visible_ptx),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [ptxas, "--warning-as-error", "-arch=sm_90a", str(visible_ptx), "-o", str(tmp_path / "module.cubin")],
+        check=True,
+    )
 
 
 def test_stage_optional_nonrdc_cubin(tmp_path):

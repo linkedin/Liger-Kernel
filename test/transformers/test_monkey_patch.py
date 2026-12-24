@@ -16,7 +16,6 @@ from transformers import AutoModelForCausalLM
 from transformers import PretrainedConfig
 from transformers import PreTrainedModel
 
-from liger_kernel.transformers import LigerBlockSparseTop2MLP
 from liger_kernel.transformers import LigerExperts
 from liger_kernel.transformers import LigerGEGLUMLP
 from liger_kernel.transformers import LigerPhi3SwiGLUMLP
@@ -44,16 +43,14 @@ from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
 
-# We only support transformers >= 4.52.0
+# We only support transformers >= 5.0.0
 transformer_version = version.parse(transformers.__version__)
-MIN_SUPPORTED_TRANSFORMERS_VERSION = version.parse("4.52.0")
+MIN_SUPPORTED_TRANSFORMERS_VERSION = version.parse("5.0.0")
 if transformer_version < MIN_SUPPORTED_TRANSFORMERS_VERSION:
     pytest.skip(
         f"tests require transformers >= {MIN_SUPPORTED_TRANSFORMERS_VERSION}, got {transformers.__version__}",
         allow_module_level=True,
     )
-
-IS_TRANSFORMERS_V5_OR_LATER = transformer_version >= version.parse("5.0.0")
 
 
 def test_instance_norm_patches_initialize_dispatch_attributes():
@@ -235,6 +232,24 @@ def is_gemma4_available():
 def is_paligemma_available():
     try:
         import transformers.models.paligemma  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def is_deepseek_v2_available():
+    try:
+        import transformers.models.deepseek_v2  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def is_deepseek_v3_available():
+    try:
+        import transformers.models.deepseek_v3  # noqa: F401
 
         return True
     except ImportError:
@@ -1006,7 +1021,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_vl_moe_for_conditional_generat
                 if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
                     assert inspect.getsource(self_attn.k_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
             experts = getattr(decoder_layer.mlp, "experts", None)
-            if experts is not None and IS_TRANSFORMERS_V5_OR_LATER:
+            if experts is not None:
                 assert inspect.getsource(experts.forward) != inspect.getsource(LigerExperts.forward)
 
         # Test applying kernels to the model instance
@@ -1029,7 +1044,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_vl_moe_for_conditional_generat
                 if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
                     assert inspect.getsource(self_attn.k_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
             experts = getattr(decoder_layer.mlp, "experts", None)
-            if experts is not None and IS_TRANSFORMERS_V5_OR_LATER:
+            if experts is not None:
                 assert inspect.getsource(experts.forward) == inspect.getsource(LigerExperts.forward)
 
         try:
@@ -1115,7 +1130,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_vl_moe():
                 if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
                     assert inspect.getsource(self_attn.k_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
             experts = getattr(decoder_layer.mlp, "experts", None)
-            if experts is not None and IS_TRANSFORMERS_V5_OR_LATER:
+            if experts is not None:
                 assert inspect.getsource(experts.forward) != inspect.getsource(LigerExperts.forward)
 
         # Test applying kernels to the model instance
@@ -1138,7 +1153,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_vl_moe():
                 if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
                     assert inspect.getsource(self_attn.k_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
             experts = getattr(decoder_layer.mlp, "experts", None)
-            if experts is not None and IS_TRANSFORMERS_V5_OR_LATER:
+            if experts is not None:
                 assert inspect.getsource(experts.forward) == inspect.getsource(LigerExperts.forward)
 
         try:
@@ -1197,7 +1212,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_vl_moe_text():
                 if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
                     assert inspect.getsource(self_attn.k_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
             experts = getattr(decoder_layer.mlp, "experts", None)
-            if experts is not None and IS_TRANSFORMERS_V5_OR_LATER:
+            if experts is not None:
                 assert inspect.getsource(experts.forward) != inspect.getsource(LigerExperts.forward)
 
         # Test applying kernels to the model instance
@@ -1218,7 +1233,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_vl_moe_text():
                 if hasattr(self_attn, "k_norm") and self_attn.k_norm is not None:
                     assert inspect.getsource(self_attn.k_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
             experts = getattr(decoder_layer.mlp, "experts", None)
-            if experts is not None and IS_TRANSFORMERS_V5_OR_LATER:
+            if experts is not None:
                 assert inspect.getsource(experts.forward) == inspect.getsource(LigerExperts.forward)
 
         try:
@@ -1256,6 +1271,36 @@ def test_qwen3_vl_moe_rope_hooks_applied():
         setattr(modeling_mod, "apply_rotary_pos_emb_vision", object())
 
         _apply_liger_kernel("qwen3_vl_moe")
+
+        assert modeling_mod.apply_rotary_pos_emb is liger_rotary_pos_emb
+        assert modeling_mod.apply_rotary_pos_emb_vision is liger_rotary_pos_emb_vision
+
+
+@pytest.mark.skipif(not is_qwen3_5_available(), reason="qwen3_5 module not available")
+def test_qwen3_5_rope_hooks_applied():
+    with patch("transformers.models.qwen3_5.modeling_qwen3_5") as modeling_mod:
+        from liger_kernel.transformers.monkey_patch import liger_rotary_pos_emb
+        from liger_kernel.transformers.monkey_patch import liger_rotary_pos_emb_vision
+
+        setattr(modeling_mod, "apply_rotary_pos_emb", object())
+        setattr(modeling_mod, "apply_rotary_pos_emb_vision", object())
+
+        _apply_liger_kernel("qwen3_5")
+
+        assert modeling_mod.apply_rotary_pos_emb is liger_rotary_pos_emb
+        assert modeling_mod.apply_rotary_pos_emb_vision is liger_rotary_pos_emb_vision
+
+
+@pytest.mark.skipif(not is_qwen3_5_moe_available(), reason="qwen3_5_moe module not available")
+def test_qwen3_5_moe_rope_hooks_applied():
+    with patch("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe") as modeling_mod:
+        from liger_kernel.transformers.monkey_patch import liger_rotary_pos_emb
+        from liger_kernel.transformers.monkey_patch import liger_rotary_pos_emb_vision
+
+        setattr(modeling_mod, "apply_rotary_pos_emb", object())
+        setattr(modeling_mod, "apply_rotary_pos_emb_vision", object())
+
+        _apply_liger_kernel("qwen3_5_moe")
 
         assert modeling_mod.apply_rotary_pos_emb is liger_rotary_pos_emb
         assert modeling_mod.apply_rotary_pos_emb_vision is liger_rotary_pos_emb_vision
@@ -1488,6 +1533,52 @@ def test_apply_liger_kernel_to_instance_for_pixtral_vision_model():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
+@pytest.mark.skipif(not is_mllama_available(), reason="mllama module not available")
+def test_apply_liger_kernel_to_instance_for_mllama_respects_layer_norm_false():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.mllama.modeling_mllama"):
+        from transformers.models.mllama.modeling_mllama import MllamaForConditionalGeneration
+
+        # Instantiate a dummy model
+        config = transformers.models.mllama.configuration_mllama.MllamaConfig(
+            dtype=torch.bfloat16,
+            text_config=transformers.models.mllama.configuration_mllama.MllamaTextConfig(
+                rms_norm_eps=1e-5,
+                hidden_size=32,
+                intermediate_size=64,
+                hidden_act="silu",
+                num_hidden_layers=2,
+                **get_mllama_rope_config(),  # Version-aware rope configuration
+            ),
+            vision_config=transformers.models.mllama.configuration_mllama.MllamaVisionConfig(
+                rms_norm_eps=1e-5,
+                hidden_size=32,
+                intermediate_size=64,
+                hidden_act="gelu",
+                num_hidden_layers=2,
+                vision_output_dim=64,
+            ),
+        )
+        dummy_model_instance = MllamaForConditionalGeneration._from_config(config)
+        vision_model = dummy_model_instance.model.vision_model
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance, layer_norm=False)
+
+        # layer_norm=False has to cover the whole vision tower, not just the encoder layers
+        assert inspect.getsource(vision_model.layernorm_pre.forward) != inspect.getsource(LigerLayerNorm.forward)
+        assert inspect.getsource(vision_model.layernorm_post.forward) != inspect.getsource(LigerLayerNorm.forward)
+        for layer in vision_model.transformer.layers:
+            assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerLayerNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(
+                LigerLayerNorm.forward
+            )
+        for layer in vision_model.global_transformer.layers:
+            assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerLayerNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(
+                LigerLayerNorm.forward
+            )
+
+
 @pytest.mark.skipif(not is_llama4_available(), reason="llama4 module not available")
 def test_apply_liger_kernel_to_instance_for_llama4_for_causal_lm():
     # Ensure any monkey patching is cleaned up for subsequent tests
@@ -1537,6 +1628,41 @@ def test_apply_liger_kernel_to_instance_for_llama4_for_causal_lm():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_llama4_available(), reason="llama4 module not available")
+def test_apply_liger_kernel_to_llama4_class_patch_with_dense_layers(monkeypatch):
+    # Llama4 checkpoints that interleave dense and MoE layers (e.g. Maverick, interleave_moe_layer_step=2)
+    # build their dense feed-forward as ``Llama4TextMLP(config, intermediate_size=config.intermediate_size_mlp)``.
+    # The class-level patch (used before model init, e.g. by AutoLigerKernelForCausalLM) must keep that working.
+    from transformers.models.llama4 import modeling_llama4
+    from transformers.models.llama4.modeling_llama4 import Llama4ForCausalLM
+
+    # Restore the module-level symbols swapped by the class-level patch once the test is done
+    monkeypatch.setattr(modeling_llama4, "Llama4TextMLP", modeling_llama4.Llama4TextMLP)
+
+    monkey_patch.apply_liger_kernel_to_llama4(
+        rope=False, rms_norm=False, swiglu=True, fused_linear_cross_entropy=False, layer_norm=False
+    )
+
+    config = transformers.models.llama4.configuration_llama4.Llama4TextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        intermediate_size_mlp=128,
+        hidden_act="silu",
+        num_hidden_layers=2,
+        moe_layers=[1],
+    )
+    model = Llama4ForCausalLM._from_config(config)
+
+    dense_mlp = model.model.layers[0].feed_forward
+    assert isinstance(dense_mlp, LigerSwiGLUMLP)
+    assert dense_mlp.gate_proj.out_features == config.intermediate_size_mlp
+    assert dense_mlp.down_proj.in_features == config.intermediate_size_mlp
+
+    shared_expert = model.model.layers[1].feed_forward.shared_expert
+    assert isinstance(shared_expert, LigerSwiGLUMLP)
+    assert shared_expert.gate_proj.out_features == config.intermediate_size
 
 
 @pytest.mark.skipif(not is_llama4_available(), reason="llama4 module not available")
@@ -1631,6 +1757,49 @@ def test_apply_liger_kernel_to_instance_for_llama4_for_conditional_generation():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_llama4_available(), reason="llama4 module not available")
+def test_apply_liger_kernel_to_instance_for_llama4_respects_layer_norm_false():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.llama4.modeling_llama4"):
+        from transformers.models.llama4.modeling_llama4 import Llama4ForConditionalGeneration
+
+        # Instantiate a dummy model
+        config = transformers.models.llama4.configuration_llama4.Llama4Config(
+            dtype=torch.bfloat16,
+            text_config=transformers.models.llama4.configuration_llama4.Llama4TextConfig(
+                dtype=torch.bfloat16,
+                rms_norm_eps=1e-5,
+                hidden_size=32,
+                intermediate_size=64,
+                hidden_act="silu",
+                num_hidden_layers=2,
+                moe_layers=[1],
+            ),
+            vision_config=transformers.models.llama4.configuration_llama4.Llama4VisionConfig(
+                rms_norm_eps=1e-5,
+                hidden_size=32,
+                intermediate_size=64,
+                hidden_act="gelu",
+                num_hidden_layers=2,
+                vision_output_dim=64,
+            ),
+            pad_token_id=None,
+        )
+        dummy_model_instance = Llama4ForConditionalGeneration._from_config(config)
+        vision_model = dummy_model_instance.vision_model
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance, layer_norm=False)
+
+        # layer_norm=False has to cover the whole vision tower, not just the encoder layers
+        assert inspect.getsource(vision_model.layernorm_pre.forward) != inspect.getsource(LigerLayerNorm.forward)
+        assert inspect.getsource(vision_model.layernorm_post.forward) != inspect.getsource(LigerLayerNorm.forward)
+        for layer in vision_model.model.layers:
+            assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerLayerNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(
+                LigerLayerNorm.forward
+            )
 
 
 def test_apply_liger_kernel_to_instance_for_mistral():
@@ -1735,11 +1904,7 @@ def test_apply_liger_kernel_to_instance_for_mixtral():
         assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(mixtral_lce_forward)
         assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
         for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.block_sparse_moe.experts:
-                    assert inspect.getsource(expert.forward) != inspect.getsource(LigerBlockSparseTop2MLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
@@ -1750,13 +1915,156 @@ def test_apply_liger_kernel_to_instance_for_mixtral():
         assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(mixtral_lce_forward)
         assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
         for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.block_sparse_moe.experts:
-                    assert inspect.getsource(expert.forward) == inspect.getsource(LigerBlockSparseTop2MLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+
+        try:
+            print(dummy_model_instance)
+        except Exception as e:
+            pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_deepseek_v2_available(), reason="deepseek_v2 module not available")
+def test_apply_liger_kernel_to_instance_for_deepseek_v2():
+    with patch("transformers.models.deepseek_v2.modeling_deepseek_v2"):
+        from liger_kernel.transformers.model.deepseek_v2 import lce_forward as deepseek_v2_lce_forward
+
+        config = transformers.models.deepseek_v2.configuration_deepseek_v2.DeepseekV2Config(
+            vocab_size=1024,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            q_lora_rank=8,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            v_head_dim=8,
+            qk_nope_head_dim=8,
+            n_group=2,
+            topk_group=1,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+            first_k_dense_replace=1,
+            norm_topk_prob=True,
+            routed_scaling_factor=1.0,
+            max_position_embeddings=128,
+            hidden_act="silu",
+            rms_norm_eps=1e-5,
+        )
+        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+
+        # Check that model instance variables are not yet patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(deepseek_v2_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+        for layer in dummy_model_instance.model.layers:
+            if hasattr(layer.mlp, "experts"):
+                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
+                assert inspect.getsource(layer.mlp.shared_experts.forward) != inspect.getsource(
+                    LigerQwen3MoeSwiGLUMLP.forward
+                )
+            else:
+                assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.kv_a_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.q_a_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+
+        # Test applying kernels to the model instance
+        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+
+        # Check that the model's instance variables were correctly patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(deepseek_v2_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in dummy_model_instance.model.layers:
+            if hasattr(layer.mlp, "experts"):
+                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
+                assert inspect.getsource(layer.mlp.shared_experts.forward) == inspect.getsource(
+                    LigerQwen3MoeSwiGLUMLP.forward
+                )
+            else:
+                assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.kv_a_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.q_a_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+
+        try:
+            print(dummy_model_instance)
+        except Exception as e:
+            pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_deepseek_v3_available(), reason="deepseek_v3 module not available")
+def test_apply_liger_kernel_to_instance_for_deepseek_v3():
+    with patch("transformers.models.deepseek_v3.modeling_deepseek_v3"):
+        from liger_kernel.transformers.model.deepseek_v3 import lce_forward as deepseek_v3_lce_forward
+
+        config = transformers.models.deepseek_v3.configuration_deepseek_v3.DeepseekV3Config(
+            vocab_size=1024,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            q_lora_rank=8,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            v_head_dim=8,
+            qk_nope_head_dim=8,
+            n_group=2,
+            topk_group=1,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+            first_k_dense_replace=1,
+            norm_topk_prob=True,
+            routed_scaling_factor=1.0,
+            max_position_embeddings=128,
+            rope_interleave=True,
+            hidden_act="silu",
+            rms_norm_eps=1e-5,
+        )
+        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+
+        # Check that model instance variables are not yet patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(deepseek_v3_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+        for layer in dummy_model_instance.model.layers:
+            if hasattr(layer.mlp, "experts"):
+                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
+                assert inspect.getsource(layer.mlp.shared_experts.forward) != inspect.getsource(
+                    LigerQwen3MoeSwiGLUMLP.forward
+                )
+            else:
+                assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.kv_a_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.q_a_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+
+        # Test applying kernels to the model instance
+        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+
+        # Check that the model's instance variables were correctly patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(deepseek_v3_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in dummy_model_instance.model.layers:
+            if hasattr(layer.mlp, "experts"):
+                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
+                assert inspect.getsource(layer.mlp.shared_experts.forward) == inspect.getsource(
+                    LigerQwen3MoeSwiGLUMLP.forward
+                )
+            else:
+                assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.kv_a_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.q_a_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
         try:
             print(dummy_model_instance)
@@ -1965,6 +2273,45 @@ def test_apply_liger_kernel_to_instance_for_paligemma():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
+@pytest.mark.skipif(not is_paligemma_available(), reason="paligemma module not available")
+def test_apply_liger_kernel_to_instance_for_paligemma_respects_layer_norm_false():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.paligemma.modeling_paligemma"):
+        from transformers.models.paligemma.modeling_paligemma import PaliGemmaForConditionalGeneration
+
+        # Instantiate a dummy model
+        config = transformers.models.paligemma.configuration_paligemma.PaliGemmaConfig(
+            dtype=torch.bfloat16,
+            text_config={
+                "num_hidden_layers": 2,
+                "rms_norm_eps": 1e-5,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "hidden_act": "silu",
+            },
+            vision_config={
+                "num_hidden_layers": 2,
+                "layer_norm_eps": 1e-5,
+                "hidden_size": 48,
+                "intermediate_size": 64,
+            },
+        )
+        dummy_model_instance = PaliGemmaForConditionalGeneration(config)
+        siglip_vision_model = getattr(
+            dummy_model_instance.model.vision_tower, "vision_model", dummy_model_instance.model.vision_tower
+        )
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance, layer_norm=False)
+
+        # layer_norm=False has to cover the whole vision tower, not just the encoder layers
+        assert inspect.getsource(siglip_vision_model.post_layernorm.forward) != inspect.getsource(
+            LigerLayerNorm.forward
+        )
+        for layer in siglip_vision_model.encoder.layers:
+            assert inspect.getsource(layer.layer_norm1.forward) != inspect.getsource(LigerLayerNorm.forward)
+            assert inspect.getsource(layer.layer_norm2.forward) != inspect.getsource(LigerLayerNorm.forward)
+
+
 @pytest.mark.skipif(not is_gemma3_available(), reason="gemma3 module not available")
 def test_apply_liger_kernel_to_instance_for_gemma3_text():
     # Ensure any monkey patching is cleaned up for subsequent tests
@@ -2116,6 +2463,45 @@ def test_apply_liger_kernel_to_instance_for_gemma3_conditional_generation():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_gemma3_available(), reason="gemma3 module not available")
+def test_apply_liger_kernel_to_instance_for_gemma3_respects_layer_norm_false():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.gemma3.modeling_gemma3"):
+        from transformers.models.gemma3.modeling_gemma3 import Gemma3ForConditionalGeneration
+
+        # Instantiate a dummy model
+        text_config = transformers.models.gemma3.configuration_gemma3.Gemma3TextConfig(
+            dtype=torch.bfloat16,
+            rms_norm_eps=1e-5,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+        )
+        vision_config = transformers.models.siglip.configuration_siglip.SiglipVisionConfig(
+            layer_norm_eps=1e-5,
+            hidden_size=48,
+            intermediate_size=64,
+        )
+        config = transformers.models.gemma3.configuration_gemma3.Gemma3Config(
+            text_config=text_config, vision_config=vision_config
+        )
+
+        dummy_model_instance = Gemma3ForConditionalGeneration._from_config(config)
+        siglip_vision_model = getattr(
+            dummy_model_instance.model.vision_tower, "vision_model", dummy_model_instance.model.vision_tower
+        )
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance, layer_norm=False)
+
+        # layer_norm=False has to cover the whole vision tower, not just the encoder layers
+        assert inspect.getsource(siglip_vision_model.post_layernorm.forward) != inspect.getsource(
+            LigerLayerNorm.forward
+        )
+        for layer in siglip_vision_model.encoder.layers:
+            assert inspect.getsource(layer.layer_norm1.forward) != inspect.getsource(LigerLayerNorm.forward)
+            assert inspect.getsource(layer.layer_norm2.forward) != inspect.getsource(LigerLayerNorm.forward)
 
 
 @pytest.mark.skipif(not is_gemma4_available(), reason="gemma4 module not available")
@@ -2310,10 +2696,49 @@ def test_apply_liger_kernel_to_instance_for_qwen2():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
+def _check_qwen_qk_norm_patch(model, text_model, gemma=False, **kwargs):
+    qk_norms = [
+        norm
+        for layer in text_model.layers
+        if hasattr(layer, "self_attn")
+        for norm in (layer.self_attn.q_norm, layer.self_attn.k_norm)
+    ]
+    assert qk_norms, "The test must include full attention Q/K norms"
+    linear_norms = [layer.linear_attn.norm for layer in text_model.layers if hasattr(layer, "linear_attn")]
+    if gemma:
+        assert linear_norms, "The hybrid model test must also include linear attention"
+    linear_forwards = [norm.forward for norm in linear_norms]
+    original = [
+        (norm.weight, norm.weight.detach().clone(), norm.eps if gemma else norm.variance_epsilon) for norm in qk_norms
+    ]
+    native_forwards = [norm.forward for norm in qk_norms]
+    for norm in qk_norms:
+        assert inspect.getsource(norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+
+    _apply_liger_kernel_to_instance(
+        model=model, rms_norm=False, rope=False, swiglu=False, fused_linear_cross_entropy=False
+    )
+    assert [norm.forward for norm in qk_norms] == native_forwards
+
+    _apply_liger_kernel_to_instance(model=model, **kwargs)
+    for norm, (weight, values, epsilon) in zip(qk_norms, original):
+        assert inspect.getsource(norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        assert norm.weight is weight
+        assert torch.equal(norm.weight, values)
+        assert norm.variance_epsilon == epsilon
+        assert norm.offset == (1.0 if gemma else 0.0)
+        assert norm.casting_mode == ("gemma" if gemma else "llama")
+        assert norm.in_place is not gemma
+    assert [norm.forward for norm in linear_norms] == linear_forwards
+
+
 @pytest.mark.skipif(not is_qwen3_available(), reason="qwen3 module not available")
-def test_apply_liger_kernel_to_instance_for_qwen3():
+@pytest.mark.parametrize("base_model", [False, True])
+def test_apply_liger_kernel_to_instance_for_qwen3(base_model):
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.qwen3.modeling_qwen3"):
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3Model
+
         from liger_kernel.transformers.model.qwen3 import lce_forward as qwen3_lce_forward
 
         # Instantiate a dummy model
@@ -2325,23 +2750,29 @@ def test_apply_liger_kernel_to_instance_for_qwen3():
             hidden_act="silu",
             num_hidden_layers=2,
         )
-        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        if base_model:
+            dummy_model_instance = Qwen3Model._from_config(config)
+        else:
+            dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        text_model = dummy_model_instance if base_model else dummy_model_instance.model
 
         # Check that model instance variables are not yet patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
             assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(dummy_model_instance, text_model, fused_linear_cross_entropy=not base_model)
 
         # Check that the model's instance variables were correctly patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
             assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
@@ -2353,9 +2784,12 @@ def test_apply_liger_kernel_to_instance_for_qwen3():
 
 
 @pytest.mark.skipif(not is_qwen3_available(), reason="qwen3 module not available")
-def test_apply_liger_kernel_to_instance_for_qwen3_moe():
+@pytest.mark.parametrize("base_model", [False, True])
+def test_apply_liger_kernel_to_instance_for_qwen3_moe(base_model):
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.qwen3_moe.modeling_qwen3_moe"):
+        from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeModel
+
         from liger_kernel.transformers.model.qwen3_moe import lce_forward as qwen3_moe_lce_forward
 
         # Instantiate a dummy model
@@ -2367,32 +2801,30 @@ def test_apply_liger_kernel_to_instance_for_qwen3_moe():
             hidden_act="silu",
             num_hidden_layers=2,
         )
-        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        if base_model:
+            dummy_model_instance = Qwen3MoeModel._from_config(config)
+        else:
+            dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        text_model = dummy_model_instance if base_model else dummy_model_instance.model
 
         # Check that model instance variables are not yet patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_moe_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_moe_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
+            assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(dummy_model_instance, text_model, fused_linear_cross_entropy=not base_model)
 
         # Check that the model's instance variables were correctly patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_moe_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_moe_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
+            assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
@@ -2778,6 +3210,72 @@ def test_apply_liger_kernel_to_instance_for_qwen2_5_vl_text():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(
+    transformer_version < version.parse("4.52.4"),
+    reason="Qwen2-VL / Qwen2.5-VL support is only compatible with transformers >= 4.52.4",
+)
+@pytest.mark.parametrize(
+    "model_name, apply_fn_kwargs",
+    [
+        ("qwen2_vl", {"layer_norm": False}),
+        ("qwen2_5_vl", {}),
+    ],
+)
+def test_apply_liger_kernel_to_qwen2_vl_family_class_patch_rms_norm(monkeypatch, model_name, apply_fn_kwargs):
+    # The class-level patch (no model instance, applied before model init) must make the text model's
+    # RMSNorm layers Liger modules, i.e. it has to target the RMSNorm class that modeling_<model> actually uses.
+    import importlib
+
+    modeling = importlib.import_module(f"transformers.models.{model_name}.modeling_{model_name}")
+    configuration = importlib.import_module(f"transformers.models.{model_name}.configuration_{model_name}")
+    text_model_cls = {"qwen2_vl": "Qwen2VLTextModel", "qwen2_5_vl": "Qwen2_5_VLTextModel"}[model_name]
+    text_config_cls = {"qwen2_vl": "Qwen2VLTextConfig", "qwen2_5_vl": "Qwen2_5_VLTextConfig"}[model_name]
+
+    # Restore any module-level RMSNorm symbol swapped by the class-level patch once the test is done
+    for name in ("Qwen2RMSNorm", "Qwen2VLRMSNorm", "Qwen2_5_VLRMSNorm"):
+        monkeypatch.setattr(modeling, name, getattr(modeling, name, None), raising=False)
+
+    getattr(monkey_patch, f"apply_liger_kernel_to_{model_name}")(
+        rope=False, rms_norm=True, swiglu=False, fused_linear_cross_entropy=False, **apply_fn_kwargs
+    )
+
+    config = getattr(configuration, text_config_cls)(
+        rms_norm_eps=1e-5,
+        hidden_size=32,
+        intermediate_size=48,
+        hidden_act="silu",
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        vocab_size=1000,
+    )
+    model = getattr(modeling, text_model_cls)._from_config(config)
+
+    assert isinstance(model.norm, LigerRMSNorm), type(model.norm).__name__
+    for layer in model.layers:
+        assert isinstance(layer.input_layernorm, LigerRMSNorm), type(layer.input_layernorm).__name__
+        assert isinstance(layer.post_attention_layernorm, LigerRMSNorm), type(layer.post_attention_layernorm).__name__
+
+
+@pytest.mark.skipif(not is_internvl_available(), reason="internvl module not available")
+def test_internvl_class_patch_keeps_torch_layer_norm():
+    from transformers.models.internvl import modeling_internvl
+
+    original = torch.nn.LayerNorm
+    with (
+        patch.object(torch.nn, "LayerNorm", original),
+        patch.object(modeling_internvl, "nn", torch.nn),
+        patch.dict(modeling_internvl.NORM2FN),
+    ):
+        monkey_patch.apply_liger_kernel_to_internvl(rms_norm=False, fused_linear_cross_entropy=False)
+
+        assert torch.nn.LayerNorm is original
+        assert modeling_internvl.nn.LayerNorm is LigerLayerNorm
+        assert modeling_internvl.NORM2FN["layer_norm"] is LigerLayerNorm
+        assert modeling_internvl.nn.Linear is torch.nn.Linear
 
 
 @pytest.mark.skipif(not is_internvl_available(), reason="internvl module not available")
@@ -3222,11 +3720,7 @@ def test_apply_liger_kernel_to_instance_for_glm4v_moe():
             )
             experts = getattr(decoder_layer.mlp, "experts", None)
             if experts is not None:
-                if IS_TRANSFORMERS_V5_OR_LATER:
-                    assert inspect.getsource(experts.forward) != inspect.getsource(LigerExperts.forward)
-                else:
-                    for expert in experts:
-                        assert inspect.getsource(expert.forward) != inspect.getsource(LigerSwiGLUMLP.forward)
+                assert inspect.getsource(experts.forward) != inspect.getsource(LigerExperts.forward)
                 shared_experts = getattr(decoder_layer.mlp, "shared_experts", None)
                 if shared_experts is not None:
                     assert inspect.getsource(shared_experts.forward) != inspect.getsource(LigerSwiGLUMLP.forward)
@@ -3261,11 +3755,7 @@ def test_apply_liger_kernel_to_instance_for_glm4v_moe():
             )
             experts = getattr(decoder_layer.mlp, "experts", None)
             if experts is not None:
-                if IS_TRANSFORMERS_V5_OR_LATER:
-                    assert inspect.getsource(experts.forward) == inspect.getsource(LigerExperts.forward)
-                else:
-                    for expert in experts:
-                        assert inspect.getsource(expert.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
+                assert inspect.getsource(experts.forward) == inspect.getsource(LigerExperts.forward)
                 shared_experts = getattr(decoder_layer.mlp, "shared_experts", None)
                 if shared_experts is not None:
                     assert inspect.getsource(shared_experts.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
@@ -3280,6 +3770,49 @@ def test_apply_liger_kernel_to_instance_for_glm4v_moe():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_glm4v_moe_available(), reason="glm4v_moe module not available")
+def test_apply_liger_kernel_to_instance_for_glm4v_moe_respects_rms_norm_false():
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch("transformers.models.glm4v_moe.modeling_glm4v_moe"):
+        from transformers.models.glm4v_moe.modeling_glm4v_moe import Glm4vMoeForConditionalGeneration
+
+        from liger_kernel.transformers.rms_norm import LigerRMSNormForGlm4
+
+        # Instantiate a dummy model
+        config = transformers.models.glm4v_moe.configuration_glm4v_moe.Glm4vMoeConfig(
+            dtype=torch.bfloat16,
+            hidden_size=32,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            text_config={
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 2,
+                "rms_norm_eps": 1e-5,
+                "hidden_act": "silu",
+                "n_routed_experts": 1,
+            },
+            vision_config={
+                "num_hidden_layers": 2,
+                "rms_norm_eps": 1e-5,
+                "hidden_size": 48,
+                "intermediate_size": 64,
+            },
+        )
+        dummy_model_instance = Glm4vMoeForConditionalGeneration(config)
+        visual = dummy_model_instance.model.visual
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance, rms_norm=False)
+
+        # rms_norm=False has to cover the whole vision tower, not just the blocks
+        assert inspect.getsource(visual.post_conv_layernorm.forward) != inspect.getsource(LigerRMSNormForGlm4.forward)
+        assert inspect.getsource(visual.post_layernorm.forward) != inspect.getsource(LigerRMSNormForGlm4.forward)
+        for vision_block in visual.blocks:
+            assert inspect.getsource(vision_block.norm1.forward) != inspect.getsource(LigerRMSNormForGlm4.forward)
+            assert inspect.getsource(vision_block.norm2.forward) != inspect.getsource(LigerRMSNormForGlm4.forward)
 
 
 @pytest.mark.skipif(not is_smollm3_available(), reason="smollm3 module not available")
@@ -3324,9 +3857,12 @@ def test_apply_liger_kernel_to_instance_for_smollm3():
 
 
 @pytest.mark.skipif(not is_qwen3_next_available(), reason="qwen3_next module not available")
-def test_apply_liger_kernel_to_instance_for_qwen3_next():
+@pytest.mark.parametrize("base_model", [False, True])
+def test_apply_liger_kernel_to_instance_for_qwen3_next(base_model):
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.qwen3_next.modeling_qwen3_next"):
+        from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextModel
+
         # Instantiate a dummy model
         config = transformers.models.qwen3_next.configuration_qwen3_next.Qwen3NextConfig(
             dtype=torch.bfloat16,
@@ -3337,22 +3873,24 @@ def test_apply_liger_kernel_to_instance_for_qwen3_next():
             shared_expert_intermediate_size=16,
             hidden_act="silu",
             num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
             num_experts=2,
             num_experts_per_tok=1,
             mlp_only_layers=[1],
         )
-        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        if base_model:
+            dummy_model_instance = Qwen3NextModel._from_config(config)
+        else:
+            dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        text_model = dummy_model_instance if base_model else dummy_model_instance.model
 
         # Check that model instance variables are not yet patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_next_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_next_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
             if hasattr(layer, "mlp") and hasattr(layer.mlp, "experts"):
-                if IS_TRANSFORMERS_V5_OR_LATER:
-                    assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
-                else:
-                    for expert in layer.mlp.experts:
-                        assert inspect.getsource(expert.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
                 if hasattr(layer.mlp, "shared_expert"):
                     assert inspect.getsource(layer.mlp.shared_expert.forward) != inspect.getsource(
                         LigerSwiGLUMLP.forward
@@ -3364,18 +3902,17 @@ def test_apply_liger_kernel_to_instance_for_qwen3_next():
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(
+            dummy_model_instance, text_model, gemma=True, fused_linear_cross_entropy=not base_model
+        )
 
         # Check that the model's instance variables were correctly patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_next_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_next_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
             if hasattr(layer, "mlp") and hasattr(layer.mlp, "experts"):
-                if IS_TRANSFORMERS_V5_OR_LATER:
-                    assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
-                else:
-                    for expert in layer.mlp.experts:
-                        assert inspect.getsource(expert.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
                 if hasattr(layer.mlp, "shared_expert"):
                     assert inspect.getsource(layer.mlp.shared_expert.forward) == inspect.getsource(
                         LigerSwiGLUMLP.forward
@@ -3393,9 +3930,12 @@ def test_apply_liger_kernel_to_instance_for_qwen3_next():
 
 
 @pytest.mark.skipif(not is_qwen3_5_moe_available(), reason="qwen3_5_moe module not available")
-def test_apply_liger_kernel_to_instance_for_qwen3_5_moe():
+@pytest.mark.parametrize("base_model", [False, True])
+def test_apply_liger_kernel_to_instance_for_qwen3_5_moe(base_model):
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe"):
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel
+
         from liger_kernel.transformers.model.qwen3_5_moe import lce_forward as qwen3_5_moe_lce_forward
 
         # Instantiate a dummy model
@@ -3407,6 +3947,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe():
             shared_expert_intermediate_size=16,
             hidden_act="silu",
             num_hidden_layers=2,
+            layer_types=["linear_attention", "full_attention"],
             num_attention_heads=2,
             num_key_value_heads=1,
             head_dim=16,
@@ -3418,17 +3959,18 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe():
             num_experts=2,
             num_experts_per_tok=1,
         )
-        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        if base_model:
+            dummy_model_instance = Qwen3_5MoeTextModel._from_config(config)
+        else:
+            dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        text_model = dummy_model_instance if base_model else dummy_model_instance.model
 
         # Check that model instance variables are not yet patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_5_moe_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_5_moe_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
+            assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.mlp.shared_expert.forward) != inspect.getsource(
                 LigerQwen3MoeSwiGLUMLP.forward
             )
@@ -3436,17 +3978,16 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe():
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(
+            dummy_model_instance, text_model, gemma=True, fused_linear_cross_entropy=not base_model
+        )
 
         # Check that the model's instance variables were correctly patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_5_moe_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_5_moe_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
+            assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.mlp.shared_expert.forward) == inspect.getsource(
                 LigerQwen3MoeSwiGLUMLP.forward
             )
@@ -3468,6 +4009,7 @@ def _build_qwen3_5_moe_multimodal_config():
         shared_expert_intermediate_size=16,
         hidden_act="silu",
         num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=16,
@@ -3528,11 +4070,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe_for_conditional_generati
             LigerRMSNorm.forward
         )
         for layer in dummy_model_instance.model.language_model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.mlp.shared_expert.forward) != inspect.getsource(
                 LigerQwen3MoeSwiGLUMLP.forward
             )
@@ -3540,7 +4078,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe_for_conditional_generati
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(dummy_model_instance, dummy_model_instance.model.language_model, gemma=True)
 
         # Check that the model's instance variables were correctly patched with Liger modules
         assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(
@@ -3550,11 +4088,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe_for_conditional_generati
             LigerRMSNorm.forward
         )
         for layer in dummy_model_instance.model.language_model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.mlp.shared_expert.forward) == inspect.getsource(
                 LigerQwen3MoeSwiGLUMLP.forward
             )
@@ -3583,11 +4117,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe_model():
             LigerRMSNorm.forward
         )
         for layer in dummy_model_instance.language_model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.mlp.shared_expert.forward) != inspect.getsource(
                 LigerQwen3MoeSwiGLUMLP.forward
             )
@@ -3595,18 +4125,14 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe_model():
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(dummy_model_instance, dummy_model_instance.language_model, gemma=True)
 
         # Check that the model's instance variables were correctly patched with Liger modules
         assert inspect.getsource(dummy_model_instance.language_model.norm.forward) == inspect.getsource(
             LigerRMSNorm.forward
         )
         for layer in dummy_model_instance.language_model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.mlp.shared_expert.forward) == inspect.getsource(
                 LigerQwen3MoeSwiGLUMLP.forward
             )
@@ -3620,9 +4146,12 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_moe_model():
 
 
 @pytest.mark.skipif(not is_qwen3_5_available(), reason="qwen3_5 module not available")
-def test_apply_liger_kernel_to_instance_for_qwen3_5():
+@pytest.mark.parametrize("base_model", [False, True])
+def test_apply_liger_kernel_to_instance_for_qwen3_5(base_model):
     # Ensure any monkey patching is cleaned up for subsequent tests
     with patch("transformers.models.qwen3_5.modeling_qwen3_5"):
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
+
         # Instantiate a dummy model
         config = transformers.models.qwen3_5.configuration_qwen3_5.Qwen3_5TextConfig(
             dtype=torch.bfloat16,
@@ -3641,23 +4170,31 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5():
             linear_num_value_heads=2,
             layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
         )
-        dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        if base_model:
+            dummy_model_instance = Qwen3_5TextModel._from_config(config)
+        else:
+            dummy_model_instance = AutoModelForCausalLM.from_config(config)
+        text_model = dummy_model_instance if base_model else dummy_model_instance.model
 
         # Check that model instance variables are not yet patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_5_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(qwen3_5_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
             assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(
+            dummy_model_instance, text_model, gemma=True, fused_linear_cross_entropy=not base_model
+        )
 
         # Check that the model's instance variables were correctly patched with Liger modules
-        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_5_lce_forward)
-        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
-        for layer in dummy_model_instance.model.layers:
+        if not base_model:
+            assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_5_lce_forward)
+        assert inspect.getsource(text_model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+        for layer in text_model.layers:
             assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
@@ -3729,7 +4266,7 @@ def test_apply_liger_kernel_to_instance_for_qwen3_5_for_conditional_generation()
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
-        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+        _check_qwen_qk_norm_patch(dummy_model_instance, dummy_model_instance.model.language_model, gemma=True)
 
         # Check that the model's instance variables were correctly patched with Liger modules
         assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(qwen3_5_lce_forward_for_multimodal)
@@ -3769,11 +4306,7 @@ def test_apply_liger_kernel_to_instance_for_hunyuan_v1_moe():
         assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(hunyuan_v1_moe_lce_forward)
         assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(LigerRMSNorm.forward)
         for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
-            else:
-                for expert in layer.mlp.experts:
-                    assert inspect.getsource(expert.forward) != inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
@@ -3784,11 +4317,7 @@ def test_apply_liger_kernel_to_instance_for_hunyuan_v1_moe():
         assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(hunyuan_v1_moe_lce_forward)
         assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(LigerRMSNorm.forward)
         for layer in dummy_model_instance.model.layers:
-            if IS_TRANSFORMERS_V5_OR_LATER:
-                assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
-            else:
-                for mlp_expert in layer.mlp.experts:
-                    assert inspect.getsource(mlp_expert.forward) == inspect.getsource(LigerQwen3MoeSwiGLUMLP.forward)
+            assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
@@ -3899,6 +4428,7 @@ def test_apply_liger_kernel_to_instance_for_exaone4():
             num_hidden_layers=2,
             num_attention_heads=4,
             num_key_value_heads=2,
+            pad_token_id=0,  # transformers==5.0.0 Exaone4Config has no pad_token_id default; Exaone4Model.__init__ reads it
         )
         dummy_model_instance = Exaone4ForCausalLM._from_config(config)
         assert isinstance(dummy_model_instance, Exaone4ForCausalLM)

@@ -43,7 +43,7 @@ using backward_sm100::HostTraits;
 BackwardWaveWorkspaceSm100<100> reserve_backward_signals_sm100() {
 	auto& pool = liger_cute::detail::global_buffer_pool();
 	auto* signals = static_cast<std::uint64_t*>(pool.get_device(
-		BackwardSymmetricNames::kBackwardSm100Signals,
+		buffer_name(BackwardSymmetricNames::kBackwardSm100Signals),
 		static_cast<std::size_t>(kBackwardSignalEntries) *
 			sizeof(std::uint64_t)));
 	BackwardWaveWorkspaceSm100<100> workspace = {};
@@ -57,7 +57,7 @@ BackwardWaveWorkspaceSm100<100> reserve_backward_signals_sm100() {
 	if constexpr (kBackwardDiagnosticTimestampsSm100) {
 		workspace.diagnostics =
 			static_cast<std::uint64_t*>(pool.get_device(
-				BackwardSymmetricNames::kBackwardSm100Diagnostics,
+				buffer_name(BackwardSymmetricNames::kBackwardSm100Diagnostics),
 				static_cast<std::size_t>(
 					kBackwardDiagnosticEntries) *
 					sizeof(std::uint64_t)));
@@ -128,12 +128,14 @@ void validate(const BackwardTpParamsSm100<100>& params) {
 		" token waves");
 }
 
-template <bool ReturnEntropy, bool EnableLocalReduce, bool RequiresRemote>
+template <bool ReturnEntropy, bool EnableLocalReduce, bool RequiresRemote, class ElementDw>
 void launch_instance(
 		const BackwardTpParamsSm100<100>& params,
 		const liger_cute::detail::TpReducePlan& reduce,
 		cudaStream_t stream) {
-	using Smem = BackwardGemmSmemSm100<100, ReturnEntropy>;
+	using Smem = BackwardGemmSmemSm100<100, ReturnEntropy, ElementDw>;
+	using TypedBundle = decltype(backward_sm100::make_tma_bundle<ElementDw>(
+		std::declval<const backward_sm100::TmaOperands&>()));
 
 	const auto& gemm = params.gemm;
 	int padded_vocab = HostLaunch::padded_vocab(gemm.local_vocab);
@@ -145,7 +147,7 @@ void launch_instance(
 		RequiresRemote,
 		EnableLocalReduce,
 		HostCommConfig,
-		Bundle>;
+		TypedBundle>;
 	constexpr int kSmemBytes = static_cast<int>(sizeof(Smem));
 	ClusterLaunch::prepare(kernel, kSmemBytes);
 
@@ -206,12 +208,14 @@ void launch_instance(
 		backward_sm100::operands_of(gemm);
 	tma_operands.dx_staging = comm.partial;
 	tma_operands.dx_staging_rows = backward_sm100::dx_staging_rows();
-	Bundle bundle = backward_sm100::make_tma_bundle(tma_operands);
+	TypedBundle bundle = backward_sm100::make_tma_bundle<ElementDw>(tma_operands);
 
 	BackwardWaveWorkspaceSm100<100> wave_workspace =
 		reserve_backward_signals_sm100();
 	wave_workspace.launch_epoch = comm.launch_epoch;
 	wave_workspace.packed_shard = reduce.nvls.reduced_shard;
+	if (reduce.backend == liger_cute::detail::LocalReduceBackend::kDirectPeer)
+		wave_workspace.direct = reduce.direct;
 	wave_workspace.grid_ctas = grid_ctas;
 	wave_workspace.staging_rows = tma_operands.dx_staging_rows;
 	wave_workspace.num_waves = num_waves;
@@ -317,7 +321,7 @@ void launch_instance(
 			"cudaMemsetAsync(SM100 backward diagnostics)");
 	}
 	if constexpr (EnableLocalReduce) {
-		if (reduce.nvls.size > 1 || RequiresRemote) {
+		if (reduce.nvls.size > 1 || wave_workspace.direct.available || RequiresRemote) {
 			liger_cute::detail::begin_tp_reduce(
 				comm.launch_epoch, stream);
 		}
@@ -328,7 +332,6 @@ void launch_instance(
 		static_cast<unsigned>(cluster_pairs));
 	if constexpr (RequiresRemote) {
 #if defined(LIGER_CUTE_FSLCE_SM100_BACKWARD_ENABLE_NVSHMEM)
-		liger_cute::detail::synchronize_tp_reduce(stream);
 		check_cuda(
 			ClusterLaunch::launch_cooperative(
 				kernel,
@@ -367,20 +370,21 @@ void launch_instance(
 			"cudaLaunchKernelEx(backward_gemm_tp_kernel_sm100)");
 	}
 	if constexpr (EnableLocalReduce) {
-		if (reduce.nvls.size > 1 || RequiresRemote) {
+		if (reduce.nvls.size > 1 || wave_workspace.direct.available || RequiresRemote) {
 			liger_cute::detail::end_tp_reduce(stream);
 		}
 	}
 }
 
-template <bool ReturnEntropy>
+template <bool ReturnEntropy, class ElementDw>
 void dispatch_instance(
 		const BackwardTpParamsSm100<100>& params,
 		const liger_cute::detail::TpReducePlan& reduce,
 		cudaStream_t stream) {
 	LIGER_CHECK(
-		reduce.backend == liger_cute::detail::LocalReduceBackend::kNvls,
-		"the fused SM100 backward requires a node-local NVLS team");
+		reduce.backend == liger_cute::detail::LocalReduceBackend::kNvls ||
+			(reduce.direct.available && !reduce.remote.enabled()),
+		"the fused SM100 backward requires NVLS or node-local direct-peer access");
 	if (reduce.remote.enabled()) {
 		LIGER_CHECK(
 			(reduce.nvls.size == 1 ||
@@ -399,7 +403,7 @@ void dispatch_instance(
 			reduce.team_size ==
 				reduce.nvls.size * reduce.remote.size,
 			"inconsistent SM100 hierarchical reduction topology");
-		launch_instance<ReturnEntropy, true, true>(
+		launch_instance<ReturnEntropy, true, true, ElementDw>(
 			params, reduce, stream);
 	} else {
 		LIGER_CHECK(
@@ -407,7 +411,7 @@ void dispatch_instance(
 				reduce.nvls.size == 4 || reduce.nvls.size == 8,
 			"the SM100 node-local backward supports TP1/2/4/8, got ",
 			reduce.nvls.size);
-		launch_instance<ReturnEntropy, true, false>(
+		launch_instance<ReturnEntropy, true, false, ElementDw>(
 			params, reduce, stream);
 	}
 }
@@ -417,19 +421,20 @@ void dispatch_instance(
 template <bool ReturnEntropy, int Compute>
 void fused_linear_scaled_cross_entropy_backward_sm100(
 		const BackwardTpParamsSm100<Compute>& params, cudaStream_t stream) {
+	liger_cute::detail::TpReduceContextScope selected(params.team_handle);
 	static_assert(
 		Compute == 100,
 		"SM100 fused scaled linear cross entropy requires Compute=100");
 	if (params.gemm.tokens == 0) return;
 	validate(params);
-	LIGER_CHECK(
-		params.team_handle == 0 ||
-			params.team_handle == backward_dx_team_handle(),
-		"backward TP team must match the configured reduction team");
 
 	liger_cute::detail::TpReducePlan reduce =
 		liger_cute::detail::tp_reduce_plan();
-	dispatch_instance<ReturnEntropy>(params, reduce, stream);
+	if (params.gemm.accum_fp32) {
+		dispatch_instance<ReturnEntropy, float>(params, reduce, stream);
+	} else {
+		dispatch_instance<ReturnEntropy, HostElement>(params, reduce, stream);
+	}
 }
 
 template void fused_linear_scaled_cross_entropy_backward_sm100<false, 100>(
@@ -451,7 +456,7 @@ void fused_linear_scaled_cross_entropy_backward_diagnostics_sm100(
 	auto& pool = liger_cute::detail::global_buffer_pool();
 	auto* diagnostics =
 		static_cast<std::uint64_t*>(pool.get_device(
-			BackwardSymmetricNames::kBackwardSm100Diagnostics,
+			buffer_name(BackwardSymmetricNames::kBackwardSm100Diagnostics),
 			static_cast<std::size_t>(kBackwardDiagnosticEntries) *
 				sizeof(std::uint64_t)));
 	check_cuda(

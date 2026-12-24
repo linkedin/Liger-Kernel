@@ -1,7 +1,10 @@
 import pytest
 import torch
 
+from test.utils import COLLAPSE_DTYPES
+from test.utils import assert_grad_close_per_row
 from test.utils import assert_verbose_allclose
+from test.utils import dominant_student_teacher_logits
 from test.utils import set_seed
 from test.utils import supports_bfloat16
 
@@ -566,3 +569,56 @@ def test_invalid_reduction():
 
     with pytest.raises(ValueError, match="reduction must be one of"):
         liger_fused_linear_kl_div(_input, _weight, target, reduction="none")
+
+
+@pytest.mark.parametrize("dtype, rtol", COLLAPSE_DTYPES)
+def test_dominant_token_does_not_collapse(dtype, rtol):
+    # Student and teacher both put almost all mass on one token, so softmax - q at that token cancels to 0 in
+    # fp32 while the other tokens keep their gradients; it must still match fp64 (arXiv 2610.31642). Margins
+    # stay below fp64's own cliff (~36.7) so autograd in fp64 is a valid reference.
+    set_seed()
+    V = 4096
+    student, teacher = dominant_student_teacher_logits(V, dtype, device)
+    q = teacher.softmax(-1).float().to(device)
+    weight = torch.eye(V, dtype=dtype, device=device)
+    _input = student.clone().requires_grad_(True)
+    _ref = student.double().requires_grad_(True)
+
+    liger_fused_linear_kl_div(_input, weight, q, reduction="batchmean").backward()
+    torch.nn.functional.kl_div(_ref.log_softmax(-1), q.double(), reduction="batchmean").backward()
+
+    assert_grad_close_per_row(_input.grad, _ref.grad, rtol)
+
+    # A near-teacher row at a typical logit level: its small loss must not come from subtracting lse-sized terms.
+    near = torch.randn(1, V, dtype=torch.float64) * 3 + 30
+    near_q = (near + 1e-3 * torch.randn_like(near)).softmax(-1).float().to(device)
+    near = near.to(device=device, dtype=dtype)
+    loss = liger_fused_linear_kl_div(near, weight, near_q, reduction="batchmean")
+    ref_loss = torch.nn.functional.kl_div(near.double().log_softmax(-1), near_q.double(), reduction="batchmean")
+    torch.testing.assert_close(loss.double(), ref_loss, rtol=rtol * 10, atol=0)
+
+
+@pytest.mark.parametrize("layout", ["weight", "input"])
+def test_scaled_gradient_respects_column_stride(layout):
+    # the cached gradients keep the layout of the parameter they were zeros_like'd from, so a transposed
+    # parameter has a non-unit column stride and every element must still be scaled
+    set_seed(42)
+    H, V = 4, 3
+    x = (
+        torch.randn(H, 2, device=device).t().requires_grad_(True)
+        if layout == "input"
+        else torch.randn(2, H, device=device, requires_grad=True)
+    )
+    weight = (
+        torch.randn(H, V, device=device).t().requires_grad_(True)
+        if layout == "weight"
+        else torch.randn(V, H, device=device, requires_grad=True)
+    )
+    target = torch.softmax(torch.randn(2, V, device=device), dim=-1)
+    assert (x.stride(-1) if layout == "input" else weight.stride(-1)) != 1
+
+    loss = LigerFusedLinearKLDivFunction.apply(x, weight, target, None, "batchmean", -100, 1.0, 1e-10, None)
+    (0.0 * loss).backward()
+
+    assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
+    assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))

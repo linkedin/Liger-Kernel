@@ -3,6 +3,7 @@ import logging
 
 from functools import partial
 from types import MethodType
+from types import ModuleType
 from typing import Callable
 from typing import Optional
 
@@ -35,8 +36,8 @@ from liger_kernel.transformers.rms_norm import LigerRMSNorm
 from liger_kernel.transformers.rms_norm import LigerRMSNormForMuseGlimmer
 from liger_kernel.transformers.rms_norm import LigerRMSNormForMuseGlimmerTextCentered
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
+from liger_kernel.transformers.rope import liger_rotary_pos_emb_gpt_oss
 from liger_kernel.transformers.rope import liger_rotary_pos_emb_vision
-from liger_kernel.transformers.swiglu import LigerBlockSparseTop2MLP
 from liger_kernel.transformers.swiglu import LigerExperts
 from liger_kernel.transformers.swiglu import LigerPhi3SwiGLUMLP
 from liger_kernel.transformers.swiglu import LigerSwiGLUMLP
@@ -53,14 +54,12 @@ transformer_version = version.parse(transformers.__version__)
 
 logger = logging.getLogger(__name__)
 
-MIN_SUPPORTED_TRANSFORMERS_VERSION = version.parse("4.52.0")
+MIN_SUPPORTED_TRANSFORMERS_VERSION = version.parse("5.0.0")
 if transformer_version < MIN_SUPPORTED_TRANSFORMERS_VERSION:
     raise ImportError(
         f"liger-kernel requires transformers >= {MIN_SUPPORTED_TRANSFORMERS_VERSION}, got {transformers.__version__}. "
         "Please install an older version of liger-kernel that is compatible with your transformers version."
     )
-
-IS_TRANSFORMERS_V5_OR_LATER = version.parse(transformers.__version__) >= version.parse("5.0.0")
 
 
 def _bind_method_to_module(module, method_name: str, new_method: Callable):
@@ -547,14 +546,13 @@ def apply_liger_kernel_to_llama4(
                     _patch_rms_norm_module(decoder_layer.input_layernorm)
                     _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
 
-        if vision_model:
+        if vision_model and layer_norm:
             _patch_layer_norm_module(vision_model.layernorm_pre)
             _patch_layer_norm_module(vision_model.layernorm_post)
 
             for layer in vision_model.model.layers:
-                if layer_norm:
-                    _patch_layer_norm_module(layer.input_layernorm)
-                    _patch_layer_norm_module(layer.post_attention_layernorm)
+                _patch_layer_norm_module(layer.input_layernorm)
+                _patch_layer_norm_module(layer.post_attention_layernorm)
 
 
 def apply_liger_kernel_to_mllama(
@@ -644,19 +642,17 @@ def apply_liger_kernel_to_mllama(
                     _patch_rms_norm_module(decoder_layer.input_layernorm)
                     _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
 
-        if vision_model:
+        if vision_model and layer_norm:
             _patch_layer_norm_module(vision_model.layernorm_pre)
             _patch_layer_norm_module(vision_model.layernorm_post)
 
             for layer in vision_model.transformer.layers:
-                if layer_norm:
-                    _patch_layer_norm_module(layer.input_layernorm)
-                    _patch_layer_norm_module(layer.post_attention_layernorm)
+                _patch_layer_norm_module(layer.input_layernorm)
+                _patch_layer_norm_module(layer.post_attention_layernorm)
 
             for layer in vision_model.global_transformer.layers:
-                if layer_norm:
-                    _patch_layer_norm_module(layer.input_layernorm)
-                    _patch_layer_norm_module(layer.post_attention_layernorm)
+                _patch_layer_norm_module(layer.input_layernorm)
+                _patch_layer_norm_module(layer.post_attention_layernorm)
 
 
 def apply_liger_kernel_to_ministral(
@@ -734,13 +730,12 @@ def apply_liger_kernel_to_mistral(
     Apply Liger kernels to replace original implementation in HuggingFace Mistral models
 
     Args:
-        rope (bool): Whether to apply Liger's rotary position embedding. Default is False.
-        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is True.
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is True.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
         fused_linear_cross_entropy (bool):
             Whether to apply Liger's fused linear cross entropy loss. Default is True.
             `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
-        rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
@@ -879,10 +874,7 @@ def apply_liger_kernel_to_mixtral(
         else:
             modeling_mixtral.MixtralForCausalLM.forward = mixtral_lce_forward
     if swiglu:
-        if IS_TRANSFORMERS_V5_OR_LATER:
-            modeling_mixtral.MixtralExperts = LigerExperts
-        else:
-            modeling_mixtral.MixtralBlockSparseTop2MLP = LigerBlockSparseTop2MLP
+        modeling_mixtral.MixtralExperts = LigerExperts
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
@@ -896,11 +888,7 @@ def apply_liger_kernel_to_mixtral(
 
         for decoder_layer in base_model.layers:
             if swiglu:
-                if IS_TRANSFORMERS_V5_OR_LATER:
-                    _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
-                else:
-                    for expert in decoder_layer.block_sparse_moe.experts:
-                        _patch_swiglu_module(expert, LigerBlockSparseTop2MLP)
+                _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
@@ -1368,11 +1356,11 @@ def apply_liger_kernel_to_gemma3(
                 vision_tower = model.model.vision_tower
                 siglip_vision_model = getattr(vision_tower, "vision_model", vision_tower)
 
-                _patch_layer_norm_module(siglip_vision_model.post_layernorm)
+                if layer_norm:
+                    _patch_layer_norm_module(siglip_vision_model.post_layernorm)
 
-                for layer in siglip_vision_model.encoder.layers:
-                    layer: SiglipEncoderLayer
-                    if layer_norm:
+                    for layer in siglip_vision_model.encoder.layers:
+                        layer: SiglipEncoderLayer
                         _patch_layer_norm_module(layer.layer_norm1)
                         _patch_layer_norm_module(layer.layer_norm2)
             else:
@@ -1714,11 +1702,11 @@ def apply_liger_kernel_to_paligemma(
         vision_tower: SiglipVisionModel = model.model.vision_tower
         siglip_vision_model = getattr(vision_tower, "vision_model", vision_tower)
 
-        _patch_layer_norm_module(siglip_vision_model.post_layernorm)
+        if layer_norm:
+            _patch_layer_norm_module(siglip_vision_model.post_layernorm)
 
-        for layer in siglip_vision_model.encoder.layers:
-            layer: SiglipEncoderLayer
-            if layer_norm:
+            for layer in siglip_vision_model.encoder.layers:
+                layer: SiglipEncoderLayer
                 _patch_layer_norm_module(layer.layer_norm1)
                 _patch_layer_norm_module(layer.layer_norm2)
 
@@ -1871,6 +1859,8 @@ def apply_liger_kernel_to_qwen3(
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.q_norm)
+                _patch_rms_norm_module(decoder_layer.self_attn.k_norm)
 
 
 def apply_liger_kernel_to_qwen3_moe(
@@ -1892,7 +1882,6 @@ def apply_liger_kernel_to_qwen3_moe(
     from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeModel
 
     from liger_kernel.transformers.model.qwen3_moe import lce_forward as qwen3_lce_forward
-    from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
 
     if rope:
         modeling_qwen3_moe.apply_rotary_pos_emb = liger_rotary_pos_emb
@@ -1912,10 +1901,7 @@ def apply_liger_kernel_to_qwen3_moe(
             modeling_qwen3_moe.Qwen3MoeForCausalLM.forward = qwen3_lce_forward
 
     if swiglu:
-        if IS_TRANSFORMERS_V5_OR_LATER:
-            modeling_qwen3_moe.Qwen3MoeExperts = LigerExperts
-        else:
-            modeling_qwen3_moe.Qwen3MoeMLP = LigerQwen3MoeSwiGLUMLP
+        modeling_qwen3_moe.Qwen3MoeExperts = LigerExperts
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
@@ -1928,14 +1914,12 @@ def apply_liger_kernel_to_qwen3_moe(
             _patch_rms_norm_module(base_model.norm)
         for decoder_layer in base_model.layers:
             if swiglu:
-                if IS_TRANSFORMERS_V5_OR_LATER:
-                    _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
-                else:
-                    for mlp_expert in decoder_layer.mlp.experts:
-                        _patch_swiglu_module(mlp_expert, LigerQwen3MoeSwiGLUMLP)
+                _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.q_norm)
+                _patch_rms_norm_module(decoder_layer.self_attn.k_norm)
 
 
 def apply_liger_kernel_to_gpt_oss(
@@ -1948,7 +1932,6 @@ def apply_liger_kernel_to_gpt_oss(
 ) -> None:
     """
     Apply Liger kernels to replace original implementation in HuggingFace GPT-OSS models.
-    NOTE: GPT-OSS is supported in transformers >= 4.55.0
     NOTE: SwiGLU patching is disabled by default for GPT-OSS as it uses a custom expert
           implementation with clamping and MXFP4 quantization.
 
@@ -1965,10 +1948,6 @@ def apply_liger_kernel_to_gpt_oss(
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
             loaded. Default is None.
     """
-    if version.parse(transformers.__version__) < version.parse("4.55.0"):
-        logger.warning("GPT-OSS support requires transformers >= 4.55.0")
-        return
-
     assert not (cross_entropy and fused_linear_cross_entropy), (
         "cross_entropy and fused_linear_cross_entropy cannot both be True."
     )
@@ -1977,7 +1956,7 @@ def apply_liger_kernel_to_gpt_oss(
     from transformers.models.gpt_oss.modeling_gpt_oss import GptOssModel
 
     if rope:
-        modeling_gpt_oss.apply_rotary_pos_emb = liger_rotary_pos_emb
+        modeling_gpt_oss.apply_rotary_pos_emb = liger_rotary_pos_emb_gpt_oss
 
     if rms_norm:
         modeling_gpt_oss.GptOssRMSNorm = LigerRMSNorm
@@ -2022,7 +2001,6 @@ def apply_liger_kernel_to_qwen2_vl(
 ) -> None:
     """
     Apply Liger kernels to replace original implementation in HuggingFace Qwen2-VL models.
-    NOTE: Qwen2-VL is not supported in transformers<4.52.4
 
     Args:
         cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
@@ -2036,10 +2014,6 @@ def apply_liger_kernel_to_qwen2_vl(
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
     """
-    if transformer_version < version.parse("4.52.4"):
-        logger.warning("Qwen2-VL support is only compatible with transformers >= 4.52.4")
-        return
-
     assert not (cross_entropy and fused_linear_cross_entropy), (
         "cross_entropy and fused_linear_cross_entropy cannot both be True."
     )
@@ -2056,7 +2030,9 @@ def apply_liger_kernel_to_qwen2_vl(
         modeling_qwen2_vl.apply_multimodal_rotary_pos_emb = liger_multimodal_rotary_pos_emb
     if rms_norm:
         # https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py#L439
+        # transformers < 5.2 uses Qwen2RMSNorm, transformers >= 5.2 defines its own Qwen2VLRMSNorm
         modeling_qwen2_vl.Qwen2RMSNorm = LigerRMSNorm
+        modeling_qwen2_vl.Qwen2VLRMSNorm = LigerRMSNorm
     if layer_norm and model is None:
         modeling_qwen2_vl.LayerNorm = LigerLayerNorm
     if cross_entropy:
@@ -2116,7 +2092,6 @@ def apply_liger_kernel_to_qwen2_5_vl(
 ) -> None:
     """
     Apply Liger kernels to replace original implementation in HuggingFace Qwen2.5-VL models.
-    NOTE: Qwen2.5-VL is not available in transformers<4.48.2
 
     Args:
         cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
@@ -2129,10 +2104,6 @@ def apply_liger_kernel_to_qwen2_5_vl(
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
     """
-    if transformer_version < version.parse("4.52.4"):
-        logger.warning("Qwen2.5-VL support is only compatible with transformers >= 4.52.4")
-        return
-
     assert not (cross_entropy and fused_linear_cross_entropy), (
         "cross_entropy and fused_linear_cross_entropy cannot both be True."
     )
@@ -2148,7 +2119,9 @@ def apply_liger_kernel_to_qwen2_5_vl(
     if rope:
         modeling_qwen2_5_vl.apply_multimodal_rotary_pos_emb = liger_multimodal_rotary_pos_emb
     if rms_norm:
+        # transformers < 5.2 uses Qwen2RMSNorm, transformers >= 5.2 defines its own Qwen2_5_VLRMSNorm
         modeling_qwen2_5_vl.Qwen2RMSNorm = LigerRMSNorm
+        modeling_qwen2_5_vl.Qwen2_5_VLRMSNorm = LigerRMSNorm
     if cross_entropy:
         modeling_qwen2_5_vl.CrossEntropyLoss = LigerCrossEntropyLoss
     if fused_linear_cross_entropy:
@@ -2286,9 +2259,10 @@ def apply_liger_kernel_to_qwen3_vl_moe(
     Apply Liger kernels to replace original implementation in HuggingFace Qwen3-VL MoE models.
 
     Args:
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is True.
         cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
         fused_linear_cross_entropy (bool):
-            Whether to apply Liger's fused linear cross entropy loss. Default is False.
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
@@ -2325,8 +2299,7 @@ def apply_liger_kernel_to_qwen3_vl_moe(
             modeling_qwen3_vl_moe.Qwen3VLMoeForConditionalGeneration.forward = qwen3_vl_moe_lce_forward
 
     if swiglu:
-        if IS_TRANSFORMERS_V5_OR_LATER:
-            modeling_qwen3_vl_moe.Qwen3VLMoeTextExperts = LigerExperts
+        modeling_qwen3_vl_moe.Qwen3VLMoeTextExperts = LigerExperts
 
     if model is not None:
         if isinstance(model, Qwen3VLMoeForConditionalGeneration):
@@ -2358,8 +2331,7 @@ def apply_liger_kernel_to_qwen3_vl_moe(
                 if swiglu:
                     experts = getattr(decoder_layer.mlp, "experts", None)
                     if experts is not None:
-                        if IS_TRANSFORMERS_V5_OR_LATER:
-                            _patch_swiglu_module(experts, LigerExperts)
+                        _patch_swiglu_module(experts, LigerExperts)
 
 
 def apply_liger_kernel_to_phi3(
@@ -2770,8 +2742,7 @@ def apply_liger_kernel_to_glm4v_moe(
         else:
             modeling_glm4v_moe.Glm4vMoeForConditionalGeneration.forward = glm4v_moe_lce_forward
     if swiglu:
-        if IS_TRANSFORMERS_V5_OR_LATER:
-            modeling_glm4v_moe.Glm4vMoeTextNaiveMoe = LigerExperts
+        modeling_glm4v_moe.Glm4vMoeTextNaiveMoe = LigerExperts
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
@@ -2792,8 +2763,9 @@ def apply_liger_kernel_to_glm4v_moe(
             )
 
         if vision_model is not None:
-            _patch_rms_norm_module(vision_model.post_conv_layernorm)
-            _patch_rms_norm_module(vision_model.post_layernorm)
+            if rms_norm:
+                _patch_rms_norm_module(vision_model.post_conv_layernorm)
+                _patch_rms_norm_module(vision_model.post_layernorm)
             for vision_block in vision_model.blocks:
                 if rms_norm:
                     _patch_rms_norm_module(vision_block.norm1)
@@ -2811,11 +2783,7 @@ def apply_liger_kernel_to_glm4v_moe(
                 if swiglu:
                     experts = getattr(decoder_layer.mlp, "experts", None)
                     if experts is not None:
-                        if IS_TRANSFORMERS_V5_OR_LATER:
-                            _patch_swiglu_module(experts, LigerExperts)
-                        else:
-                            for expert in experts:
-                                _patch_swiglu_module(expert, LigerSwiGLUMLP)
+                        _patch_swiglu_module(experts, LigerExperts)
                         shared_experts = getattr(decoder_layer.mlp, "shared_experts", None)
                         if shared_experts is not None:
                             _patch_swiglu_module(shared_experts, LigerSwiGLUMLP)
@@ -2865,7 +2833,12 @@ def apply_liger_kernel_to_internvl(
     from liger_kernel.transformers.rms_norm import LigerRMSNorm
 
     if layer_norm and model is None:
-        modeling_internvl.nn.LayerNorm = LigerLayerNorm
+        # InternVL imports torch.nn as nn. Replace its local binding, not torch.nn.LayerNorm,
+        # which is also the base class of other models' norms (e.g. NemotronLayerNorm1P).
+        internvl_nn = ModuleType(torch_nn.__name__)
+        internvl_nn.__dict__.update(vars(torch_nn), LayerNorm=LigerLayerNorm)
+        modeling_internvl.nn = internvl_nn
+        modeling_internvl.NORM2FN["layer_norm"] = LigerLayerNorm
 
     if cross_entropy:
         logger.info("Apply liger cross entropy")
@@ -3047,12 +3020,12 @@ def apply_liger_kernel_to_falcon_h1(
     Apply Liger kernels to replace original implementation in HuggingFace Falcon-H1 models
     Args:
         rope (bool): Whether to apply Liger's rotary position embedding. Default is True.
-        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is True.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
         fused_linear_cross_entropy (bool):
-            Whether to apply Liger's fused linear cross entropy loss. Default is False.
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
             `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
-        rms_norm (bool): Whether to apply Liger's RMSNorm. Default is False.
+        rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
         model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
         loaded. Default is None.
@@ -3145,9 +3118,7 @@ def apply_liger_kernel_to_qwen3_next(
     from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
 
     if rope:
-        # It might enocunter nan issue
-        # modeling_qwen3_next.apply_rotary_pos_emb = liger_rotary_pos_emb
-        raise NotImplementedError("liger_rotary_pos_emb is not available for Qwen3Next models.")
+        modeling_qwen3_next.apply_rotary_pos_emb = liger_rotary_pos_emb
     if rms_norm:
         modeling_qwen3_next.Qwen3NextRMSNorm = LigerRMSNormForQwen3Next
     if cross_entropy:
@@ -3165,11 +3136,7 @@ def apply_liger_kernel_to_qwen3_next(
         else:
             modeling_qwen3_next.Qwen3NextForCausalLM.forward = qwen3_next_lce_forward
     if swiglu:
-        if IS_TRANSFORMERS_V5_OR_LATER:
-            modeling_qwen3_next.Qwen3NextExperts = LigerExperts
-        else:
-            # Qwen3MoeMLP and Qwen3NextMLP are identical, hence we reuse LigerQwen3MoeSwiGLUMLP
-            modeling_qwen3_next.Qwen3NextMLP = LigerQwen3MoeSwiGLUMLP
+        modeling_qwen3_next.Qwen3NextExperts = LigerExperts
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
@@ -3192,6 +3159,9 @@ def apply_liger_kernel_to_qwen3_next(
             if rms_norm:
                 _patch_rms_norm_module_for_qwen3_next(decoder_layer.input_layernorm)
                 _patch_rms_norm_module_for_qwen3_next(decoder_layer.post_attention_layernorm)
+                if hasattr(decoder_layer, "self_attn"):
+                    _patch_rms_norm_module_for_qwen3_next(decoder_layer.self_attn.q_norm)
+                    _patch_rms_norm_module_for_qwen3_next(decoder_layer.self_attn.k_norm)
 
             # Qwen3MoeMLP and Qwen3NextMLP are identical, hence we reuse LigerQwen3MoeSwiGLUMLP
             if swiglu:
@@ -3201,15 +3171,11 @@ def apply_liger_kernel_to_qwen3_next(
                     _patch_swiglu_module(decoder_layer.mlp.shared_expert, LigerQwen3MoeSwiGLUMLP)
                     experts = getattr(decoder_layer.mlp, "experts", None)
                     if experts is not None:
-                        if IS_TRANSFORMERS_V5_OR_LATER:
-                            _patch_swiglu_module(experts, LigerExperts)
-                        else:
-                            for expert in experts:
-                                _patch_swiglu_module(expert, LigerQwen3MoeSwiGLUMLP)
+                        _patch_swiglu_module(experts, LigerExperts)
 
 
 def apply_liger_kernel_to_qwen3_5(
-    rope: bool = False,
+    rope: bool = True,
     cross_entropy: bool = False,
     fused_linear_cross_entropy: bool = True,
     rms_norm: bool = True,
@@ -3220,8 +3186,11 @@ def apply_liger_kernel_to_qwen3_5(
     Apply Liger kernels to replace original implementation in HuggingFace Qwen3.5 dense models.
 
     Args:
-        rope (bool): Whether to apply Liger's rotary position embedding. Default is False.
-            Not yet supported for Qwen3.5 due to hybrid attention (Gated DeltaNet + Gated Attention).
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is True.
+            Qwen3.5 uses partial RoPE (partial_rotary_factor=0.25 by default) for text; the Liger kernel
+            correctly infers rotary_dim from cos/sin width, so full and partial RoPE both work.
+            Both text attention (apply_rotary_pos_emb) and vision attention (apply_rotary_pos_emb_vision)
+            are patched.
         cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
         fused_linear_cross_entropy (bool):
             Whether to apply Liger's fused linear cross entropy loss. Default is True.
@@ -3253,7 +3222,8 @@ def apply_liger_kernel_to_qwen3_5(
     from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
 
     if rope:
-        raise NotImplementedError("liger_rotary_pos_emb is not available for Qwen3_5 models.")
+        modeling_qwen3_5.apply_rotary_pos_emb = liger_rotary_pos_emb
+        modeling_qwen3_5.apply_rotary_pos_emb_vision = liger_rotary_pos_emb_vision
 
     if rms_norm:
         modeling_qwen3_5.Qwen3_5RMSNorm = LigerRMSNormForQwen3Next
@@ -3300,13 +3270,16 @@ def apply_liger_kernel_to_qwen3_5(
             if rms_norm:
                 _patch_rms_norm_module_for_qwen3_5(decoder_layer.input_layernorm)
                 _patch_rms_norm_module_for_qwen3_5(decoder_layer.post_attention_layernorm)
+                if hasattr(decoder_layer, "self_attn"):
+                    _patch_rms_norm_module_for_qwen3_5(decoder_layer.self_attn.q_norm)
+                    _patch_rms_norm_module_for_qwen3_5(decoder_layer.self_attn.k_norm)
 
             if swiglu:
                 _patch_swiglu_module(decoder_layer.mlp, LigerQwen3MoeSwiGLUMLP)
 
 
 def apply_liger_kernel_to_qwen3_5_moe(
-    rope: bool = False,
+    rope: bool = True,
     cross_entropy: bool = False,
     fused_linear_cross_entropy: bool = True,
     rms_norm: bool = True,
@@ -3317,11 +3290,13 @@ def apply_liger_kernel_to_qwen3_5_moe(
     Apply Liger kernels to replace original implementation in HuggingFace Qwen3.5 MoE models.
 
     Supports both the text-only (`Qwen3_5MoeForCausalLM`, `Qwen3_5MoeTextModel`) and the
-    multimodal (`Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeModel`) classes. The vision
-    tower itself is not patched.
+    multimodal (`Qwen3_5MoeForConditionalGeneration`, `Qwen3_5MoeModel`) classes.
 
     Args:
-        rope (bool): Whether to apply Liger's rotary position embedding. Default is False.
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is True.
+            Qwen3.5 MoE shares the same rotary position embedding convention as the dense model.
+            Both text attention (apply_rotary_pos_emb) and vision attention (apply_rotary_pos_emb_vision)
+            are patched.
         cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
         fused_linear_cross_entropy (bool):
             Whether to apply Liger's fused linear cross entropy loss. Default is True.
@@ -3350,7 +3325,8 @@ def apply_liger_kernel_to_qwen3_5_moe(
     from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
 
     if rope:
-        raise NotImplementedError("liger_rotary_pos_emb is not available for Qwen3_5Moe models.")
+        modeling_qwen3_5_moe.apply_rotary_pos_emb = liger_rotary_pos_emb
+        modeling_qwen3_5_moe.apply_rotary_pos_emb_vision = liger_rotary_pos_emb_vision
     if rms_norm:
         modeling_qwen3_5_moe.Qwen3_5MoeRMSNorm = LigerRMSNormForQwen3Next
     if cross_entropy:
@@ -3400,6 +3376,9 @@ def apply_liger_kernel_to_qwen3_5_moe(
             if rms_norm:
                 _patch_rms_norm_module_for_qwen3_5_moe(decoder_layer.input_layernorm)
                 _patch_rms_norm_module_for_qwen3_5_moe(decoder_layer.post_attention_layernorm)
+                if hasattr(decoder_layer, "self_attn"):
+                    _patch_rms_norm_module_for_qwen3_5_moe(decoder_layer.self_attn.q_norm)
+                    _patch_rms_norm_module_for_qwen3_5_moe(decoder_layer.self_attn.k_norm)
 
             if swiglu:
                 _patch_swiglu_module(decoder_layer.mlp.shared_expert, LigerQwen3MoeSwiGLUMLP)
@@ -3485,7 +3464,6 @@ def apply_liger_kernel_to_hunyuan_v1_moe(
     from transformers.models.hunyuan_v1_moe.modeling_hunyuan_v1_moe import HunYuanMoEV1Model
 
     from liger_kernel.transformers.model.hunyuan_v1 import lce_forward as hunyuan_v1_moe_lce_forward
-    from liger_kernel.transformers.swiglu import LigerHunyuanV1SwiGLUMLP
 
     if rope:
         modeling_hunyuan_v1_moe.apply_rotary_pos_emb = liger_rotary_pos_emb
@@ -3505,10 +3483,7 @@ def apply_liger_kernel_to_hunyuan_v1_moe(
             modeling_hunyuan_v1_moe.HunYuanMoEV1ForCausalLM.forward = hunyuan_v1_moe_lce_forward
 
     if swiglu:
-        if IS_TRANSFORMERS_V5_OR_LATER:
-            modeling_hunyuan_v1_moe.HunYuanMoEV1Experts = LigerExperts
-        else:
-            modeling_hunyuan_v1_moe.HunYuanMoEV1MLP = LigerHunyuanV1SwiGLUMLP
+        modeling_hunyuan_v1_moe.HunYuanMoEV1Experts = LigerExperts
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
@@ -3521,14 +3496,194 @@ def apply_liger_kernel_to_hunyuan_v1_moe(
             _patch_rms_norm_module(base_model.norm)
         for decoder_layer in base_model.layers:
             if swiglu:
-                if IS_TRANSFORMERS_V5_OR_LATER:
-                    _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
-                else:
-                    for mlp_expert in decoder_layer.mlp.experts:
-                        _patch_swiglu_module(mlp_expert, LigerHunyuanV1SwiGLUMLP)
+                _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
             if rms_norm:
                 _patch_rms_norm_module(decoder_layer.input_layernorm)
                 _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+
+
+def apply_liger_kernel_to_deepseek_v2(
+    rope: bool = False,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    rms_norm: bool = True,
+    swiglu: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to replace original implementation in HuggingFace DeepSeek-V2 models.
+
+    Requires transformers >= 4.54.0, where the ``deepseek_v2`` module was introduced.
+
+    NOTE: RoPE is not supported for DeepSeek-V2. DeepSeek-V2 uses interleaved partial RoPE
+    that is incompatible with ``liger_rotary_pos_emb``. Passing ``rope=True`` emits a warning
+    and skips the kernel swap.
+
+    NOTE: ``LigerQwen3MoeSwiGLUMLP`` assumes bias-free projections, which matches the default
+    ``mlp_bias=False`` of ``DeepseekV2Config``. Models configured with ``mlp_bias=True`` are
+    not supported by the SwiGLU patch.
+
+    Args:
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is False.
+            Currently unsupported; emits a warning and is a no-op.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+        rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
+        swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
+            Dense MLPs and shared experts (``DeepseekV2MLP``) are replaced with
+            ``LigerQwen3MoeSwiGLUMLP``. Routed experts use the batched ``DeepseekV2Experts``
+            layout and are replaced with ``LigerExperts`` (fused MoE).
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if already loaded.
+            Default is None.
+    """
+    assert not (cross_entropy and fused_linear_cross_entropy), (
+        "cross_entropy and fused_linear_cross_entropy cannot both be True."
+    )
+
+    from transformers.models.deepseek_v2 import modeling_deepseek_v2
+    from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Model
+    from transformers.models.deepseek_v2.modeling_deepseek_v2 import DeepseekV2Moe
+
+    from liger_kernel.transformers.model.deepseek_v2 import lce_forward as deepseek_v2_lce_forward
+    from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
+
+    if rope:
+        logger.warning_once(
+            "rope=True is not supported for DeepSeek-V2: interleaved partial RoPE is "
+            "incompatible with liger_rotary_pos_emb. Skipping rope kernel swap."
+        )
+
+    if rms_norm:
+        modeling_deepseek_v2.DeepseekV2RMSNorm = LigerRMSNorm
+
+    if cross_entropy:
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
+
+    if fused_linear_cross_entropy:
+        if model is not None:
+            model.forward = MethodType(deepseek_v2_lce_forward, model)
+        else:
+            modeling_deepseek_v2.DeepseekV2ForCausalLM.forward = deepseek_v2_lce_forward
+
+    if swiglu:
+        # Dense MLPs and shared experts are DeepseekV2MLP instances in all supported versions.
+        modeling_deepseek_v2.DeepseekV2MLP = LigerQwen3MoeSwiGLUMLP
+        # Routed experts use the batched DeepseekV2Experts layout.
+        modeling_deepseek_v2.DeepseekV2Experts = LigerExperts
+
+    if model is not None:
+        base_model: DeepseekV2Model = getattr(model, model.base_model_prefix, model)
+
+        if rms_norm:
+            _patch_rms_norm_module(base_model.norm)
+        for decoder_layer in base_model.layers:
+            if swiglu:
+                if isinstance(decoder_layer.mlp, DeepseekV2Moe):
+                    _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
+                    if decoder_layer.mlp.shared_experts is not None:
+                        _patch_swiglu_module(decoder_layer.mlp.shared_experts, LigerQwen3MoeSwiGLUMLP)
+                else:
+                    _patch_swiglu_module(decoder_layer.mlp, LigerQwen3MoeSwiGLUMLP)
+            if rms_norm:
+                _patch_rms_norm_module(decoder_layer.input_layernorm)
+                _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+                if decoder_layer.self_attn.q_a_layernorm is not None:
+                    _patch_rms_norm_module(decoder_layer.self_attn.q_a_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.kv_a_layernorm)
+
+
+def apply_liger_kernel_to_deepseek_v3(
+    rope: bool = False,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    rms_norm: bool = True,
+    swiglu: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to replace original implementation in HuggingFace DeepSeek-V3 models.
+
+    NOTE: RoPE is not supported for DeepSeek-V3. DeepSeek-V3 uses interleaved partial RoPE
+    that is incompatible with ``liger_rotary_pos_emb``. Passing ``rope=True`` emits a warning
+    and skips the kernel swap.
+
+    Args:
+        rope (bool): Whether to apply Liger's rotary position embedding. Default is False.
+            Currently unsupported; emits a warning and is a no-op.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+        rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
+        swiglu (bool): Whether to apply Liger's SwiGLU MLP. Default is True.
+            Dense MLPs and shared experts (``DeepseekV3MLP``) are replaced with
+            ``LigerQwen3MoeSwiGLUMLP``. Routed experts use the batched ``DeepseekV3Experts``
+            layout and are replaced with ``LigerExperts`` (fused MoE).
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if already loaded.
+            Default is None.
+    """
+    assert not (cross_entropy and fused_linear_cross_entropy), (
+        "cross_entropy and fused_linear_cross_entropy cannot both be True."
+    )
+
+    from transformers.models.deepseek_v3 import modeling_deepseek_v3
+    from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3Model
+    from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3MoE
+
+    from liger_kernel.transformers.model.deepseek_v3 import lce_forward as deepseek_v3_lce_forward
+    from liger_kernel.transformers.swiglu import LigerQwen3MoeSwiGLUMLP
+
+    if rope:
+        logger.warning_once(
+            "rope=True is not supported for DeepSeek-V3: interleaved partial RoPE is "
+            "incompatible with liger_rotary_pos_emb. Skipping rope kernel swap."
+        )
+
+    if rms_norm:
+        modeling_deepseek_v3.DeepseekV3RMSNorm = LigerRMSNorm
+
+    if cross_entropy:
+        from transformers.loss.loss_utils import nn
+
+        nn.functional.cross_entropy = liger_cross_entropy
+
+    if fused_linear_cross_entropy:
+        if model is not None:
+            model.forward = MethodType(deepseek_v3_lce_forward, model)
+        else:
+            modeling_deepseek_v3.DeepseekV3ForCausalLM.forward = deepseek_v3_lce_forward
+
+    if swiglu:
+        # Dense MLPs and shared experts are DeepseekV3MLP instances in all supported versions.
+        modeling_deepseek_v3.DeepseekV3MLP = LigerQwen3MoeSwiGLUMLP
+        # Routed experts use the batched DeepseekV3Experts layout.
+        modeling_deepseek_v3.DeepseekV3Experts = LigerExperts
+
+    if model is not None:
+        base_model: DeepseekV3Model = getattr(model, model.base_model_prefix, model)
+
+        if rms_norm:
+            _patch_rms_norm_module(base_model.norm)
+        for decoder_layer in base_model.layers:
+            if swiglu:
+                if isinstance(decoder_layer.mlp, DeepseekV3MoE):
+                    _patch_swiglu_module(decoder_layer.mlp.experts, LigerExperts)
+                    if decoder_layer.mlp.shared_experts is not None:
+                        _patch_swiglu_module(decoder_layer.mlp.shared_experts, LigerQwen3MoeSwiGLUMLP)
+                else:
+                    _patch_swiglu_module(decoder_layer.mlp, LigerQwen3MoeSwiGLUMLP)
+            if rms_norm:
+                _patch_rms_norm_module(decoder_layer.input_layernorm)
+                _patch_rms_norm_module(decoder_layer.post_attention_layernorm)
+                if decoder_layer.self_attn.q_a_layernorm is not None:
+                    _patch_rms_norm_module(decoder_layer.self_attn.q_a_layernorm)
+                _patch_rms_norm_module(decoder_layer.self_attn.kv_a_layernorm)
 
 
 def apply_liger_kernel_to_deepseek_v4(
@@ -3686,6 +3841,8 @@ def apply_liger_kernel_to_exaone4(
 
 # Model type corresponds to the keys defined in transformers/models/auto/modeling_auto.py
 MODEL_TYPE_TO_APPLY_LIGER_FN = {
+    "deepseek_v2": apply_liger_kernel_to_deepseek_v2,
+    "deepseek_v3": apply_liger_kernel_to_deepseek_v3,
     "deepseek_v4": apply_liger_kernel_to_deepseek_v4,
     "gemma": apply_liger_kernel_to_gemma,
     "gemma2": apply_liger_kernel_to_gemma2,

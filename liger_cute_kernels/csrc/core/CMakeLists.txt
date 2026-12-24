@@ -17,6 +17,8 @@ file(GLOB_RECURSE LIGER_CUTE_CORE_SOURCES
 # The recursive glob above would otherwise sweep it into the torch-free core and
 # break the build on its `#include <torch/torch.h>`. Keep it out.
 list(FILTER LIGER_CUTE_CORE_SOURCES EXCLUDE REGEX "/src/moe/tune/")
+# Standalone cuBLAS comparison executable, built separately with the tests.
+list(FILTER LIGER_CUTE_CORE_SOURCES EXCLUDE REGEX "/backward_dz_sm100_bench\\.cu$")
 # The legacy TensorView ABI is no longer part of libliger_cute_kernels.so.
 # Tensor-carrying entry points are exported through TVM FFI.
 list(FILTER LIGER_CUTE_CORE_SOURCES EXCLUDE REGEX "/src/tensor_view\\.cpp$")
@@ -104,9 +106,8 @@ if(LIGER_CUTE_ENABLE_SM90_NONRDC_MOE)
         "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
         "-I${CMAKE_CURRENT_SOURCE_DIR}/src/moe"
         "-I${CMAKE_CURRENT_SOURCE_DIR}/src/fused_scaled_linear_cross_entropy"
-        "-I${NVSHMEM_INCLUDE_DIR}"
-        "-I${CUDAToolkit_INCLUDE_DIRS}")
-    foreach(_include_dir IN LISTS CUTLASS_INCLUDE_DIRS)
+        "-I${NVSHMEM_INCLUDE_DIR}")
+    foreach(_include_dir IN LISTS CUDAToolkit_INCLUDE_DIRS CUTLASS_INCLUDE_DIRS)
         list(APPEND _nonrdc_moe_include_args "-I${_include_dir}")
     endforeach()
     file(GLOB_RECURSE _nonrdc_moe_dependencies
@@ -251,7 +252,7 @@ target_include_directories(${LIGER_CUTE_FSLCE_FORWARD_TARGET} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/fused_scaled_linear_cross_entropy)
 target_link_libraries(${LIGER_CUTE_FSLCE_FORWARD_TARGET} PRIVATE
     CUTLASS::CUTLASS
-    CUDA::cudart)
+    CUDA::cudart_static)
 if(LIGER_CUTE_CUDA_ARCH MATCHES "^(100|103)")
     target_link_libraries(${LIGER_CUTE_FSLCE_FORWARD_TARGET} PRIVATE
         NVSHMEM::nvshmem_host
@@ -277,7 +278,7 @@ target_link_libraries(liger_cute_fslce_forward_reduce PRIVATE
     CUTLASS::CUTLASS
     NVSHMEM::nvshmem_host
     NVSHMEM::nvshmem_device
-    CUDA::cudart
+    CUDA::cudart_static
     CUDA::cuda_driver)
 
 add_library(liger_cute_fslce_backward_sm90 OBJECT
@@ -296,7 +297,7 @@ target_include_directories(liger_cute_fslce_backward_sm90 PRIVATE
 target_link_libraries(liger_cute_fslce_backward_sm90 PRIVATE
     CUTLASS::CUTLASS
     NVSHMEM::nvshmem_host
-    CUDA::cudart
+    CUDA::cudart_static
     CUDA::cuda_driver)
 
 add_library(liger_cute_fslce_backward_reduce_sm90 OBJECT
@@ -318,7 +319,7 @@ target_link_libraries(
     liger_cute_fslce_backward_reduce_sm90 PRIVATE
     CUTLASS::CUTLASS
     NVSHMEM::nvshmem_host
-    CUDA::cudart
+    CUDA::cudart_static
     CUDA::cuda_driver)
 
 # The fused SM100 backward is a single persistent cluster-2 kernel. Like the
@@ -357,7 +358,7 @@ if(LIGER_CUTE_CUDA_ARCH MATCHES "^(100|103)")
         CUTLASS::CUTLASS
         NVSHMEM::nvshmem_host
         NVSHMEM::nvshmem_device
-        CUDA::cudart
+        CUDA::cudart_static
         CUDA::cuda_driver)
     # Benchmark-only per-phase launch paths. Same kernel template, one phase
     # bit each. It reaches the pooled symmetric allocator through
@@ -387,7 +388,7 @@ if(LIGER_CUTE_CUDA_ARCH MATCHES "^(100|103)")
         CUTLASS::CUTLASS
         NVSHMEM::nvshmem_host
         NVSHMEM::nvshmem_device
-        CUDA::cudart
+        CUDA::cudart_static
         CUDA::cuda_driver)
     set(LIGER_CUTE_FSLCE_BACKWARD_SM100_OBJECTS
         "$<TARGET_OBJECTS:liger_cute_fslce_backward_sm100>"
@@ -410,6 +411,8 @@ set_target_properties(liger_cute_kernels PROPERTIES
     OUTPUT_NAME liger_cute_kernels
     CUDA_SEPARABLE_COMPILATION ON
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
+    # Keep the core independent of the CUDA runtime shipped with PyTorch.
+    CUDA_RUNTIME_LIBRARY Static
     # Hide everything by default; only LIGER_CUTE_API-tagged symbols are exported.
     CXX_VISIBILITY_PRESET hidden
     CUDA_VISIBILITY_PRESET hidden
@@ -447,7 +450,7 @@ target_link_libraries(liger_cute_kernels PUBLIC
     CUTLASS::CUTLASS
     NVSHMEM::nvshmem_host
     NVSHMEM::nvshmem_device
-    CUDA::cudart
+    CUDA::cudart_static
     CUDA::cuda_driver
     ${CMAKE_DL_LIBS}
     ${TVM_FFI_LDFLAGS}

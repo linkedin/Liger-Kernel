@@ -35,16 +35,14 @@ __device__ __forceinline__ void remote_ring_signal_warp(
 		std::uint64_t* signal,
 		std::uint64_t value,
 		int peer,
-		int qp_handle,
 		int lane) {
 	__syncwarp(kRemoteRingFullWarpMask);
 	if (lane == 0) {
-		nvshmemx_qp_signal_op(
+		nvshmemx_signal_op(
 			signal,
 			value,
 			NVSHMEM_SIGNAL_SET,
-			peer,
-			static_cast<nvshmemx_qp_handle_t>(qp_handle));
+			peer);
 	}
 	__syncwarp(kRemoteRingFullWarpMask);
 }
@@ -55,20 +53,18 @@ __device__ __forceinline__ void remote_ring_put_warp(
 		std::size_t count,
 		std::uint64_t* ready,
 		std::uint64_t value,
-		int peer,
-		int qp_handle) {
+		int peer) {
 	// One blocking warp collective publishes the entire payload and ready
-	// signal through the same QP. Do not fragment the message or add a
+	// signal through the default queue. Do not fragment the message or add a
 	// separate fence, signal, or completion operation.
-	nvshmemx_qp_float_put_signal_warp(
+	nvshmemx_float_put_signal_warp(
 		destination,
 		source,
 		count,
 		ready,
 		value,
 		NVSHMEM_SIGNAL_SET,
-		peer,
-		static_cast<nvshmemx_qp_handle_t>(qp_handle));
+		peer);
 	__syncwarp(kRemoteRingFullWarpMask);
 }
 
@@ -138,8 +134,7 @@ __device__ __forceinline__ float* remote_ring_transport_step_warp(
 		count,
 		remote.ready + slot,
 		value,
-		remote.next_world,
-		remote.qp_handle);
+		remote.next_world);
 
 	if (
 		remote_ring_uses_consumed(remote.size) &&
@@ -152,7 +147,6 @@ __device__ __forceinline__ float* remote_ring_transport_step_warp(
 				operation_suffix,
 				forwarded_step),
 			remote.previous_world,
-			remote.qp_handle,
 			lane);
 	}
 	remote_ring_wait_warp(remote.ready + slot, value, lane);
@@ -173,7 +167,6 @@ __device__ __forceinline__ void remote_ring_finish_warp(
 		remote_ring_signal_value(
 			*launch_epoch, operation_suffix, final_step),
 		remote.previous_world,
-		remote.qp_handle,
 		lane);
 	if (!drain) return;
 

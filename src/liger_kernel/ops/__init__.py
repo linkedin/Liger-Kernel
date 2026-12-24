@@ -24,6 +24,8 @@ The replacement mechanism:
 
 Note: Direct imports from submodules (e.g., from liger_kernel.ops.geglu import ...)
       are NOT affected by the replacement mechanism.
+      Fused linear scaled cross entropy keeps its dispatching frontend in both
+      import paths so request capabilities and explicit pins are resolved per call.
 """
 
 # =============================================================================
@@ -43,6 +45,9 @@ from liger_kernel.ops.experimental.embedding import LigerEmbeddingFunction  # no
 from liger_kernel.ops.fused_add_rms_norm import LigerFusedAddRMSNormFunction  # noqa: F401
 from liger_kernel.ops.fused_add_rms_norm import fused_add_rms_norm_backward  # noqa: F401
 from liger_kernel.ops.fused_add_rms_norm import fused_add_rms_norm_forward  # noqa: F401
+from liger_kernel.ops.fused_ce_tvd import LigerFusedCETVDFunction  # noqa: F401
+from liger_kernel.ops.fused_ce_tvd import fused_ce_tvd_backward  # noqa: F401
+from liger_kernel.ops.fused_ce_tvd import fused_ce_tvd_forward  # noqa: F401
 from liger_kernel.ops.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyFunction  # noqa: F401
 from liger_kernel.ops.fused_linear_cross_entropy import fused_linear_cross_entropy_backward  # noqa: F401
 from liger_kernel.ops.fused_linear_cross_entropy import fused_linear_cross_entropy_forward  # noqa: F401
@@ -56,6 +61,9 @@ from liger_kernel.ops.fused_linear_scaled_cross_entropy import LigerFusedLinearS
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import (
     LigerFusedLinearScaledCrossEntropyTPFunction,  # noqa: F401
 )
+from liger_kernel.ops.fused_linear_score_centering import ISCorrection  # noqa: F401
+from liger_kernel.ops.fused_linear_score_centering import LigerFusedLinearScoreCenteringFunction  # noqa: F401
+from liger_kernel.ops.fused_linear_score_centering import fused_linear_score_centering  # noqa: F401
 from liger_kernel.ops.fused_moe import LigerFusedMoEFunction  # noqa: F401
 from liger_kernel.ops.fused_neighborhood_attention import LigerFusedNeighborhoodAttentionFunction  # noqa: F401
 from liger_kernel.ops.geglu import LigerGELUMulFunction  # noqa: F401
@@ -92,6 +100,7 @@ from liger_kernel.ops.rms_norm import LigerRMSNormFunction  # noqa: F401
 from liger_kernel.ops.rms_norm import rms_norm_backward  # noqa: F401
 from liger_kernel.ops.rms_norm import rms_norm_forward  # noqa: F401
 from liger_kernel.ops.rope import LigerRopeFunction  # noqa: F401
+from liger_kernel.ops.rope import LigerStridedRopeFunction  # noqa: F401
 from liger_kernel.ops.rope import rope_backward  # noqa: F401
 from liger_kernel.ops.rope import rope_forward  # noqa: F401
 from liger_kernel.ops.softmax import LigerSoftmaxFunction  # noqa: F401
@@ -184,6 +193,9 @@ def _replace_with_impl_ops():
 
         # Replace or add to this module's globals.
         for name in names_to_export:
+            # FLSCE resolves request capabilities and explicit pins at call time.
+            if name == "LigerFusedLinearScaledCrossEntropyFunction":
+                continue
             globals()[name] = getattr(impl_ops, name)
 
     except ImportError:
