@@ -83,6 +83,7 @@ from liger_kernel.ops._nvidia_shared import cutile_compiler_available as _cutile
 from liger_kernel.ops._nvidia_shared import next_pow2 as _next_pow2
 from liger_kernel.ops._nvidia_shared import num_sms as _num_sms
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
+from liger_kernel.ops.utils import device_context
 
 # Backward kernels above this tile width risk spilling on Blackwell (the live
 # working set is ~24 B/element × 9 vectors (x, dy, x_hat, wdy, w, dw, db, dx,
@@ -107,7 +108,8 @@ def _launch(device: torch.device, grid, kernel, args) -> None:
     GPU. Mirrors ``ops/cutile/ops/fused_linear_cross_entropy.py``.
     """
     with torch.cuda.device(device):
-        ct.launch(torch.cuda.current_stream(device), grid, kernel, args)
+        with device_context(device):
+            ct.launch(torch.cuda.current_stream(device), grid, kernel, args)
 
 
 def _select_mode(mode: Optional[str], n_rows: int, n_cols: int, device: torch.device) -> str:

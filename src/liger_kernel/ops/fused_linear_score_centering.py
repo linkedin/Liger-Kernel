@@ -8,6 +8,7 @@ import triton.language as tl
 
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
+from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.utils import infer_device
 
@@ -299,31 +300,32 @@ def fused_linear_score_centering_forward(
         if bias is not None:
             logits_chunk = logits_chunk + bias
 
-        _score_centering_kernel[(end - start,)](
-            logits_chunk,
-            logits_chunk.stride(0),
-            ids[start:end],
-            ids.stride(0),
-            sampler_token_logps[start:end],
-            sampler_topk_logps[start:end],
-            sampler_topk_logps.stride(0),
-            advantages[start:end],
-            loss_1d[start:end],
-            entropy_1d[start:end],
-            kl_head_1d[start:end],
-            masked_1d[start:end],
-            V,
-            n_head,
-            1.0 / temperature,
-            1.0 / normalizer,
-            eps,
-            SCORE_CENTER=score_center,
-            HAS_GRADIENTS=compute_grad_input or compute_grad_weight or compute_grad_bias,
-            BLOCK_SIZE=min(MAX_FUSED_SIZE, triton.next_power_of_2(V)),
-            BLOCK_HEAD=triton.next_power_of_2(max(n_head, 1)),
-            num_warps=32 if not is_hip() else 16,
-            **correction_flags,
-        )
+        with device_context(_input.device):
+            _score_centering_kernel[(end - start,)](
+                logits_chunk,
+                logits_chunk.stride(0),
+                ids[start:end],
+                ids.stride(0),
+                sampler_token_logps[start:end],
+                sampler_topk_logps[start:end],
+                sampler_topk_logps.stride(0),
+                advantages[start:end],
+                loss_1d[start:end],
+                entropy_1d[start:end],
+                kl_head_1d[start:end],
+                masked_1d[start:end],
+                V,
+                n_head,
+                1.0 / temperature,
+                1.0 / normalizer,
+                eps,
+                SCORE_CENTER=score_center,
+                HAS_GRADIENTS=compute_grad_input or compute_grad_weight or compute_grad_bias,
+                BLOCK_SIZE=min(MAX_FUSED_SIZE, triton.next_power_of_2(V)),
+                BLOCK_HEAD=triton.next_power_of_2(max(n_head, 1)),
+                num_warps=32 if not is_hip() else 16,
+                **correction_flags,
+            )
         grad_logits_chunk = logits_chunk
 
         if compute_grad_input:

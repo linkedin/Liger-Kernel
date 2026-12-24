@@ -56,6 +56,7 @@ from cutlass.utils.blackwell_helpers import get_smem_store_op
 from cutlass.utils.blackwell_helpers import get_tmem_load_op
 
 from liger_kernel.ops.cutedsl.ops.utils import torch2cute_dtype_map
+from liger_kernel.ops.utils import device_context
 
 try:
     import tvm_ffi  # noqa: F401
@@ -1124,14 +1125,15 @@ def _run_epilogue_gemm(a, b, out, epilogue, epilogue_fragments, b_stacked=False)
                 compiled = cute.compile(_host, *compile_args, options=options)
         _COMPILE_CACHE[key] = compiled
 
-    if _TVM_FFI_AVAILABLE:
-        compiled(a, b, out, current_stream)
-    else:
-        m_a = _matrix_tensor(a)
-        m_b = _matrix_tensor(b)
-        m_out = _dynamic_tensor(out, leading_dim=1, assumed_align=16)
-        stream = _driver_stream(current_stream)
-        compiled(m_a, m_b, m_out, stream)
+    with device_context(a.device):
+        if _TVM_FFI_AVAILABLE:
+            compiled(a, b, out, current_stream)
+        else:
+            m_a = _matrix_tensor(a)
+            m_b = _matrix_tensor(b)
+            m_out = _dynamic_tensor(out, leading_dim=1, assumed_align=16)
+            stream = _driver_stream(current_stream)
+            compiled(m_a, m_b, m_out, stream)
 
 
 def run_epilogue_gemm(a, b, out, epilogue):

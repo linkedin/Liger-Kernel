@@ -2,6 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
+from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import exp_excess
 from liger_kernel.ops.utils import expm1
 from liger_kernel.ops.utils import target_nll
@@ -79,20 +80,21 @@ def fused_selective_log_softmax(logits: torch.Tensor, input_ids: torch.Tensor, t
         mask = mask[:, -L:]
     log_p = torch.zeros(B, L, dtype=torch.float32, device=logits.device)
     kwargs = {"BLOCK_N": 2048, "num_stages": 4, "num_warps": 1}
-    _selective_log_softmax_kernel[(B, L)](
-        logits,
-        input_ids,
-        log_p,
-        mask,
-        temperature,
-        input_ids.stride(0),
-        input_ids.stride(1),
-        mask.stride(0) if mask is not None else 0,
-        mask.stride(1) if mask is not None else 0,
-        L,
-        N,
-        **kwargs,
-    )
+    with device_context(logits.device):
+        _selective_log_softmax_kernel[(B, L)](
+            logits,
+            input_ids,
+            log_p,
+            mask,
+            temperature,
+            input_ids.stride(0),
+            input_ids.stride(1),
+            mask.stride(0) if mask is not None else 0,
+            mask.stride(1) if mask is not None else 0,
+            L,
+            N,
+            **kwargs,
+        )
     return log_p
 
 
@@ -761,33 +763,34 @@ class GrpoLossFunction(torch.autograd.Function):
             # Token-level: use optimized Triton kernel with LOSS_TYPE branching
             kwargs = {"BLOCK_N": 2048, "num_stages": 2, "num_warps": 1}
             logp = torch.zeros_like(loss)
-            _grpo_loss_fwd_kernel[(B, L)](
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                completion_mask,
-                advantages,
-                vllm_is_ratio_ptr,
-                vllm_is_ratio_stride,
-                phi_seq,  # PHI_SEQ (B,) for VESPO, None otherwise
-                loss,
-                logp,
-                kl,
-                is_clipped,
-                temperature,
-                beta,
-                eps_low,
-                eps_high,
-                loss_type_int,
-                sapo_temperature_pos,
-                sapo_temperature_neg,
-                delta_val,
-                use_bias_correction_kl,
-                L,
-                N,
-                **kwargs,
-            )
+            with device_context(logits.device):
+                _grpo_loss_fwd_kernel[(B, L)](
+                    logits,
+                    old_logp,
+                    ref_logp,
+                    completion_ids,
+                    completion_mask,
+                    advantages,
+                    vllm_is_ratio_ptr,
+                    vllm_is_ratio_stride,
+                    phi_seq,  # PHI_SEQ (B,) for VESPO, None otherwise
+                    loss,
+                    logp,
+                    kl,
+                    is_clipped,
+                    temperature,
+                    beta,
+                    eps_low,
+                    eps_high,
+                    loss_type_int,
+                    sapo_temperature_pos,
+                    sapo_temperature_neg,
+                    delta_val,
+                    use_bias_correction_kl,
+                    L,
+                    N,
+                    **kwargs,
+                )
             ctx.save_for_backward(
                 logits,
                 old_logp,
@@ -960,33 +963,34 @@ class GrpoLossFunction(torch.autograd.Function):
             )
         else:
             # Token-level backward kernel with LOSS_TYPE branching
-            _grpo_loss_bwd_kernel[(B, L)](
-                dloss,
-                dlogits,
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                advantages,
-                completion_mask,
-                logp,
-                vllm_is_ratio,
-                vllm_is_ratio_stride,
-                phi_seq,
-                temperature,
-                beta,
-                eps_low,
-                eps_high,
-                loss_type_int,
-                sapo_temperature_pos,
-                sapo_temperature_neg,
-                delta_val,
-                use_bias_correction_kl,
-                *dloss.stride(),
-                L,
-                N,
-                **kwargs,
-            )
+            with device_context(logits.device):
+                _grpo_loss_bwd_kernel[(B, L)](
+                    dloss,
+                    dlogits,
+                    logits,
+                    old_logp,
+                    ref_logp,
+                    completion_ids,
+                    advantages,
+                    completion_mask,
+                    logp,
+                    vllm_is_ratio,
+                    vllm_is_ratio_stride,
+                    phi_seq,
+                    temperature,
+                    beta,
+                    eps_low,
+                    eps_high,
+                    loss_type_int,
+                    sapo_temperature_pos,
+                    sapo_temperature_neg,
+                    delta_val,
+                    use_bias_correction_kl,
+                    *dloss.stride(),
+                    L,
+                    N,
+                    **kwargs,
+                )
 
         dlogits[:, -1, :] = 0
         # Return gradients for all forward inputs: dlogits + 21 None for non-differentiable params

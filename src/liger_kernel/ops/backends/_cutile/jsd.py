@@ -44,6 +44,7 @@ from liger_kernel.backends import register_op
 from liger_kernel.ops._nvidia_shared import cutile_compiler_available as _cutile_compiler_available
 from liger_kernel.ops._nvidia_shared import next_pow2 as _next_pow2
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
+from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
 
 _ConstFloat = ct.Constant[float]
@@ -162,24 +163,25 @@ def _launch_jsd_kernel(
     # process-current one. Mirrors ops/cutile/ops/fused_linear_cross_entropy.py.
     device = student_prob.device
     with torch.cuda.device(device):
-        ct.launch(
-            torch.cuda.current_stream(device),
-            (BT, 1, 1),
-            _jsd_kernel_ct,
-            (
-                student_prob,
-                teacher_prob,
-                loss,
-                dx,
-                label_arg,
-                float(beta),
-                inv_n_non_ignore,
-                int(ignore_index),
-                int(V),
-                int(BLOCK_SIZE),
-                int(has_label),
-            ),
-        )
+        with device_context(student_prob.device):
+            ct.launch(
+                torch.cuda.current_stream(device),
+                (BT, 1, 1),
+                _jsd_kernel_ct,
+                (
+                    student_prob,
+                    teacher_prob,
+                    loss,
+                    dx,
+                    label_arg,
+                    float(beta),
+                    inv_n_non_ignore,
+                    int(ignore_index),
+                    int(V),
+                    int(BLOCK_SIZE),
+                    int(has_label),
+                ),
+            )
     return loss, dx
 
 

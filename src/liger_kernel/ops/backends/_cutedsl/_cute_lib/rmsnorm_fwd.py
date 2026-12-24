@@ -41,6 +41,8 @@ from cutlass import Float32
 from cutlass import const_expr
 from torch import Tensor
 
+from liger_kernel.ops.utils import device_context
+
 from . import copy_utils
 from . import layout_utils
 from .compile_utils import make_fake_tensor as fake_tensor
@@ -443,20 +445,21 @@ def _run_fwd(
     dtype, out_dtype, weight_dtype, bias_dtype, res_dtype, res_out_dtype = [
         torch2cute_dtype_map[t.dtype] if t is not None else None for t in [x, out, weight, bias, residual, residual_out]
     ]
-    _compile_fwd(
-        dtype,
-        out_dtype,
-        res_dtype,
-        weight_dtype,
-        bias_dtype,
-        res_out_dtype,
-        N,
-        rstd is not None,
-        mean is not None,
-        is_layernorm,
-        per_head,
-        weight_offset,
-    )(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
+    with device_context(x.device):
+        _compile_fwd(
+            dtype,
+            out_dtype,
+            res_dtype,
+            weight_dtype,
+            bias_dtype,
+            res_out_dtype,
+            N,
+            rstd is not None,
+            mean is not None,
+            is_layernorm,
+            per_head,
+            weight_offset,
+        )(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
 
 
 # ===========================================================================

@@ -55,6 +55,7 @@ from liger_kernel.ops._nvidia_shared import cutile_compiler_available as _cutile
 from liger_kernel.ops._nvidia_shared import next_pow2 as _next_pow2
 from liger_kernel.ops._nvidia_shared import num_sms as _num_sms
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
+from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
 
 _ConstInt = ct.Constant[int]
@@ -78,7 +79,8 @@ def _launch(device: torch.device, grid, kernel, args) -> None:
     GPU. Mirrors ``ops/cutile/ops/fused_linear_cross_entropy.py``.
     """
     with torch.cuda.device(device):
-        ct.launch(torch.cuda.current_stream(device), grid, kernel, args)
+        with device_context(device):
+            ct.launch(torch.cuda.current_stream(device), grid, kernel, args)
 
 
 # ===========================================================================

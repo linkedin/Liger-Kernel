@@ -10,6 +10,7 @@ from packaging.version import Version
 
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
+from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import element_mul_kernel
 from liger_kernel.ops.utils import expm1
 from liger_kernel.ops.utils import is_hip
@@ -369,23 +370,24 @@ def fused_linear_jsd_forward(
         teacher_logits_chunk = teacher_logits_chunk / temperature
         n_rows = end_idx - start_idx
         loss_chunk = torch.empty(n_rows, dtype=torch.float32, device=device)
-        _jsd_kernel[(n_rows,)](
-            student_logits_chunk,
-            teacher_logits_chunk,
-            student_logits_chunk.stride(0),
-            teacher_logits_chunk.stride(0),
-            loss_chunk,
-            shift_labels[start_idx:end_idx] if has_label else loss_chunk,
-            n_non_ignore,
-            V,
-            log_beta,
-            log1m_beta,
-            ignore_index=ignore_index,
-            MODE=mode,
-            HAS_LABEL=has_label,
-            BLOCK_SIZE=min(_JSD_BLOCK_SIZE, triton.next_power_of_2(V)),
-            num_warps=16 if not is_hip() else 8,
-        )
+        with device_context(device):
+            _jsd_kernel[(n_rows,)](
+                student_logits_chunk,
+                teacher_logits_chunk,
+                student_logits_chunk.stride(0),
+                teacher_logits_chunk.stride(0),
+                loss_chunk,
+                shift_labels[start_idx:end_idx] if has_label else loss_chunk,
+                n_non_ignore,
+                V,
+                log_beta,
+                log1m_beta,
+                ignore_index=ignore_index,
+                MODE=mode,
+                HAS_LABEL=has_label,
+                BLOCK_SIZE=min(_JSD_BLOCK_SIZE, triton.next_power_of_2(V)),
+                num_warps=16 if not is_hip() else 8,
+            )
         total_loss = total_loss + loss_chunk.sum()
         student_logits_chunk = student_logits_chunk / temperature
         # now we traverse back to grad w.r.t. input to `lm_head` and grad
@@ -440,28 +442,30 @@ def fused_linear_jsd_backward(grad_output, grad_input, grad_weight):
     n_rows = BT
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
 
-    element_mul_kernel[(n_rows,)](
-        grad_input,
-        grad_input.stride(-2),
-        grad_output,
-        H,
-        BLOCK_SIZE=BLOCK_SIZE,
-        X_col_stride=grad_input.stride(-1),
-        num_warps=32 if not is_hip() else 16,
-    )
+    with device_context(grad_input.device):
+        element_mul_kernel[(n_rows,)](
+            grad_input,
+            grad_input.stride(-2),
+            grad_output,
+            H,
+            BLOCK_SIZE=BLOCK_SIZE,
+            X_col_stride=grad_input.stride(-1),
+            num_warps=32 if not is_hip() else 16,
+        )
 
     if grad_weight is not None:
         V, H = grad_weight.shape
         n_rows = V
-        element_mul_kernel[(n_rows,)](
-            grad_weight,
-            grad_weight.stride(-2),
-            grad_output,
-            H,
-            BLOCK_SIZE=BLOCK_SIZE,
-            X_col_stride=grad_weight.stride(-1),
-            num_warps=32 if not is_hip() else 16,
-        )
+        with device_context(grad_weight.device):
+            element_mul_kernel[(n_rows,)](
+                grad_weight,
+                grad_weight.stride(-2),
+                grad_output,
+                H,
+                BLOCK_SIZE=BLOCK_SIZE,
+                X_col_stride=grad_weight.stride(-1),
+                num_warps=32 if not is_hip() else 16,
+            )
 
     return grad_input, grad_weight
 

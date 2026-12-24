@@ -79,6 +79,7 @@ from liger_kernel.ops.fused_linear_scaled_cross_entropy import _scaled_ce_output
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import _validate_accum_dtype
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
+from liger_kernel.ops.utils import device_context
 
 # The forward and every backward phase tile the hidden dimension by 64, so one
 # padding of H covers the full operation.
@@ -195,21 +196,22 @@ def fused_scaled_cross_entropy_forward(
     target = target.contiguous()
 
     selected_kwargs = {"selected_token_ids": selected_token_ids} if selected_token_ids is not None else {}
-    outputs = scaled_ce_forward_fragment(
-        x_padded,
-        weight_padded,
-        target,
-        temperature,
-        ignore_index,
-        return_entropy,
-        config=_select_forward_config(
-            x_padded.shape[0],
-            x_padded.shape[1],
-            weight_padded.shape[0],
+    with device_context(_input.device):
+        outputs = scaled_ce_forward_fragment(
+            x_padded,
+            weight_padded,
+            target,
+            temperature,
+            ignore_index,
             return_entropy,
-        ),
-        **selected_kwargs,
-    )
+            config=_select_forward_config(
+                x_padded.shape[0],
+                x_padded.shape[1],
+                weight_padded.shape[0],
+                return_entropy,
+            ),
+            **selected_kwargs,
+        )
     nll, entropy, lse = outputs[:3]
     result = (nll, entropy, lse, x_padded, weight_padded, hidden_size)
     return result + (outputs[3],) if selected_token_ids is not None else result
@@ -256,23 +258,24 @@ def fused_scaled_cross_entropy_backward(
         selected_scale = (grad_selected.detach().to(torch.float32) / temperature).contiguous()
     total_m_tiles = (tokens + BACKWARD_M_TILE - 1) // BACKWARD_M_TILE
     m_tiles_per_wave = min(BACKWARD_M_TILES_PER_WAVE, total_m_tiles)
-    return fused_backward_one_kernel(
-        scale,
-        x_padded,
-        weight_padded,
-        target,
-        lse,
-        entropy,
-        entropy_scale,
-        ignore_index,
-        hidden_size,
-        input_dtype,
-        temperature,
-        config=FusedBackwardConfig(m_tiles_per_wave=m_tiles_per_wave),
-        selected_token_ids=selected_token_ids,
-        selected_grad=selected_scale,
-        accum_dtype=accum_dtype,
-    )
+    with device_context(x_padded.device):
+        return fused_backward_one_kernel(
+            scale,
+            x_padded,
+            weight_padded,
+            target,
+            lse,
+            entropy,
+            entropy_scale,
+            ignore_index,
+            hidden_size,
+            input_dtype,
+            temperature,
+            config=FusedBackwardConfig(m_tiles_per_wave=m_tiles_per_wave),
+            selected_token_ids=selected_token_ids,
+            selected_grad=selected_scale,
+            accum_dtype=accum_dtype,
+        )
 
 
 class LigerFusedScaledCrossEntropySM90Function(torch.autograd.Function):
