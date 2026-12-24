@@ -413,8 +413,11 @@ def cross_entropy_forward(
         assert torch.is_floating_point(weight), (
             f"If given, weight has to be a Tensor of floating point dtype. Got: {weight.dtype}"
         )
-        sum_non_ignore_weight = torch.gather(weight, dim=0, index=target.masked_select(target_mask)).sum().item()
-        weight_sum = weight.sum().item()
+        # Sum in fp32: in fp16 the sum overflows to inf past 65504.
+        sum_non_ignore_weight = (
+            torch.gather(weight, dim=0, index=target.masked_select(target_mask)).sum(dtype=torch.float32).item()
+        )
+        weight_sum = weight.sum(dtype=torch.float32).item()
         # ensure weight is contiguous
         if weight.stride(-1) != 1:
             weight = weight.contiguous()
