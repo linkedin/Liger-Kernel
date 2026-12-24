@@ -53,15 +53,28 @@ def fixed_fused_linear_cross_entropy(
         **kwargs,
     )
 
-    loss, _, token_accuracy, predicted_tokens = unpack_cross_entropy_result(result)
+    loss, z_loss, token_accuracy, predicted_tokens = unpack_cross_entropy_result(result)
 
     if reduction == "sum":
         loss = loss / num_items_in_batch
+        if z_loss is not None:
+            z_loss = z_loss / num_items_in_batch
 
-    if return_token_accuracy or return_predicted_tokens:
-        return CrossEntropyOutput(loss=loss, token_accuracy=token_accuracy, predicted_tokens=predicted_tokens)
+    if z_loss is not None or return_token_accuracy or return_predicted_tokens:
+        return CrossEntropyOutput(
+            loss=loss,
+            z_loss=z_loss,
+            token_accuracy=token_accuracy,
+            predicted_tokens=predicted_tokens,
+        )
 
     return loss
+
+
+# Parameters of F.liger_fused_linear_cross_entropy that fixed_fused_linear_cross_entropy
+# already binds explicitly (positional or dedicated kwargs), so forwarding them from
+# LigerForCausalLMLoss's **kwargs would raise TypeError for duplicate arguments.
+_BOUND_FLCE_PARAMS = frozenset({"input", "weight", "target", "reduction", "softcap"})
 
 
 def LigerForCausalLMLoss(
@@ -77,9 +90,10 @@ def LigerForCausalLMLoss(
     return_predicted_tokens: bool = False,
     **kwargs,
 ):
-    # Filter out inapplicable kwargs to liger_fused_linear_cross_entropy
+    # Filter out inapplicable kwargs and arguments already bound explicitly by
+    # fixed_fused_linear_cross_entropy.
     applicable_params = inspect.signature(F.liger_fused_linear_cross_entropy).parameters
-    kwargs = {k: v for k, v in kwargs.items() if k in applicable_params}
+    kwargs = {k: v for k, v in kwargs.items() if k in applicable_params and k not in _BOUND_FLCE_PARAMS}
 
     # Skip upcast since intermediate values for the loss are all fp32 in kernel
     if shift_labels is None:
@@ -87,9 +101,10 @@ def LigerForCausalLMLoss(
         labels = nn.functional.pad(labels, (0, 1), value=ignore_index)
         shift_labels = labels[..., 1:].contiguous()
 
-    # Flatten the tokens
-    hidden_states = hidden_states.view(-1, hidden_size)
-    shift_labels = shift_labels.view(-1)
+    # Flatten the tokens (use .contiguous() so non-contiguous slices such as
+    # logits_to_keep > 0 or pre-sliced shift_labels do not fail .view()).
+    hidden_states = hidden_states.contiguous().view(-1, hidden_size)
+    shift_labels = shift_labels.contiguous().view(-1)
     # Enable model parallelism
     shift_labels = shift_labels.to(hidden_states.device)
     result = fixed_fused_linear_cross_entropy(
