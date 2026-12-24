@@ -41,6 +41,24 @@ def test_embedding_repeated_indices_cuda(dtype, index_dtype, count, mixed):
     torch.testing.assert_close(layer.weight.grad.cpu(), expected.to(dtype), rtol=0, atol=0)
 
 
+@pytest.mark.skipif(device != "cuda" or torch.version.hip is not None, reason="CUDA embedding backward")
+@pytest.mark.parametrize("count", [4095, 4096, 65537])
+def test_embedding_sorted_cuda(count):
+    # Cover both sides of the sort-key conversion and more IDs than fit in grid.y.
+    # Use distinct columns and a partial last tile to catch misplaced writes.
+    vocab_size, width = 65539, 67
+    ids = torch.randint(vocab_size, (count,), dtype=torch.int64)
+    ids[::4] = vocab_size - 1
+    ids[1::8] = 0
+    grad = torch.randint(-3, 4, (count, width)).to(torch.float16)
+    expected = torch.zeros(vocab_size, width, dtype=torch.float32)
+    expected.index_add_(0, ids, grad.float())
+
+    layer = LigerEmbedding(vocab_size, width).to(device=device, dtype=torch.float16)
+    layer(ids.to(device)).backward(grad.to(device))
+    torch.testing.assert_close(layer.weight.grad.cpu(), expected.half(), rtol=0, atol=0)
+
+
 @pytest.mark.skip(reason="LigerEmbedding is under experimentation")
 @pytest.mark.parametrize(
     "num_embeddings, embedding_dim, padding_idx",

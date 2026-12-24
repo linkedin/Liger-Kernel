@@ -93,9 +93,13 @@ def _embedding_backward_grouped(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
 ):
-    start = tl.program_id(0)
-    row = tl.load(keys_ptr + start).to(tl.int64)
-    columns = tl.program_id(1) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    # Schedule neighboring column tiles of the same row together. Keep the
+    # launch 2D so a long sequence need not fit in grid.y.
+    pid = tl.program_id(1).to(tl.int64) * num_indices + tl.program_id(0)
+    tiles: tl.constexpr = tl.cdiv(embedding_dim, BLOCK_SIZE_N)
+    start = pid // tiles
+    row = tl.load(keys_ptr + start)
+    columns = (pid % tiles) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     mask = columns < embedding_dim
     if order_ptr is None:
         # Small inputs fit in one tile. Find all matches directly, without sorting.
@@ -130,7 +134,11 @@ def _embedding_backward_grouped(
             acc += tl.sum(block.to(tl.float32), axis=0)
             pos += BLOCK_SIZE_M
 
-    tl.store(weight_grad_ptr + row * embedding_dim + columns, acc.to(weight_grad_ptr.dtype.element_ty), mask=mask)
+    tl.store(
+        weight_grad_ptr + row.to(tl.int64) * embedding_dim + columns,
+        acc.to(weight_grad_ptr.dtype.element_ty),
+        mask=mask,
+    )
 
 
 class LigerEmbeddingFunction(torch.autograd.Function):
@@ -189,12 +197,29 @@ class LigerEmbeddingFunction(torch.autograd.Function):
         if cuda_low_precision and (small or n_elements * 16 < embedding_table.numel()):
             if n_elements == 0:
                 return torch.zeros_like(embedding_table), None
-            keys, order = (indices, None) if small else torch.sort(indices, stable=True)
+            keys, order = indices, None
+            if not small:
+                # Narrow only the sort keys, never the permutation or the table offsets.
+                # For short inputs the conversion costs more than it saves.
+                if n_elements >= 4096 and embedding_table.shape[0] <= 2**31:
+                    keys = keys.int()
+                keys, order = torch.sort(keys, stable=True)
             grad_weight = torch.zeros_like(embedding_table)
-            tile = min(128, triton.next_power_of_2(embedding_dim))
+            # One warp per sorted tile avoids cross-warp reductions on short runs.
+            # Keep the wider tile when needed to fit the CUDA grid.y limit.
+            narrow = not small and embedding_dim <= 64 * 65535
+            tile = min(64 if narrow else 128, triton.next_power_of_2(embedding_dim))
             rows = triton.next_power_of_2(n_elements) if small else 128
             _embedding_backward_grouped[(n_elements, triton.cdiv(embedding_dim, tile))](
-                grad_output, keys, order, grad_weight, n_elements, embedding_dim, tile, rows
+                grad_output,
+                keys,
+                order,
+                grad_weight,
+                n_elements,
+                embedding_dim,
+                tile,
+                rows,
+                num_warps=1 if narrow else 4,
             )
             return grad_weight, None
 
