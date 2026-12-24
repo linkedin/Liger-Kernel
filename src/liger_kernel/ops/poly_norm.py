@@ -54,8 +54,8 @@ def _poly_norm_forward_kernel(
     X_ptr += row_idx * X_row_stride
     RSTD_ptr += row_idx * RSTD_row_stride
 
-    # Load input row
-    X_row = tl.load(X_ptr + col_offsets, mask=mask, other=0.0)
+    # Load input row; compute in fp32 (sum(x^6) overflows fp16 at hidden size ~4096)
+    X_row = tl.load(X_ptr + col_offsets, mask=mask, other=0.0).to(tl.float32)
 
     # Load weights and bias
     w0 = tl.load(W_ptr + 0)
@@ -70,7 +70,7 @@ def _poly_norm_forward_kernel(
 
     # Compute norm(x³): norm(u) = u * rsqrt(mean(u²) + eps)
     # Force fp32 eps: Inductor may use fp64 under torch.compile and tank throughput.
-    eps = eps.to(tl.float32)
+    eps = tl.cast(eps, tl.float32)
 
     mean_square_3 = tl.sum(X_pow3 * X_pow3, axis=0) / n_cols
     rstd_3 = rsqrt(mean_square_3 + eps)

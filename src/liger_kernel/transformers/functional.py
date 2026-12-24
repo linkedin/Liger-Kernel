@@ -9,6 +9,7 @@ from liger_kernel.ops import LigerDyTFunction
 from liger_kernel.ops import LigerFusedAddRMSNormFunction
 from liger_kernel.ops import LigerFusedLinearCrossEntropyFunction
 from liger_kernel.ops import LigerFusedLinearJSDFunction
+from liger_kernel.ops import LigerFusedLinearKLDivFunction
 from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyTPFunction
 from liger_kernel.ops import LigerFusedNeighborhoodAttentionFunction
 from liger_kernel.ops import LigerGELUMulFunction
@@ -30,6 +31,7 @@ from liger_kernel.ops import LigerSiLUMulFunction
 from liger_kernel.ops import LigerSoftmaxFunction
 from liger_kernel.ops import LigerSparsemaxFunction
 from liger_kernel.ops import LigerTVDLossFunction
+from liger_kernel.ops import fused_linear_score_centering
 
 
 @dataclass
@@ -56,6 +58,8 @@ def liger_cross_entropy(
     return_z_loss: bool = False,
     return_token_accuracy: bool = False,
     return_predicted_tokens: bool = False,
+    loss_dtype: Optional[torch.dtype] = None,
+    in_place: bool = False,
 ):
     loss, z_loss, token_accuracy, predicted_tokens = LigerCrossEntropyFunction.apply(
         input,
@@ -69,6 +73,8 @@ def liger_cross_entropy(
         return_z_loss,
         return_token_accuracy,
         return_predicted_tokens,
+        loss_dtype,
+        in_place,
     )
 
     if not return_z_loss and not return_token_accuracy and not return_predicted_tokens:
@@ -95,6 +101,7 @@ def liger_fused_linear_cross_entropy(
     use_token_scaling: bool = False,
     return_token_accuracy: bool = False,
     return_predicted_tokens: bool = False,
+    chunk_mem_const: int = 1,
 ):
     apply_args = (
         input,
@@ -114,7 +121,7 @@ def liger_fused_linear_cross_entropy(
         return_predicted_tokens,
     )
     if getattr(LigerFusedLinearCrossEntropyFunction, "supports_inner_impl_dispatch", False):
-        apply_args += (None, None)
+        apply_args += (None, None, chunk_mem_const)
     loss, z_loss, token_accuracy, predicted_tokens = LigerFusedLinearCrossEntropyFunction.apply(*apply_args)
 
     if not return_z_loss and not return_token_accuracy and not return_predicted_tokens:
@@ -134,8 +141,9 @@ def liger_fused_linear_scaled_cross_entropy_tp(
     ignore_index: int = -100,
     tiles_per_reduce: int = 1,
     return_entropy: bool = False,
+    accum_dtype: Optional[torch.dtype] = None,
 ):
-    """Return per-token TP negative log-likelihood and optional entropy."""
+    """Return per-token TP NLL/entropy; optionally accumulate dW in FP32."""
     return LigerFusedLinearScaledCrossEntropyTPFunction.apply(
         input,
         weight,
@@ -145,6 +153,7 @@ def liger_fused_linear_scaled_cross_entropy_tp(
         ignore_index,
         tiles_per_reduce,
         return_entropy,
+        accum_dtype,
     )
 
 
@@ -171,6 +180,66 @@ def liger_fused_linear_jsd(
         accum_dtype,
         None,
         None,
+    )
+
+
+def liger_fused_linear_score_centering(
+    _input,
+    weight,
+    selected_token_ids,
+    attention_mask,
+    advantages,
+    sampler_token_logps,
+    sampler_topk_ids,
+    sampler_topk_logps,
+    bias=None,
+    score_center: bool = True,
+    correction=None,
+    temperature: float = 1.0,
+    eps: float = 1e-6,
+    num_items_in_batch=None,
+    chunk_size=None,
+):
+    return fused_linear_score_centering(
+        _input,
+        weight,
+        selected_token_ids,
+        attention_mask,
+        advantages,
+        sampler_token_logps,
+        sampler_topk_ids,
+        sampler_topk_logps,
+        bias,
+        score_center,
+        correction,
+        temperature,
+        eps,
+        num_items_in_batch,
+        chunk_size,
+    )
+
+
+def liger_fused_linear_kl_div(
+    student_input,
+    student_weight,
+    target,
+    shift_labels=None,
+    reduction: str = "batchmean",
+    ignore_index: int = -100,
+    temperature: float = 1.0,
+    eps: float = 1e-10,
+    accum_dtype: Optional[torch.dtype] = None,
+):
+    return LigerFusedLinearKLDivFunction.apply(
+        student_input,
+        student_weight,
+        target,
+        shift_labels,
+        reduction,
+        ignore_index,
+        temperature,
+        eps,
+        accum_dtype,
     )
 
 
@@ -350,8 +419,8 @@ def liger_fused_add_rms_norm(X, R, W, eps, offset: float = 0.0, casting_mode: st
     return LigerFusedAddRMSNormFunction.apply(X, R, W, eps, offset, casting_mode, in_place)
 
 
-def liger_rope(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
-    return LigerRopeFunction.apply(q, k, cos, sin, position_ids, unsqueeze_dim)
+def liger_rope(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=None):
+    return LigerRopeFunction.apply(q, k, cos, sin, position_ids, unsqueeze_dim, rotary_dim)
 
 
 def liger_swiglu(a, b):

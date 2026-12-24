@@ -1,5 +1,5 @@
-"""The cuTile tiled MLP is a second, independent copy of the tiling logic, so it needs the same
-gradient-accumulation coverage as the default backend (huggingface/kernels-community#1081)."""
+"""Smoke tests for the cuTile tiled MLP re-export (which delegates to the shared
+non-reentrant checkpointing implementation in ``liger_kernel.ops.tiled_mlp``)."""
 
 import copy
 
@@ -60,24 +60,6 @@ def test_cutile_tiled_mlp_accumulates_each_weight_once(num_shards):
     _tiled(mlp, x, num_shards).sum().backward()
 
     assert counts == dict.fromkeys(counts, 1)
-
-
-def test_cutile_tiled_mlp_zero3_accumulates_once_per_shard():
-    """ZeRO-3 keeps the per-shard accumulation: its partitioned weights are 0-sized placeholders outside
-    the owning module's forward, so autograd would record (0,) as the expected gradient shape."""
-    num_shards = 4
-    mlp = _PlainMLP()
-    for param in mlp.parameters():
-        param.ds_id = 0
-
-    counts = {name: 0 for name, _ in mlp.named_parameters()}
-    for name, param in mlp.named_parameters():
-        param.register_post_accumulate_grad_hook(lambda _param, name=name: counts.__setitem__(name, counts[name] + 1))
-
-    x = torch.randn(2, 256, 64, requires_grad=True)
-    _tiled(mlp, x, num_shards).sum().backward()
-
-    assert counts == dict.fromkeys(counts, num_shards)
 
 
 @pytest.mark.parametrize("num_shards", [2, 4])

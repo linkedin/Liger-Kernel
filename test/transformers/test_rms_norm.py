@@ -40,6 +40,16 @@ if device == "cuda":
 
 SLEEP_SECONDS = 0.1
 
+_BLOCK_RMS_NORM_OVERFLOW_ROWS = 2**23 + 16
+_BLOCK_RMS_NORM_OVERFLOW_COLS = 256
+_BLOCK_RMS_NORM_MIN_FREE_BYTES = (
+    2
+    * _BLOCK_RMS_NORM_OVERFLOW_ROWS
+    * _BLOCK_RMS_NORM_OVERFLOW_COLS
+    * torch.tensor([], dtype=torch.bfloat16).element_size()
+    + _BLOCK_RMS_NORM_OVERFLOW_ROWS * torch.tensor([], dtype=torch.float32).element_size()
+)
+
 
 class BaseRMSNorm(nn.Module):
     def __init__(self, hidden_size, eps=1e-6, elementwise_affine=True):
@@ -105,6 +115,35 @@ class GemmaRMSNorm(nn.Module):
         if self.elementwise_affine:
             output = output * (1.0 + self.weight.float())
         return output.type_as(x)
+
+
+def test_block_rms_norm_int32_row_offset_wraps():
+    """The blocked kernel's first overflowing row offset wraps in int32."""
+    row_idx = torch.tensor(2**23, dtype=torch.int32)
+    row_stride = torch.tensor(_BLOCK_RMS_NORM_OVERFLOW_COLS, dtype=torch.int32)
+
+    assert (row_idx * row_stride).item() == -(2**31)
+    assert row_idx.to(torch.int64).mul(row_stride).item() == 2**31
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < _BLOCK_RMS_NORM_MIN_FREE_BYTES,
+    reason="requires 8.6 GB of free CUDA memory for the first overflowing blocked RMSNorm row",
+)
+def test_block_rms_norm_large_row_offset():
+    """The blocked forward path must address the first row beyond the int32 range."""
+    x = torch.zeros(
+        _BLOCK_RMS_NORM_OVERFLOW_ROWS,
+        _BLOCK_RMS_NORM_OVERFLOW_COLS,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    x[-1].fill_(1)
+    w = torch.ones(_BLOCK_RMS_NORM_OVERFLOW_COLS, dtype=torch.bfloat16, device="cuda")
+
+    y = LigerRMSNormFunction.apply(x, w, 1e-6, 0.0, "llama", True, False)
+
+    assert torch.allclose(y[-1], torch.ones_like(y[-1]), atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.flaky(reruns=3, reruns_delay=2)
@@ -319,3 +358,41 @@ def test_dtensor_rms_norm(world_size, bs, sl, hd, dtype, atol, rtol, offset, cas
             nprocs=world_size,
             join=True,
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_torch_compile_matches_eager(dtype):
+    """Compiled RMSNorm must match eager for both low-precision dtypes.
+
+    Companion coverage to the kl_div/tvd compile tests: the scalar ``eps`` is
+    passed to the Triton kernel and must survive Inductor's specialization.
+    """
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    hidden = 1024
+    model = LigerRMSNorm(hidden).to(device=device, dtype=dtype)
+    x = torch.randn(64, hidden, device=device, dtype=dtype)
+    with torch.no_grad():
+        expected = model(x)
+        actual = torch.compile(model)(x)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_torch_compile_backward_matches_eager(dtype):
+    """The backward kernel must also survive torch.compile.
+
+    Its scalar parameters are passed separately from the forward ones, so a
+    forward-only fix leaves the backward kernel compiling with `.to()` on a
+    plain float and falling back.
+    """
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    hidden = 1024
+    model = LigerRMSNorm(hidden).to(device=device).to(dtype)
+    compiled = torch.compile(model)
+    x1 = torch.randn(8, hidden, device=device, dtype=dtype, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    model(x1).sum().backward()
+    compiled(x2).sum().backward()
+    torch.testing.assert_close(x2.grad, x1.grad, atol=1e-2, rtol=1e-2)
