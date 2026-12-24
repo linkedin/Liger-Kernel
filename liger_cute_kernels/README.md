@@ -557,8 +557,8 @@ src/liger_kernel/ops/cute/
   supported:
   - Native/system install: point `NVSHMEM_HOME` at it, or use the default
     `/usr/local/nvshmem`.
-  - PyPI install: install `nvidia-nvshmem-cu12==3.6.5` for CUDA 12.9 or
-    `nvidia-nvshmem-cu13==3.6.5` for CUDA 13. The Python wheel
+  - PyPI install: install `nvidia-nvshmem-cu12==3.4.5` for CUDA 12.9 or
+    `nvidia-nvshmem-cu13==3.4.5` for CUDA 13. The Python wheel
     builder and `build_core()` auto-detect that package layout and create
     unversioned compatibility symlinks for CMake when needed. For direct CMake
     invocation, pass the package root as `-DNVSHMEM_HOME=...`; the find module
@@ -728,7 +728,10 @@ This module's `setup.py` packages the native libraries into the independent
 **`liger-cute-kernels`** distribution. The release wheel contains both
 `libliger_cute_kernels_sm90a.so` and
 `libliger_cute_kernels_sm100f.so`; NVSHMEM is installed independently through
-the optional `cu12` or `cu13` extra, pinned to version `3.6.5`.
+the optional `cu12` or `cu13` extra, pinned to version `3.4.5`.
+The build and runtime pins match; the `cu13` pin also matches PyTorch
+2.13/2.14's CUDA 13 packages. This does not establish binary compatibility
+with cores previously built against NVSHMEM 3.6.5.
 The base package does not install either NVSHMEM distribution. The release workflow builds
 both cores with CUDA Toolkit **12.9.1** in a digest-pinned
 `nvidia/cuda:12.9.1-devel-ubuntu22.04` container.
@@ -763,7 +766,7 @@ from this module directory:
 
 ```bash
 cd liger_cute_kernels
-python -m pip install apache-tvm-ffi nvidia-nvshmem-cu12==3.6.5
+python -m pip install apache-tvm-ffi nvidia-nvshmem-cu12==3.4.5
 LIGER_CUTE_CUDA_ARCHS=90a,100f \
     pip wheel . --no-deps --no-build-isolation -w dist
 # Release build:
@@ -771,7 +774,7 @@ LIGER_CUTE_CUDA_ARCHS=90a,100f \
 ```
 
 For a Hopper-only CUDA 13 build, select that toolkit's `nvcc`, install
-`nvidia-nvshmem-cu13==3.6.5` in a separate environment, and use
+`nvidia-nvshmem-cu13==3.4.5` in a separate environment, and use
 `LIGER_CUTE_CUDA_ARCHS=90a` instead.
 NVSHMEM must be installed **before** compiling from source; pip's extras are
 runtime dependencies and do not provision native build prerequisites before
@@ -789,7 +792,7 @@ NVSHMEM_HOME=/usr/local/nvshmem \
 For the PyPI NVSHMEM layout:
 
 ```bash
-pip install nvidia-nvshmem-cu12==3.6.5
+pip install nvidia-nvshmem-cu12==3.4.5
 pip wheel . --no-deps --no-build-isolation -w dist
 ```
 
@@ -902,5 +905,5 @@ The core should export only `liger_cute_*` symbols and have no direct
   `tvm_ffi.load_module`.
 - NVSHMEM is not copied into the LCK wheel. The loader preloads
   `libnvshmem_host.so.3` from the separately installed
-  `nvidia-nvshmem-cu12==3.6.5` or `nvidia-nvshmem-cu13==3.6.5` package,
+  `nvidia-nvshmem-cu12==3.4.5` or `nvidia-nvshmem-cu13==3.4.5` package,
   matching the native core's build toolkit.

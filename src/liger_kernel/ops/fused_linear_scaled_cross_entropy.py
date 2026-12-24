@@ -77,13 +77,25 @@ def _load_sm100_function():
     return LigerFusedScaledCrossEntropySM100Function
 
 
-@functools.lru_cache(maxsize=1)
-def _load_cutile_function():
+@functools.lru_cache(maxsize=2)
+def _load_cutile_function(*, required=False):
     try:
         from liger_kernel.ops.cutile.ops.fused_linear_scaled_cross_entropy import (
             LigerFusedLinearScaledCrossEntropyFunction,
         )
+
+        if required:
+            from liger_kernel.ops._nvidia_shared import cutile_compiler_available
+
+            if not cutile_compiler_available():
+                raise ImportError("the tileiras compiler is unavailable")
     except ImportError as exc:
+        if required:
+            raise RuntimeError(
+                f"The requested scaled cross entropy operation requires cuTile, but it is unavailable ({exc}). "
+                "Install 'liger-kernel[cutile-tileiras]' with a compiler supporting your GPU "
+                "(tileiras >= 13.3 for Hopper)."
+            ) from exc
         _log.warning(
             "cuTile scaled cross entropy is unavailable (%s); falling back to the default dispatch. "
             "Install cuda-tile with the tileiras compiler (pip install 'liger-kernel[cutile-tileiras]'), "
@@ -111,7 +123,7 @@ def _validate_temperature(temperature):
         raise ValueError("temperature must be finite and > 0")
 
 
-def _validate_selected_token_ids(selected_token_ids, weight, *, token_count=None):
+def _validate_selected_token_ids_metadata(selected_token_ids, weight, *, token_count=None):
     if selected_token_ids is None:
         return None
     if not isinstance(selected_token_ids, torch.Tensor):
@@ -127,6 +139,12 @@ def _validate_selected_token_ids(selected_token_ids, weight, *, token_count=None
         raise TypeError("selected_token_ids must be an int64 tensor")
     if selected_token_ids.device != weight.device:
         raise ValueError("selected_token_ids and weight must be on the same device")
+
+
+def _validate_selected_token_ids(selected_token_ids, weight, *, token_count=None):
+    _validate_selected_token_ids_metadata(selected_token_ids, weight, token_count=token_count)
+    if selected_token_ids is None:
+        return None
     if bool(((selected_token_ids < 0) | (selected_token_ids >= weight.shape[0])).any()):
         raise ValueError(f"selected_token_ids must be in [0, {weight.shape[0]})")
     return selected_token_ids.contiguous()
@@ -479,7 +497,35 @@ class _FusedLinearPPOFallbackFunction(torch.autograd.Function):
         return grad_hidden_states, grad_vocab_weights, None, None, None, None, None, None
 
 
-def _resolve_implementation(device, dtype=None):
+def _resolve_per_token_implementation(device, dtype, explicit):
+    # Keep this bridge local until the other DSLs support per-token queries.
+    if explicit:
+        raise RuntimeError(
+            f"LIGER_KERNEL_IMPL={explicit!r} does not support per-token selected_token_ids[M,K]. "
+            "Unset LIGER_KERNEL_IMPL to allow capability-based selection, or select 'cutile'."
+        )
+    if (
+        device.type != "cuda"
+        or not torch.cuda.is_available()
+        or torch.version.hip is not None
+        or dtype not in (torch.bfloat16, torch.float32)
+        or torch.cuda.get_device_capability(device) not in ((9, 0), (10, 0), (10, 3))
+    ):
+        raise RuntimeError(
+            "Per-token selected_token_ids[M,K] currently require cuTile on an NVIDIA SM90, SM100 or SM103 GPU "
+            f"with BF16 or FP32 inputs; got device={device}, dtype={dtype}."
+        )
+    return _load_cutile_function(required=True)
+
+
+def _resolve_implementation(device, dtype=None, *, per_token_selected_ids=False):
+    explicit = os.environ.get("LIGER_KERNEL_IMPL", "").strip().lower()
+    if explicit == "cutile":
+        if device.type != "cuda" or not torch.cuda.is_available() or torch.version.hip is not None:
+            raise RuntimeError("LIGER_KERNEL_IMPL='cutile' requires NVIDIA CUDA tensors")
+        return _load_cutile_function(required=True)
+    if per_token_selected_ids:
+        return _resolve_per_token_implementation(device, dtype, explicit)
     if device.type != "cuda" or not torch.cuda.is_available() or torch.version.hip is not None:
         return _FusedLinearPPOFallbackFunction
 
@@ -488,6 +534,7 @@ def _resolve_implementation(device, dtype=None):
         dtype == torch.bfloat16
         and capability in ((9, 0), (10, 0), (10, 3))
         and os.environ.get("LIGER_ENABLE_CUTILE_SCALED_CE") == "1"
+        and not explicit
     ):
         cutile_implementation = _load_cutile_function()
         if cutile_implementation is not None:
@@ -508,8 +555,9 @@ class LigerFusedLinearScaledCrossEntropyFunction:
 
     Supplying int64 ``selected_token_ids[K]`` appends FP32 full-vocabulary
     log-probabilities ``[M,K]`` to the outputs. Ignored rows are zero; ID order
-    and duplicates are preserved. The cuTile backend also accepts per-token IDs
-    of shape ``[M,K]``. All floating-point outputs are differentiable.
+    and duplicates are preserved. Per-token IDs of shape ``[M,K]`` automatically
+    select cuTile on supported devices, or raise if no compatible implementation
+    is available. All floating-point outputs are differentiable.
 
     ``accum_dtype=None`` accumulates weight gradients in the weight dtype.
     Use ``torch.float32`` to accumulate dW across token chunks in FP32, then
@@ -537,7 +585,13 @@ class LigerFusedLinearScaledCrossEntropyFunction:
         if accum_dtype is not None:
             _validate_accum_dtype(accum_dtype, weight.dtype)
 
-        implementation = _resolve_implementation(_input.device, _input.dtype)
+        if selected_token_ids is not None:
+            _validate_selected_token_ids_metadata(selected_token_ids, weight, token_count=_input.shape[0])
+        implementation = _resolve_implementation(
+            _input.device,
+            _input.dtype,
+            per_token_selected_ids=selected_token_ids is not None and selected_token_ids.ndim == 2,
+        )
         selected_args = (
             (selected_token_ids, accum_dtype)
             if accum_dtype is not None

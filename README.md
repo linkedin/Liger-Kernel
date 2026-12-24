@@ -171,8 +171,9 @@ $ pip install "liger-kernel[lck]" "liger-cute-kernels[cu12]"
 ```
 
 The native LCK release wheel build remains on **CUDA 12.9** (CUDA Toolkit 12.9.1).
-The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.6.5`; `cu13`
-installs `nvidia-nvshmem-cu13==3.6.5` for CUDA 13 source builds. Plain
+The optional `cu12` extra installs `nvidia-nvshmem-cu12==3.4.5`; `cu13`
+installs `nvidia-nvshmem-cu13==3.4.5` for CUDA 13 source builds, matching
+the NVSHMEM version required by PyTorch 2.13/2.14 CUDA 13 packages. Plain
 `liger-cute-kernels` does not install NVSHMEM. Select only one extra, matching
 the native wheel's build toolkit: extras select dependencies, not a different
 compiled wheel. CUDA 13 source builds currently work for Hopper, but the
@@ -287,7 +288,14 @@ nll, entropy, selected_log_probs = LigerFusedLinearScaledCrossEntropyFunction.ap
 
 Only the non-TP cuTile implementation also accepts per-token IDs of shape `[M, K]`.
 Row `i` queries the IDs for flattened input token `i`, with the same number of queries `K` in every row.
-For example, run the following with `LIGER_KERNEL_IMPL=cutile` set before importing Liger:
+The public frontend automatically selects cuTile for these requests with BF16 or FP32 inputs on
+Hopper (SM90) and Blackwell (SM100/SM103); no backend-selection environment variable is needed.
+Install the `cutile-tileiras` extra (Hopper requires tileiras >= 13.3). Missing cuTile/compiler support,
+unsupported devices or dtypes, and an incompatible explicit `LIGER_KERNEL_IMPL` selection raise an error
+rather than selecting an implementation that cannot handle per-token IDs.
+This capability-based routing is temporary until the other DSLs support per-token queries.
+Requests without per-token IDs retain the existing default selection.
+For example:
 
 ```python
 import torch

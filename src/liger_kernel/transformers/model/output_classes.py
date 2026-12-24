@@ -4,6 +4,7 @@ with optional token accuracy field.
 """
 
 from dataclasses import dataclass
+from dataclasses import fields
 from typing import Optional
 
 import torch
@@ -108,6 +109,11 @@ try:
     )
 except ImportError:
     _Qwen3_5MoeCausalLMOutputWithPast = None
+
+
+def base_model_output_kwargs(outputs, lm_output_type):
+    """Forward populated LM output fields without reading deprecated ModelOutput properties."""
+    return {field.name: outputs[field.name] for field in fields(lm_output_type) if field.name in outputs}
 
 
 @dataclass
