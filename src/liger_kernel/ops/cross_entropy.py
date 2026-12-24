@@ -530,15 +530,16 @@ def _cross_entropy_backward(_input, grad_output, in_place=False):
             n_rows, V = _input.shape
             BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
 
-            rowwise_element_mul_kernel[(n_rows,)](
-                _input,
-                _input.stride(-2),
-                grad_output,
-                grad_output.stride(0),
-                V,
-                BLOCK_SIZE=BLOCK_SIZE,
-                num_warps=32 if not is_hip() else 16,
-            )
+            with device_context(_input.device):
+                rowwise_element_mul_kernel[(n_rows,)](
+                    _input,
+                    _input.stride(-2),
+                    grad_output,
+                    grad_output.stride(0),
+                    V,
+                    BLOCK_SIZE=BLOCK_SIZE,
+                    num_warps=32 if not is_hip() else 16,
+                )
         else:
             scaled_in_place = False
             # The product is computed in the promoted dtype and rounded once into the input dtype.
