@@ -60,6 +60,8 @@ from liger_kernel.backends import register_op
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.compile_utils import make_fake_tensor as fake_tensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dtype_map
+from liger_kernel.ops.utils import broadcast_binary_operands
+from liger_kernel.ops.utils import reduce_grad_to_shape
 
 # sqrt(2 / pi) — the GELU tanh approximation constant.
 _SQRT_2_OVER_PI = 0.7978845608028654
@@ -441,6 +443,7 @@ def _geglu_cutedsl_forward(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor, Tensor
     Returns ``(a, b, c)`` where ``a`` and ``b`` are the contiguous inputs saved
     for the backward.
     """
+    a, b = broadcast_binary_operands(a, b)
     shape = a.shape
     N = shape[-1]
     a_flat = a.view(-1, N).contiguous()
@@ -483,6 +486,8 @@ class _LigerGeGLUCuTeDSLFunction(torch.autograd.Function):
         b = _to_local_if_dtensor(b)
         a = a.contiguous()
         b = b.contiguous()
+        ctx.orig_a_shape = a.shape
+        ctx.orig_b_shape = b.shape
         a_saved, b_saved, c = _geglu_cutedsl_forward(a, b)
         ctx.save_for_backward(a_saved, b_saved)
         return c
@@ -492,6 +497,8 @@ class _LigerGeGLUCuTeDSLFunction(torch.autograd.Function):
         dc = _to_local_if_dtensor(dc).contiguous()
         a, b = ctx.saved_tensors
         da, db = _geglu_cutedsl_backward(dc, a, b)
+        da = reduce_grad_to_shape(da, ctx.orig_a_shape)
+        db = reduce_grad_to_shape(db, ctx.orig_b_shape)
         return da, db
 
 

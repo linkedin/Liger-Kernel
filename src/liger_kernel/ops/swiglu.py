@@ -12,9 +12,11 @@ try:
 except ImportError:
     pass
 
+from liger_kernel.ops.utils import broadcast_binary_operands
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import reduce_grad_to_shape
 from liger_kernel.utils import infer_device_arch
 
 # Blackwell (B200) column-tiling parameters. The original one-row layout
@@ -164,6 +166,7 @@ def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier,
 
 
 def swiglu_forward(a, b, gate_multiplier: float = 1.0):
+    a, b = broadcast_binary_operands(a, b)
     ori_shape = a.shape
 
     n_cols = ori_shape[-1]
@@ -266,13 +269,19 @@ class LigerSiLUMulFunction(torch.autograd.Function):
                 a = torch.distributed.tensor.distribute_tensor(a, device_mesh=device_mesh, placements=placements)
             if not isinstance(b, torch.distributed.tensor.DTensor):
                 b = torch.distributed.tensor.distribute_tensor(b, device_mesh=device_mesh, placements=placements)
-            a_local, b_local, c_local = swiglu_forward(a.to_local(), b.to_local(), gate_multiplier)
+            a_local_in = a.to_local()
+            b_local_in = b.to_local()
+            ctx.orig_a_shape = a_local_in.shape
+            ctx.orig_b_shape = b_local_in.shape
+            a_local, b_local, c_local = swiglu_forward(a_local_in, b_local_in, gate_multiplier)
             if down_multiplier != 1.0:
                 c_local = c_local * down_multiplier
             ctx.save_for_backward(a_local, b_local)
             ctx.dtensor_metadata = (device_mesh, placements)
             return torch.distributed.tensor.DTensor.from_local(c_local, device_mesh, placements)
         else:
+            ctx.orig_a_shape = a.shape
+            ctx.orig_b_shape = b.shape
             a, b, c = swiglu_forward(a, b, gate_multiplier)
             if down_multiplier != 1.0:
                 c = c * down_multiplier
@@ -300,6 +309,8 @@ class LigerSiLUMulFunction(torch.autograd.Function):
             if down_multiplier != 1.0:
                 dc_local = dc_local * down_multiplier
             a_local, b_local = swiglu_backward(a, b, dc_local, gate_multiplier)
+            a_local = reduce_grad_to_shape(a_local, ctx.orig_a_shape)
+            b_local = reduce_grad_to_shape(b_local, ctx.orig_b_shape)
             return (
                 torch.distributed.tensor.DTensor.from_local(a_local, device_mesh, placements),
                 torch.distributed.tensor.DTensor.from_local(b_local, device_mesh, placements),
@@ -310,6 +321,8 @@ class LigerSiLUMulFunction(torch.autograd.Function):
         if down_multiplier != 1.0:
             dc = dc * down_multiplier
         a, b = swiglu_backward(a, b, dc, gate_multiplier)
+        a = reduce_grad_to_shape(a, ctx.orig_a_shape)
+        b = reduce_grad_to_shape(b, ctx.orig_b_shape)
         return a, b, None, None
 
 
