@@ -64,6 +64,15 @@ def embedding_backward_kernel(
         other=0.0,
     )
 
+    if grad_weight_ptr.dtype.element_ty == tl.float32 and grad_output_ptr.dtype.element_ty != tl.float32:
+        # Reduce matches for the tile's first ID locally to limit contention on hot rows.
+        first = tl.load(indices_ptr + start_m)
+        matches = mask_m & (indices == first)
+        grad_output = grad_output.to(tl.float32)
+        partial = tl.sum(tl.where(matches[:, None], grad_output, 0.0), axis=0)
+        tl.atomic_add(grad_weight_ptr + first.to(tl.int64) * embedding_dim + offsets_n, partial, mask=mask_n)
+        mask_m = mask_m & ~matches
+
     grad_weight_offsets = indices[:, None] * embedding_dim + offsets_n[None, :]
 
     tl.atomic_add(
@@ -71,6 +80,57 @@ def embedding_backward_kernel(
         grad_output,
         mask=mask_m[:, None] & mask_n[None, :],
     )
+
+
+@triton.jit
+def _embedding_backward_grouped(
+    grad_ptr,
+    keys_ptr,
+    order_ptr,
+    weight_grad_ptr,
+    num_indices,
+    embedding_dim: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+):
+    start = tl.program_id(0)
+    row = tl.load(keys_ptr + start).to(tl.int64)
+    columns = tl.program_id(1) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    mask = columns < embedding_dim
+    if order_ptr is None:
+        # Small inputs fit in one tile. Find all matches directly, without sorting.
+        offsets = tl.arange(0, BLOCK_SIZE_M)
+        same = (offsets < num_indices) & (tl.load(keys_ptr + offsets, mask=offsets < num_indices, other=0) == row)
+        # Elect the last match as the sole writer.
+        if tl.max(tl.where(same, offsets, -1), axis=0) != start:
+            return
+        block = tl.load(
+            grad_ptr + offsets[:, None] * embedding_dim + columns[None, :],
+            mask=same[:, None] & mask[None, :],
+            other=0.0,
+        )
+        acc = tl.sum(block.to(tl.float32), axis=0)
+    else:
+        # Only the first occurrence of a sorted ID writes its row.
+        if start > 0:
+            if tl.load(keys_ptr + start - 1) == row:
+                return
+        first = tl.load(order_ptr + start)
+        acc = tl.load(grad_ptr + first * embedding_dim + columns, mask=mask, other=0.0).to(tl.float32)
+        pos = start.to(tl.int64) + 1
+        while (pos < num_indices) & (tl.load(keys_ptr + pos, mask=pos < num_indices, other=0) == row):
+            offsets = pos + tl.arange(0, BLOCK_SIZE_M)
+            same = (offsets < num_indices) & (tl.load(keys_ptr + offsets, mask=offsets < num_indices, other=0) == row)
+            indices = tl.load(order_ptr + offsets, mask=same, other=0)
+            block = tl.load(
+                grad_ptr + indices[:, None] * embedding_dim + columns[None, :],
+                mask=same[:, None] & mask[None, :],
+                other=0.0,
+            )
+            acc += tl.sum(block.to(tl.float32), axis=0)
+            pos += BLOCK_SIZE_M
+
+    tl.store(weight_grad_ptr + row * embedding_dim + columns, acc.to(weight_grad_ptr.dtype.element_ty), mask=mask)
 
 
 class LigerEmbeddingFunction(torch.autograd.Function):
@@ -116,10 +176,30 @@ class LigerEmbeddingFunction(torch.autograd.Function):
         indices, embedding_table = ctx.saved_tensors
         grad_output = grad_output.contiguous().view(-1, embedding_table.shape[1])
 
-        grad_weight = torch.zeros_like(embedding_table)
-
+        cuda_low_precision = (
+            grad_output.device.type == "cuda"
+            and torch.version.hip is None
+            and embedding_table.dtype in (torch.float16, torch.bfloat16)
+        )
         n_elements = indices.numel()
         embedding_dim = embedding_table.shape[1]
+        # Avoid allocating a second, FP32 table for large vocabularies. Estimate 64 bytes
+        # of sort workspace per ID against 4 bytes per FP32 table element.
+        small = n_elements <= 64
+        if cuda_low_precision and (small or n_elements * 16 < embedding_table.numel()):
+            if n_elements == 0:
+                return torch.zeros_like(embedding_table), None
+            keys, order = (indices, None) if small else torch.sort(indices, stable=True)
+            grad_weight = torch.zeros_like(embedding_table)
+            tile = min(128, triton.next_power_of_2(embedding_dim))
+            rows = triton.next_power_of_2(n_elements) if small else 128
+            _embedding_backward_grouped[(n_elements, triton.cdiv(embedding_dim, tile))](
+                grad_output, keys, order, grad_weight, n_elements, embedding_dim, tile, rows
+            )
+            return grad_weight, None
+
+        acc_dtype = torch.float32 if cuda_low_precision else embedding_table.dtype
+        grad_weight = torch.zeros_like(embedding_table, dtype=acc_dtype)
 
         BLOCK_SIZE_M = triton.next_power_of_2(min(128, embedding_dim))
         BLOCK_SIZE_N = triton.next_power_of_2(min(128, embedding_dim))
@@ -138,4 +218,4 @@ class LigerEmbeddingFunction(torch.autograd.Function):
             BLOCK_SIZE_N=BLOCK_SIZE_N,
         )
 
-        return grad_weight, None
+        return grad_weight.to(embedding_table.dtype), None
