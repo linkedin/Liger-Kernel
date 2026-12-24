@@ -94,7 +94,18 @@ class Capability:
             if not torch.cuda.is_available():
                 return False, "CUDA device not available"
 
-            cc = torch.cuda.get_device_capability(device)
+            if device is not None and not (isinstance(device, int) and not isinstance(device, bool)):
+                try:
+                    dev = torch.device(device)
+                except (TypeError, RuntimeError, ValueError) as e:
+                    return False, f"invalid CUDA device {device!r}: {e}"
+                if dev.type != "cuda":
+                    return False, f"requires CUDA device, got '{dev}'"
+
+            try:
+                cc = torch.cuda.get_device_capability(device)
+            except (RuntimeError, ValueError, AssertionError) as e:
+                return False, f"CUDA device capability probe failed: {e}"
             if self.min_cc is not None and cc < self.min_cc:
                 return False, f"device sm_{cc[0]}{cc[1]} < required sm_{self.min_cc[0]}{self.min_cc[1]}"
             if self.max_cc is not None and cc > self.max_cc:

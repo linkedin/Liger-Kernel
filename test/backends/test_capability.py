@@ -73,6 +73,36 @@ class TestComputeCapabilityGate:
             assert reason is not None
             assert "CUDA" in reason
 
+    def test_non_cuda_device_unsatisfied_without_probing_cuda(self):
+        import torch
+
+        cap = Capability(requires_cuda=True, min_cc=(9, 0))
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch(
+                "torch.cuda.get_device_capability",
+                side_effect=AssertionError("must not probe CUDA for non-CUDA device"),
+            ) as mock_get_cap,
+        ):
+            for dev in ("cpu", torch.device("cpu"), "xpu:0", torch.device("xpu", 0), "npu:0", True, False, "bogus"):
+                assert cap.is_satisfied(device=dev) is False
+                reason = cap.reason_if_unsatisfied(device=dev)
+                assert reason is not None
+                assert "CUDA" in reason
+                assert "probe failed" not in reason
+            mock_get_cap.assert_not_called()
+
+    def test_cuda_capability_probe_error_treated_as_unsatisfied(self):
+        cap = Capability(min_cc=(9, 0))
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.get_device_capability", side_effect=ValueError("invalid device")),
+        ):
+            assert cap.is_satisfied(device="cuda:99") is False
+            reason = cap.reason_if_unsatisfied(device="cuda:99")
+            assert reason is not None
+            assert "invalid device" in reason
+
 
 class TestPredicate:
     def test_predicate_runs_only_after_other_gates_pass(self):

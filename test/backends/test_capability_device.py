@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from liger_kernel.backends.capability import Capability
+from liger_kernel.backends.dispatch import _device_memo_key
 from liger_kernel.backends.dispatch import available_impls
 from liger_kernel.backends.dispatch import clear_available_cache
 from liger_kernel.backends.dispatch import dispatch
@@ -176,3 +177,146 @@ class TestDispatchFollowsInputTensorDevice:
         impl_name, tensor = dispatch("devcap_dispatch", on_cuda0)
         assert impl_name == "triton"
         assert tensor is on_cuda0
+
+    def test_dispatch_selects_by_keyword_tensor_device(self, isolated_registry):
+        @register_op(
+            "devcap_dispatch_kw",
+            backend="nvidia-blackwell",
+            capability=Capability(min_cc=(10, 0)),
+            preference_rank=10,
+        )
+        def _blackwell_impl(*, x):
+            return ("blackwell", x)
+
+        @register_op(
+            "devcap_dispatch_kw",
+            backend="nvidia-triton",
+            capability=Capability(),
+            preference_rank=50,
+        )
+        def _triton_impl(*, x):
+            return ("triton", x)
+
+        on_cuda1 = _cuda_tensor_on(1)
+        on_cuda0 = _cuda_tensor_on(0)
+
+        impl_name, tensor = dispatch("devcap_dispatch_kw", x=on_cuda1)
+        assert impl_name == "blackwell"
+        assert tensor is on_cuda1
+
+        impl_name, tensor = dispatch("devcap_dispatch_kw", x=on_cuda0)
+        assert impl_name == "triton"
+        assert tensor is on_cuda0
+
+    def test_dispatch_non_cuda_tensor_routes_to_fallback_and_mixed_prefers_cuda(self, isolated_registry):
+        @register_op(
+            "devcap_dispatch_cpu",
+            backend="nvidia-cuda",
+            capability=Capability(requires_cuda=True, min_cc=(9, 0)),
+            preference_rank=10,
+        )
+        def _cuda_impl(*args, **kwargs):
+            return ("cuda", args, kwargs)
+
+        @register_op(
+            "devcap_dispatch_cpu",
+            backend="pytorch-fallback",
+            capability=Capability(),
+            preference_rank=50,
+        )
+        def _cpu_impl(*args, **kwargs):
+            return ("fallback", args, kwargs)
+
+        cpu_tensor = torch.zeros(4)
+        on_cuda1 = _cuda_tensor_on(1)
+
+        # Positional and keyword CPU tensors must not inherit current device (cuda:0).
+        assert dispatch("devcap_dispatch_cpu", cpu_tensor)[0] == "fallback"
+        assert dispatch("devcap_dispatch_cpu", x=cpu_tensor)[0] == "fallback"
+
+        # Mixed host metadata + CUDA tensor still routes to the CUDA tensor's device.
+        assert dispatch("devcap_dispatch_cpu", cpu_tensor, on_cuda1)[0] == "cuda"
+        assert dispatch("devcap_dispatch_cpu", meta=cpu_tensor, x=on_cuda1)[0] == "cuda"
+
+
+class TestNonCudaDeviceAndMemoIsolation:
+    def test_non_cuda_device_does_not_crash_cuda_probe(self, isolated_registry, monkeypatch):
+        probed_devices = []
+
+        def _strict_cuda_capability(device=None):
+            probed_devices.append(device)
+            if device is not None and not (isinstance(device, int) and not isinstance(device, bool)):
+                dev = torch.device(device)
+                if dev.type != "cuda":
+                    raise ValueError(f"Expected a cuda device, but got: {dev}")
+            return _fake_get_device_capability(device)
+
+        monkeypatch.setattr(torch.cuda, "get_device_capability", _strict_cuda_capability)
+
+        @register_op(
+            "devcap_noncuda",
+            backend="nvidia-cuda",
+            capability=Capability(requires_cuda=True),
+            preference_rank=10,
+        )
+        def _cuda_impl(x):
+            return ("cuda", x)
+
+        @register_op(
+            "devcap_noncuda",
+            backend="pytorch-fallback",
+            capability=Capability(),
+            preference_rank=50,
+        )
+        def _fallback_impl(x):
+            return ("fallback", x)
+
+        for dev in ("cpu", torch.device("cpu"), "xpu:0", torch.device("xpu", 0), "npu:0", True, False, "bogus"):
+            assert available_impls("devcap_noncuda", device=dev) == ["pytorch-fallback"]
+            assert resolve_impl("devcap_noncuda", device=dev).impl_name == "pytorch-fallback"
+        assert probed_devices == []
+
+        # CUDA devices still probe CUDA and pick the CUDA impl.
+        assert available_impls("devcap_noncuda", device="cuda:0") == ["nvidia-cuda", "pytorch-fallback"]
+        assert probed_devices
+
+    def test_memo_key_distinguishes_device_types_with_same_index(self, isolated_registry):
+        keys = [
+            _device_memo_key(torch.device("cuda", 0)),
+            _device_memo_key(torch.device("cuda", 1)),
+            _device_memo_key(torch.device("xpu", 0)),
+            _device_memo_key(torch.device("cpu", 0)),
+            _device_memo_key("npu:0"),
+            _device_memo_key(True),
+            _device_memo_key(False),
+            _device_memo_key("bogus"),
+        ]
+        assert len(set(keys)) == len(keys)
+        assert _device_memo_key(0) == _device_memo_key("cuda:0") == _device_memo_key(torch.device("cuda", 0))
+        assert _device_memo_key(False) != _device_memo_key(0)
+        assert _device_memo_key(True) != _device_memo_key(1)
+
+        @register_op(
+            "devcap_memo_types",
+            backend="nvidia-cuda",
+            capability=Capability(requires_cuda=True),
+            preference_rank=10,
+        )
+        def _cuda_impl(x):
+            return x
+
+        @register_op(
+            "devcap_memo_types",
+            backend="pytorch-fallback",
+            capability=Capability(),
+            preference_rank=50,
+        )
+        def _fallback_impl(x):
+            return x
+
+        # Prime memo with cuda:0, then query xpu:0 — must not collide on index 0.
+        assert available_impls("devcap_memo_types", device=torch.device("cuda", 0)) == [
+            "nvidia-cuda",
+            "pytorch-fallback",
+        ]
+        assert available_impls("devcap_memo_types", device=torch.device("xpu", 0)) == ["pytorch-fallback"]

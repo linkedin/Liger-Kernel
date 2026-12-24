@@ -135,39 +135,63 @@ _AVAILABLE_MEMO: Dict[Tuple[str, Optional[object], Optional[Tuple[int, int]], bo
 _AVAILABLE_MEMO_LOCK = threading.Lock()
 
 
+def _is_cuda_device(device) -> bool:
+    if device is None or (isinstance(device, int) and not isinstance(device, bool)):
+        return True
+    if isinstance(device, torch.device):
+        return device.type == "cuda"
+    try:
+        return torch.device(device).type == "cuda"
+    except (TypeError, RuntimeError, ValueError):
+        return False
+
+
 def _device_memo_key(device) -> Optional[object]:
     """Normalize ``device`` to a hashable identity for the auto-select memo.
 
     ``None`` (current process device) maps to ``None`` so the legacy memo key
-    shape/behavior is preserved. A concrete device maps to its integer index
-    when one is available (so ``cuda:0`` and ``cuda:1`` get distinct entries),
-    otherwise to a stable string form.
+    shape/behavior is preserved. Concrete devices include their device type so
+    e.g. ``cuda:0``, ``xpu:0``, and ``cpu:0`` do not alias each other.
     """
     if device is None:
         return None
-    if isinstance(device, int):
-        return device
+    if isinstance(device, int) and not isinstance(device, bool):
+        return ("cuda", device)
     if isinstance(device, torch.device):
-        return device.index if device.index is not None else str(device)
+        return (device.type, device.index)
     try:
         dev = torch.device(device)
-        return dev.index if dev.index is not None else str(dev)
+        return (dev.type, dev.index)
     except (TypeError, RuntimeError, ValueError):
         return str(device)
 
 
-def _infer_device(args) -> Optional["torch.device"]:
-    """Return the device of the first CUDA ``torch.Tensor`` found in ``args``.
+def _infer_device(args, kwargs=None) -> Optional["torch.device"]:
+    """Infer the target device from tensor inputs in ``args`` and ``kwargs``.
 
     Used by :func:`dispatch` so implementation selection follows the device the
-    input tensors actually live on (heterogeneous multi-GPU in one process),
-    rather than the current process device. Returns ``None`` when no CUDA
-    tensor is present, which preserves the legacy current-device behavior.
+    input tensors actually live on (heterogeneous multi-GPU or non-CUDA inputs
+    in one process), rather than the current process device. Prefers the first
+    CUDA tensor when inputs mix CUDA and host tensors, falls back to the first
+    non-CUDA tensor's device when no CUDA tensor is present, and returns
+    ``None`` when no tensor inputs are given (preserving legacy current-device
+    behavior).
     """
+    first_tensor_device: Optional[torch.device] = None
     for a in args:
-        if isinstance(a, torch.Tensor) and a.is_cuda:
-            return a.device
-    return None
+        if isinstance(a, torch.Tensor):
+            if a.is_cuda:
+                return a.device
+            if first_tensor_device is None:
+                first_tensor_device = a.device
+    if kwargs:
+        for a in kwargs.values():
+            if isinstance(a, torch.Tensor):
+                if a.is_cuda:
+                    return a.device
+                if first_tensor_device is None:
+                    first_tensor_device = a.device
+    return first_tensor_device
 
 
 def clear_available_cache() -> None:
@@ -204,15 +228,16 @@ def available_impls(op_name: str, device=None) -> List[str]:
     """
     cc: Optional[Tuple[int, int]] = None
     cuda_ok = False
-    try:
-        cuda_ok = torch.cuda.is_available()
-        if cuda_ok:
-            cc = torch.cuda.get_device_capability(device)
-    except (RuntimeError, AssertionError) as exc:  # pragma: no cover - broken CUDA driver edge
-        # Expected when the CUDA driver/runtime is unavailable or mismatched;
-        # fall back to CPU routing. Unexpected errors propagate.
-        logger.debug("CUDA capability probe failed (%s); routing as CUDA-unavailable.", exc)
-        cuda_ok, cc = False, None
+    if _is_cuda_device(device):
+        try:
+            cuda_ok = torch.cuda.is_available()
+            if cuda_ok:
+                cc = torch.cuda.get_device_capability(device)
+        except (RuntimeError, ValueError, AssertionError) as exc:  # pragma: no cover - broken CUDA driver edge
+            # Expected when the CUDA driver/runtime is unavailable or mismatched;
+            # fall back to CPU routing. Unexpected errors propagate.
+            logger.debug("CUDA capability probe failed (%s); routing as CUDA-unavailable.", exc)
+            cuda_ok, cc = False, None
     memo_key = (op_name, _device_memo_key(device), cc, cuda_ok)
     with _AVAILABLE_MEMO_LOCK:
         cached = _AVAILABLE_MEMO.get(memo_key)
@@ -344,15 +369,15 @@ def dispatch(
     ``impl=`` is the new canonical kwarg; ``backend=`` remains as a legacy
     alias and forwards to the same field.
 
-    Auto-select resolves the impl against the device of the first CUDA input
-    tensor in ``args`` (via :func:`_infer_device`), so heterogeneous multi-GPU
-    processes select based on where the inputs actually live rather than the
-    current process device. With no CUDA input tensor, the current device is
-    used (legacy behavior).
+    Auto-select resolves the impl against the device inferred from tensor
+    inputs in ``args`` and ``kwargs`` (via :func:`_infer_device`), so
+    heterogeneous multi-GPU and non-CUDA calls select based on where the inputs
+    actually live rather than the current process device. With no tensor input,
+    the current device is used (legacy behavior).
     """
     if impl is None and backend is not None:
         impl = backend
-    device = _infer_device(args)
+    device = _infer_device(args, kwargs)
     selected = resolve_impl(op_name, requested=impl, device=device)
     return selected.call(*args, **kwargs)
 
