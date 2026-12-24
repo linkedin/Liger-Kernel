@@ -419,15 +419,15 @@ def _forward(x, weight, target, temperature, ignore_index, return_entropy, selec
             ),
             ("forward", return_entropy, num_selected),
         )
-    args = _arguments((partial, target, target_logits, nll, lse, entropy, saved_entropy, selected))
-    stream = _driver_stream(_current_stream(x.device))
-    key = (x.device, "finalize", return_entropy, num_selected)
-    compiled = _COMPILE_CACHE.get(key)
-    if compiled is None:
-        with _compile_guard():
-            compiled = cute.compile(_finalize, *args, Int64(ignore_index), return_entropy, num_selected, stream)
-        _COMPILE_CACHE[key] = compiled
     with device_context(x.device):
+        args = _arguments((partial, target, target_logits, nll, lse, entropy, saved_entropy, selected))
+        stream = _driver_stream(_current_stream(x.device))
+        key = (x.device, "finalize", return_entropy, num_selected)
+        compiled = _COMPILE_CACHE.get(key)
+        if compiled is None:
+            with _compile_guard():
+                compiled = cute.compile(_finalize, *args, Int64(ignore_index), return_entropy, num_selected, stream)
+            _COMPILE_CACHE[key] = compiled
         compiled(*args, Int64(ignore_index), stream)
     return nll, entropy, selected, x, weight, target, lse, saved_entropy, selected_ids
 
