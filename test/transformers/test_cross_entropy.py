@@ -854,6 +854,30 @@ def test_correctness_with_weight_once(B, T, V, reduction, scalar, dtype, atol, r
 
 
 @pytest.mark.parametrize(
+    "BT, V, label_smoothing",
+    [
+        (65536, 16, 0.0),  # the kept targets' weights sum past the fp16 max
+        (8, 65536, 0.1),  # the whole weight sums past the fp16 max (used by label smoothing)
+    ],
+)
+def test_correctness_with_fp16_weight_sum_above_fp16_max(BT, V, label_smoothing):
+    torch.manual_seed(0)
+    logits = torch.randn(BT, V, device=device)
+    target = torch.randint(0, V, (BT,), device=device)
+    weight = torch.ones(V, device=device, dtype=torch.float16)
+
+    ref_input = logits.clone().requires_grad_(True)
+    ref = F.cross_entropy(ref_input, target, weight=weight.float(), label_smoothing=label_smoothing)
+    ref.backward()
+
+    _input = logits.clone().requires_grad_(True)
+    out = LigerCrossEntropyLoss(weight=weight, label_smoothing=label_smoothing)(_input, target)
+    out.backward()
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(_input.grad, ref_input.grad, rtol=1e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize(
     "B, T, V",
     [
         (2, 4096, 32000),  # llama2, mistral

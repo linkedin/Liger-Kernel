@@ -137,10 +137,11 @@ def fused_linear_cross_entropy_forward(
         assert torch.is_floating_point(ce_weight), (
             f"If given, weight has to be a Tensor of floating point dtype. Got: {ce_weight.dtype}"
         )
+        # Sum in fp32: in fp16 the sum overflows to inf past 65504.
         total_sum_non_ignore_ce_weight = (
-            torch.gather(ce_weight, dim=0, index=target.masked_select(target_mask)).sum().item()
+            torch.gather(ce_weight, dim=0, index=target.masked_select(target_mask)).sum(dtype=torch.float32).item()
         )
-        ce_weight_sum = ce_weight.sum().item()
+        ce_weight_sum = ce_weight.sum(dtype=torch.float32).item()
         if ce_weight.stride(-1) != 1:
             ce_weight = ce_weight.contiguous()
 
