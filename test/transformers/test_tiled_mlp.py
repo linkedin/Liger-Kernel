@@ -255,7 +255,7 @@ def test_apply_liger_tiled_mlp_patch_matches_regular_swiglu():
         torch.testing.assert_close(p_tiled.grad, p_regular.grad, atol=1e-2, rtol=1e-2, msg=name)
 
 
-def _run_with_fake_collective(monkeypatch, mlp, global_max_shards):
+def _run_with_fake_collective(monkeypatch, mlp, global_max_shards, global_min_seq_len=512):
     """Drive one forward/backward with dist stubbed out, reporting the shard count and whether the
     num_shards harmonizing all_reduce was issued."""
     import torch.distributed as dist
@@ -267,7 +267,9 @@ def _run_with_fake_collective(monkeypatch, mlp, global_max_shards):
 
     def fake_all_reduce(tensor, op=None):
         all_reduce_calls.append(op)
-        return tensor.fill_(global_max_shards)
+        tensor[0] = min(int(tensor[0].item()), global_min_seq_len)
+        tensor[1] = min(int(tensor[1].item()), -global_max_shards)
+        return tensor
 
     monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
 
@@ -284,8 +286,9 @@ def _run_with_fake_collective(monkeypatch, mlp, global_max_shards):
 
 
 def test_tiled_mlp_synchronizes_num_shards_across_ranks(monkeypatch):
-    """Under a sharded-parameter backend num_shards must be raised to the per-rank maximum, so every rank
-    runs the same number of weight-gathering collectives and cannot deadlock."""
+    """Under a sharded-parameter backend num_shards must be raised to the per-rank maximum (capped by
+    the shortest sequence across ranks), so every rank runs the same number of weight-gathering
+    collectives and cannot deadlock."""
     config = LlamaConfig(hidden_size=128, intermediate_size=256, hidden_act="silu")
     mlp = LigerTiledSwiGLUMLP(config=config, num_shards=2).to(device).to(torch.float32)
     for param in mlp.parameters():
@@ -297,6 +300,22 @@ def test_tiled_mlp_synchronizes_num_shards_across_ranks(monkeypatch):
     # this rank locally wanted 2 shards but must run the global max of 4, in both forward and backward
     assert shard_calls == 2 * global_max_shards
     assert all_reduce_calls == 1
+
+
+def test_tiled_mlp_caps_num_shards_by_min_seq_len(monkeypatch):
+    """Under unequal context-parallel lengths, num_shards must be capped by the global minimum sequence
+    length so no rank attempts to create empty tiles."""
+    config = LlamaConfig(hidden_size=128, intermediate_size=256, hidden_act="silu")
+    mlp = LigerTiledSwiGLUMLP(config=config, num_shards=8).to(device).to(torch.float32)
+    for param in mlp.parameters():
+        param.ds_id = 0
+
+    shard_calls, all_reduce_calls = _run_with_fake_collective(
+        monkeypatch, mlp, global_max_shards=8, global_min_seq_len=3
+    )
+
+    assert all_reduce_calls == 1
+    assert shard_calls == 2 * 3
 
 
 def test_tiled_mlp_skips_num_shards_collective_when_replicated(monkeypatch):
