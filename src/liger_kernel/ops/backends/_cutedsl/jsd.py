@@ -254,14 +254,18 @@ class _LigerJSDLossAndGradCuTeDSL:
             loss = q * (x - y)
             dx = loss + q
         else:
-            # General JSD
+            # General JSD. Compute log(M) in max-shifted space (as the Triton
+            # kernel does): when both P and Q underflow to 0 for a
+            # low-probability vocab element, M == 0 and the unshifted
+            # log(M) = -inf turns the loss and dx into 0 * inf = NaN.
+            max_xy = cute.where(x > y, x, y)
+            m_shifted = beta * self._exp(y - max_xy) + (1.0 - beta) * self._exp(x - max_xy)
+            log_m = max_xy + self._log(m_shifted)
             q = self._exp(x)
             p = self._exp(y)
             beta_p = beta * p
             one_minus_beta_q = (1.0 - beta) * q
-            m = beta_p + one_minus_beta_q
-            log_m = self._log(m)
-            loss = beta_p * y + one_minus_beta_q * x - m * log_m
+            loss = beta_p * (y - log_m) + one_minus_beta_q * (x - log_m)
             dx = one_minus_beta_q * (x - log_m)
 
         loss = loss * scale
@@ -464,35 +468,38 @@ def _jsd_loss_and_grad_cutedsl(
     packed batch (``n_non_ignore == BT``) pass ``None`` -- the absent-arg
     specialization dead-code-eliminates the zero-fill.
     """
+    BT, V = student_prob.shape
+    x_flat = student_prob.contiguous()
+    y_flat = teacher_prob.contiguous()
+    # empty, not zeros: the elementwise kernel stores loss+dX for EVERY
+    # in-tensor element unconditionally (predication only masks columns >= V
+    # and rows >= BT, both outside the (BT, V) allocation), so the zeros
+    # memset is a redundant (BT, V) fp32 write the kernel fully overwrites.
+    loss = torch.empty((BT, V), dtype=torch.float32, device=student_prob.device)
+    dx = x_flat  # in-place overwrite (matches Triton contract)
+
+    if BT == 0:
+        return loss, dx
+
+    label_arg = None
+    if shift_labels is not None:
+        labels_i64 = shift_labels.contiguous().to(torch.int64)
+        # Thread labels whenever THIS (chunk-local) label tensor actually
+        # contains an ignored row. The previous `n_non_ignore < BT` compared the
+        # GLOBAL non-ignore count with the per-chunk BT, so multi-chunk batches
+        # with a few ignores (global_n_non_ignore >= chunk_BT) silently dropped
+        # the label stream and let ignored rows contribute loss/gradient.
+        if bool((labels_i64 == ignore_index).any()):
+            label_arg = labels_i64
+
+    scale = Float32(1.0 / max(n_non_ignore, 1))
+    compiled = _get_kernel(
+        x_flat.dtype, y_flat.dtype, loss.dtype, dx.dtype, V, float(beta), has_label=label_arg is not None
+    )
     with device_context(student_prob.device):
-        BT, V = student_prob.shape
-        x_flat = student_prob.contiguous()
-        y_flat = teacher_prob.contiguous()
-        # empty, not zeros: the elementwise kernel stores loss+dX for EVERY
-        # in-tensor element unconditionally (predication only masks columns >= V
-        # and rows >= BT, both outside the (BT, V) allocation), so the zeros
-        # memset is a redundant (BT, V) fp32 write the kernel fully overwrites.
-        loss = torch.empty((BT, V), dtype=torch.float32, device=student_prob.device)
-        dx = x_flat  # in-place overwrite (matches Triton contract)
-
-        label_arg = None
-        if shift_labels is not None:
-            labels_i64 = shift_labels.contiguous().to(torch.int64)
-            # Thread labels whenever THIS (chunk-local) label tensor actually
-            # contains an ignored row. The previous `n_non_ignore < BT` compared the
-            # GLOBAL non-ignore count with the per-chunk BT, so multi-chunk batches
-            # with a few ignores (global_n_non_ignore >= chunk_BT) silently dropped
-            # the label stream and let ignored rows contribute loss/gradient.
-            if bool((labels_i64 == ignore_index).any()):
-                label_arg = labels_i64
-
-        scale = Float32(1.0 / max(n_non_ignore, 1))
-        compiled = _get_kernel(
-            x_flat.dtype, y_flat.dtype, loss.dtype, dx.dtype, V, float(beta), has_label=label_arg is not None
-        )
         compiled(x_flat, y_flat, loss, dx, label_arg, scale, int(ignore_index))
 
-        return loss, dx
+    return loss, dx
 
 
 # ===========================================================================

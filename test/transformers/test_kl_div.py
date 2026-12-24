@@ -9,6 +9,34 @@ from liger_kernel.utils import infer_device
 
 device = infer_device()
 
+
+@pytest.mark.parametrize("student_dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("target_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("reduction", ["none", "sum", "mean", "batchmean"])
+@pytest.mark.parametrize("log_target", [False, True])
+@pytest.mark.parametrize("upstream_scale", [1.0, 2.0])
+def test_mixed_dtype_backward_preserves_small_gradients(
+    student_dtype, target_dtype, reduction, log_target, upstream_scale
+):
+    if torch.bfloat16 in (student_dtype, target_dtype) and not supports_bfloat16():
+        pytest.skip("bfloat16 not supported on this GPU")
+    shape = (2, 32768)
+    x = torch.zeros(shape, dtype=student_dtype, device=device, requires_grad=True)
+    ref_x = x.detach().double().requires_grad_()
+    target = torch.full(shape, 1 / shape[1], dtype=target_dtype, device=device)
+    if log_target:
+        target = target.log()
+    actual = LigerKLDIVLoss(reduction=reduction, log_target=log_target)(x, target)
+    expected = KLDivLoss(reduction=reduction, log_target=log_target)(ref_x, target.double())
+    upstream = torch.full_like(actual, upstream_scale)
+    actual.backward(upstream)
+    expected.backward(upstream.to(expected.dtype))
+    assert x.grad.dtype == student_dtype
+    # Avoid an absolute tolerance that would accept complete gradient loss.
+    rtol = max(1e-5, 2 * torch.finfo(student_dtype).eps)
+    torch.testing.assert_close(x.grad, ref_x.grad.to(student_dtype), rtol=rtol, atol=0)
+
+
 _SHAPE_PARAMS = (
     "B, T, V",
     [
@@ -102,3 +130,32 @@ def test_correctness_not_last(B, T, V, log_target, reduction, dtype, atol, rtol)
         log_target,
         is_last_layer=False,
     )
+
+
+@pytest.mark.parametrize("log_target", [True, False])
+@pytest.mark.parametrize("reduction", ["batchmean", "sum", "mean", "none"])
+def test_torch_compile_matches_eager(log_target, reduction):
+    # inductor re-emits the kernel source; a signature default that names a module global must
+    # still resolve there, and eps must stay fp32 (inductor passes Python floats as fp64). The
+    # unreduced loss matches eager bit for bit; a reduced loss may differ in the last bits
+    # because inductor fuses the wrapper's sum/division
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    liger_kldiv = LigerKLDIVLoss(reduction=reduction, log_target=log_target)
+    compiled = torch.compile(liger_kldiv)
+    input = torch.randn(64, 1271, device=device, dtype=torch.float32).log_softmax(dim=-1)
+    with torch.no_grad():
+        target = torch.randn(64, 1271, device=device).softmax(dim=-1)
+        if log_target:
+            target = target.log()
+    x1 = input.detach().clone().requires_grad_(True)
+    x2 = input.detach().clone().requires_grad_(True)
+    out1 = liger_kldiv(x1, target)
+    out2 = compiled(x2, target)
+    if reduction == "none":
+        assert torch.equal(out1, out2)
+        return
+    torch.testing.assert_close(out2, out1)
+    out1.backward()
+    out2.backward()
+    torch.testing.assert_close(x2.grad, x1.grad)

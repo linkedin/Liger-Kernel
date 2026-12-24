@@ -65,7 +65,8 @@ def _group_norm_forward_kernel(
     for i in tl.range(0, hidden_size, BLOCK_SIZE):
         hidden_size_offsets = i + block_range
         mask = hidden_size_offsets < hidden_size
-        X = tl.load(X_ptr + hidden_size_offsets, mask=mask, other=0.0)
+        # upcast before the sums: fp16 sum(X * X) overflows and bf16 E[X^2] - E[X]^2 cancels
+        X = tl.load(X_ptr + hidden_size_offsets, mask=mask, other=0.0).to(tl.float32)
         s += tl.sum(X)
         # X**2
         squared_sum += tl.sum(X * X)
@@ -76,7 +77,7 @@ def _group_norm_forward_kernel(
     variance = (squared_sum / hidden_size) - (m * m)
 
     # 1/std
-    rstd = rsqrt(variance + eps.to(tl.float32))
+    rstd = rsqrt(variance + tl.cast(eps, tl.float32))
 
     # Normalize — flat loop over full hidden_size (not per-channel)
     # This avoids the nested channel × per_channel_hidden loop where
@@ -244,9 +245,11 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
 def group_norm_backward(dY, X, W, B, Mean, RSTD, num_channels, num_groups):
     shape = dY.shape
     batch_size = shape[0]
-    hidden_size = dY.shape[-1]
     channels_per_group = num_channels // num_groups
     dY = dY.view(batch_size, num_groups, -1)
+    # Number of elements per channel, so it has to be measured after the flatten:
+    # the last dimension of an unflattened (N, C, H, W) input is only W
+    hidden_size = dY.shape[-1] // channels_per_group
     DX = torch.empty(
         (batch_size, num_groups, hidden_size * channels_per_group),
         dtype=X.dtype,

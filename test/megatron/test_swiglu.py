@@ -173,23 +173,25 @@ def test_input_is_not_mutated():
 
 
 @pytest.mark.parametrize(
-    "dtype, atol, rtol",
+    "dtype",
     [
-        (torch.float32, 0.0, 0.0),
+        torch.float32,
         pytest.param(
             torch.bfloat16,
-            0.0,
-            0.0,
             marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
         ),
+        torch.float16,
     ],
 )
-def test_fused_gate_up_matches_two_tensor_kernel(dtype, atol, rtol):
-    """The fused kernel must be bit-identical to chunk + ``LigerSiLUMulFunction``.
+def test_fused_gate_up_matches_two_tensor_kernel(dtype):
+    """The fused kernel removes the copies ``torch.chunk`` forces and matches
+    chunk + ``LigerSiLUMulFunction`` exactly, except for one deliberate difference: its
+    forward multiplies silu(gate) * up in fp32 and rounds once, like Megatron's native and
+    Transformer Engine SwiGLU, instead of rounding silu(gate) first (the HF-parity rule).
 
-    The fused path exists purely to remove the copies ``torch.chunk`` forces; it changes
-    no arithmetic. Asserting exact equality (not allclose) pins that down, so a future
-    edit to either kernel that silently diverges fails here.
+    So gradients must be bit-identical in every dtype, and so must fp32 outputs; for
+    half-precision outputs the fused result must equal the once-rounded fp32 product (to
+    one ulp) and be at least as accurate as the two-tensor kernel.
     """
     tokens, ffn = 128, 512
     _tensor = torch.randn(tokens, 2 * ffn, device=device, dtype=dtype)
@@ -204,8 +206,14 @@ def test_fused_gate_up_matches_two_tensor_kernel(dtype, atol, rtol):
     split_o = LigerSiLUMulFunction.apply(gate.contiguous(), up.contiguous())
     split_o.backward(do)
 
-    assert torch.equal(fused_o, split_o)
     assert torch.equal(h_fused.grad, h_split.grad)
+    if dtype == torch.float32:
+        assert torch.equal(fused_o, split_o)
+        return
+    g32, u32 = torch.chunk(_tensor.float(), 2, dim=-1)
+    ref = F.silu(g32) * u32
+    torch.testing.assert_close(fused_o, ref.to(dtype), atol=0.0, rtol=torch.finfo(dtype).eps)
+    assert (fused_o.float() - ref).abs().max() <= (split_o.float() - ref).abs().max()
 
 
 def test_in_place_backward_matches_out_of_place():

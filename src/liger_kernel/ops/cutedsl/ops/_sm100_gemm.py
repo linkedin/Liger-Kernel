@@ -76,6 +76,12 @@ _EPI_TILE = (_CTA_M, _EPI_N)
 _CLUSTER_SHAPE_MN = (2, 1)
 
 _NUM_AB_STAGES = 6
+_NUM_AB_STAGES_GROUPED_LARGE_M = 4
+_NUM_AB_STAGES_GROUPED_SHORT_M = 5
+_SWIZZLE_SIZES_GROUPED = (8, 4, 2)
+_SWIZZLE_GROUPED_SHORT_M = 4
+_M_TILES_GROUPED_LARGE_M = 256
+_M_TILES_GROUPED_SHORT_M = 8
 _NUM_ACC_STAGES = 2
 _NUM_OUT_STAGES = 2
 _NUM_TMEM_COLS = 512
@@ -92,10 +98,14 @@ _TMEM_DEALLOC_BARRIER = 2
 _EPILOGUE_BARRIER = 3
 
 K_ALIGNMENT = _MMA_K
+EPILOGUE_TILE_SIZE = _EPI_N
 
 __all__ = [
+    "EPILOGUE_TILE_SIZE",
     "K_ALIGNMENT",
     "run_epilogue_gemm",
+    "run_grouped_epilogue_gemm",
+    "run_grouped_epilogue_gemm_stacked",
 ]
 
 
@@ -167,13 +177,14 @@ def _run_umma_mainloop(
     work_tile,
     k_tile_count,
     is_leader_cta,
+    num_acc_stages: cutlass.Constexpr = _NUM_ACC_STAGES,
 ):
     tmem.wait_for_alloc()
     tmem_ptr = tmem.retrieve_ptr(Float32)
     t_ct_acc_base = cute.make_tensor(tmem_ptr, t_ct_acc_fake.layout)
     acc_producer_state = pipeline.make_pipeline_state(
         pipeline.PipelineUserType.Producer,
-        _NUM_ACC_STAGES,
+        num_acc_stages,
     )
 
     while work_tile.is_valid_tile:
@@ -215,27 +226,42 @@ def _run_umma_mainloop(
 
 
 @cute.jit
-def _make_tma_epilogue_partitions(tidx, t_acc, t_cg_c, s_out, io_dtype):
+def _make_tma_epilogue_partitions(
+    tidx,
+    t_acc,
+    t_cg_c,
+    s_out,
+    io_dtype,
+    row_reduction=False,
+    cta_tile: cutlass.Constexpr = _CTA_TILE,
+    epi_tile: cutlass.Constexpr = _EPI_TILE,
+):
     """Partition accumulator fragments for fused conversion and TMA output."""
-    copy_atom_t2r = get_tmem_load_op(
-        _CTA_TILE,
-        utils.LayoutEnum.ROW_MAJOR,
-        io_dtype,
-        Float32,
-        _EPI_TILE,
-        True,
-    )
-    t_acc_epi = cute.flat_divide(t_acc[((None, None), 0, 0, None)], _EPI_TILE)
+    if const_expr(row_reduction):
+        copy_atom_t2r = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x32), Float32)
+    else:
+        copy_atom_t2r = get_tmem_load_op(
+            cta_tile,
+            utils.LayoutEnum.ROW_MAJOR,
+            io_dtype,
+            Float32,
+            epi_tile,
+            True,
+        )
+    if const_expr(cta_tile[1] > _MMA_N):
+        t_acc_mn = utils.gemm.sm100.transform_partitioned_tensor_layout(t_acc)
+        t_cg_c_mn = utils.gemm.sm100.transform_partitioned_tensor_layout(t_cg_c)
+    else:
+        t_acc_mn = t_acc[((None, None), 0, 0, None)]
+        t_cg_c_mn = t_cg_c[((None, None), 0, 0, None, None, None)]
+    t_acc_epi = cute.flat_divide(t_acc_mn, epi_tile)
     tiled_copy_t2r = tcgen05.make_tmem_copy(
         copy_atom_t2r,
         t_acc_epi[(None, None, 0, 0, 0)],
     )
     thr_copy_t2r = tiled_copy_t2r.get_slice(tidx)
     t_tr_t_acc = thr_copy_t2r.partition_S(t_acc_epi)
-    t_cg_c_epi = cute.flat_divide(
-        t_cg_c[((None, None), 0, 0, None, None, None)],
-        _EPI_TILE,
-    )
+    t_cg_c_epi = cute.flat_divide(t_cg_c_mn, epi_tile)
     t_tr_g_c = thr_copy_t2r.partition_D(t_cg_c_epi)
     t_tr_r_acc = cute.make_rmem_tensor(
         t_tr_g_c[(None, None, None, 0, 0, 0, 0, 0)].shape,
@@ -281,8 +307,16 @@ def _kernel(
     num_ab_stages: cutlass.Constexpr,
     io_dtype: cutlass.Constexpr,
     epilogue: cutlass.Constexpr,
+    epilogue_fragments: cutlass.Constexpr,
     use_tma_output: cutlass.Constexpr,
+    epilogue_args: tuple = (),
+    tile_n: cutlass.Constexpr = _MMA_N,
 ):
+    epilogue_tile_n = 64 if tile_n == 512 else _EPI_N
+    mma_tiler = (_MMA_M, tile_n, _MMA_K)
+    cta_tile = (_CTA_M, tile_n, _MMA_K)
+    epi_tile = (_CTA_M, epilogue_tile_n)
+    num_acc_stages = _NUM_TMEM_COLS // tile_n
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
     tidx, _, _ = cute.arch.thread_idx()
 
@@ -302,7 +336,7 @@ def _kernel(
     @cute.struct
     class SharedStorage:
         ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, num_ab_stages * 2]
-        acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, _NUM_ACC_STAGES * 2]
+        acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, num_acc_stages * 2]
         tmem_dealloc_mbar: cutlass.Int64
         tmem_holding_buf: cutlass.Int32
 
@@ -336,7 +370,7 @@ def _kernel(
 
     acc_pipeline = pipeline.PipelineUmmaAsync.create(
         barrier_storage=storage.acc_full_mbar_ptr.data_ptr(),
-        num_stages=_NUM_ACC_STAGES,
+        num_stages=num_acc_stages,
         producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
         consumer_group=pipeline.CooperativeGroup(
             pipeline.Agent.Thread,
@@ -381,7 +415,7 @@ def _kernel(
         swizzle=b_smem_layout_staged.inner,
     )
     s_out = smem.allocate_tensor(
-        element_type=io_dtype,
+        element_type=m_out_direct_mnl.element_type,
         layout=out_smem_layout_staged.outer,
         byte_alignment=128,
         swizzle=out_smem_layout_staged.inner,
@@ -400,12 +434,12 @@ def _kernel(
 
     g_a_mkl = cute.local_tile(
         m_a_mkl,
-        cute.slice_(_MMA_TILER, (None, 0, None)),
+        cute.slice_(mma_tiler, (None, 0, None)),
         (None, None, None),
     )
     g_b_nkl = cute.local_tile(
         m_b_nkl,
-        cute.slice_(_MMA_TILER, (0, None, None)),
+        cute.slice_(mma_tiler, (0, None, None)),
         (None, None, None),
     )
     k_tile_count = cute.size(g_a_mkl, mode=[3])
@@ -413,18 +447,25 @@ def _kernel(
     thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
     t_cg_a = thr_mma.partition_A(g_a_mkl)
     t_cg_b = thr_mma.partition_B(g_b_nkl)
-    m_c_mnl = cute.make_identity_tensor((m_a_mkl.shape[0], m_b_nkl.shape[0], 1))
+    m_c_mnl = cute.make_identity_tensor((m_a_mkl.shape[0], cute.size(m_b_nkl, mode=[0]), 1))
     g_c_mnl = cute.local_tile(
         m_c_mnl,
-        cute.slice_(_MMA_TILER, (None, None, 0)),
+        cute.slice_(mma_tiler, (None, None, 0)),
         (None, None, None),
     )
     t_cg_c = thr_mma.partition_C(g_c_mnl)
-    g_out_mnl = cute.local_tile(
-        m_out_mnl,
-        cute.slice_(_MMA_TILER, (None, None, 0)),
-        (None, None, None),
-    )
+    if const_expr(epilogue_fragments == 2):
+        g_out_mnl = cute.local_tile(
+            m_out_mnl,
+            (_MMA_M, tile_n // 2, 1),
+            (None, None, None),
+        )
+    else:
+        g_out_mnl = cute.local_tile(
+            m_out_mnl,
+            cute.slice_(mma_tiler, (None, None, 0)),
+            (None, None, None),
+        )
     t_cg_out = thr_mma.partition_C(g_out_mnl)
 
     a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
@@ -446,8 +487,8 @@ def _kernel(
 
     t_cr_a = tiled_mma.make_fragment_A(s_a)
     t_cr_b = tiled_mma.make_fragment_B(s_b)
-    acc_shape = tiled_mma.partition_shape_C(_MMA_TILER[:2])
-    t_ct_acc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, _NUM_ACC_STAGES))
+    acc_shape = tiled_mma.partition_shape_C(mma_tiler[:2])
+    t_ct_acc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, num_acc_stages))
 
     pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
     tile_sched = utils.StaticPersistentTileScheduler.create(
@@ -487,6 +528,7 @@ def _kernel(
             work_tile,
             k_tile_count,
             is_leader_cta,
+            num_acc_stages,
         )
 
     if warp_idx < _MMA_WARP:
@@ -503,9 +545,26 @@ def _kernel(
             t_rs_r_acc,
             t_rs_r_out,
             t_rs_s_out,
-        ) = _make_tma_epilogue_partitions(tidx, t_ct_acc_base, t_cg_c, s_out, io_dtype)
-        t_cg_out_transformed = utils.gemm.sm100.transform_partitioned_tensor_layout(t_cg_out)
-        t_cg_out_epi = cute.flat_divide(t_cg_out_transformed, _EPI_TILE)
+        ) = _make_tma_epilogue_partitions(
+            tidx,
+            t_ct_acc_base,
+            t_cg_c,
+            s_out,
+            s_out.element_type,
+            row_reduction=epilogue_fragments == 0,
+            cta_tile=cta_tile,
+            epi_tile=epi_tile,
+        )
+        if const_expr(epilogue_fragments == 2):
+            t_tr_r_lhs = cute.make_rmem_tensor(t_tr_r_acc.shape, Float32)
+            t_rs_r_lhs = tiled_copy_r2s.retile(t_tr_r_lhs)
+            t_cg_out_epi = cute.flat_divide(
+                t_cg_out[((None, None), 0, 0, 0, None, None, None)],
+                epi_tile,
+            )
+        else:
+            t_cg_out_transformed = utils.gemm.sm100.transform_partitioned_tensor_layout(t_cg_out)
+            t_cg_out_epi = cute.flat_divide(t_cg_out_transformed, epi_tile)
         b_sg_s_out, b_sg_g_out_partitioned = cpasync.tma_partition(
             tma_atom_out,
             0,
@@ -523,10 +582,10 @@ def _kernel(
 
         acc_consumer_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer,
-            _NUM_ACC_STAGES,
+            num_acc_stages,
         )
         m = m_a_mkl.shape[0]
-        n = m_b_nkl.shape[0]
+        n = cute.size(m_b_nkl, mode=[0])
 
         while work_tile.is_valid_tile:
             tile_coord = work_tile.tile_idx
@@ -548,50 +607,115 @@ def _kernel(
             acc_pipeline.consumer_wait(acc_consumer_state)
             t_tr_t_acc = cute.group_modes(t_tr_t_acc, 3, cute.rank(t_tr_t_acc))
 
-            fragment_count = _MMA_N // _EPI_N
-            for fragment_idx in cutlass.range_constexpr(fragment_count):
-                cute.copy(
-                    tiled_copy_t2r,
-                    t_tr_t_acc[(None, None, None, fragment_idx)],
-                    t_tr_r_acc,
-                )
-                if fragment_idx == fragment_count - 1:
-                    with cute.arch.elect_one():
-                        acc_pipeline.consumer_release(acc_consumer_state)
-                    acc_consumer_state.advance()
+            if const_expr(epilogue_fragments == 0):
+                # A matrix-free epilogue owns its stores and consumes the whole
+                # tile before releasing TMEM to the producer.
+                epilogue(t_tr_t_acc, t_tr_g_c, t_tr_r_acc, tiled_copy_t2r, epilogue_args)
+                with cute.arch.elect_one():
+                    acc_pipeline.consumer_release(acc_consumer_state)
+                acc_consumer_state.advance()
 
-                epilogue(t_rs_r_acc, t_rs_r_out)
-                if const_expr(not use_tma_output):
-                    t_rs_g_c = tiled_copy_r2s.retile(t_tr_g_c[(None, None, None, fragment_idx)])
-                    for element in cutlass.range(
-                        cute.size(t_rs_r_acc),
-                        unroll_full=True,
-                    ):
-                        output_coord = t_rs_g_c[element]
-                        output_row = output_coord[0]
-                        output_col = output_coord[1]
-                        if output_row < m and output_col < n:
-                            m_out_direct_mnl[output_row, output_col, 0] = t_rs_r_out[element]
-
-                if const_expr(use_tma_output):
-                    out_buffer = fragment_idx % _NUM_OUT_STAGES
-                    if warp_idx == _EPILOGUE_WARPS[0]:
-                        out_pipeline.producer_acquire()
-                    epilogue_barrier.arrive_and_wait()
+            if const_expr(epilogue_fragments == 1):
+                fragment_count = tile_n // epilogue_tile_n
+                for fragment_idx in cutlass.range_constexpr(fragment_count):
                     cute.copy(
-                        tiled_copy_r2s,
-                        t_rs_r_out,
-                        t_rs_s_out[(None, None, None, out_buffer)],
+                        tiled_copy_t2r,
+                        t_tr_t_acc[(None, None, None, fragment_idx)],
+                        t_tr_r_acc,
                     )
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    epilogue_barrier.arrive_and_wait()
-                    if warp_idx == _EPILOGUE_WARPS[0]:
+                    if fragment_idx == fragment_count - 1:
+                        with cute.arch.elect_one():
+                            acc_pipeline.consumer_release(acc_consumer_state)
+                        acc_consumer_state.advance()
+
+                    epilogue(t_rs_r_acc, t_rs_r_out)
+                    if const_expr(not use_tma_output):
+                        t_rs_g_c = tiled_copy_r2s.retile(t_tr_g_c[(None, None, None, fragment_idx)])
+                        for element in cutlass.range(
+                            cute.size(t_rs_r_acc),
+                            unroll_full=True,
+                        ):
+                            output_coord = t_rs_g_c[element]
+                            output_row = output_coord[0]
+                            output_col = output_coord[1]
+                            if output_row < m and output_col < n:
+                                m_out_direct_mnl[output_row, output_col, 0] = t_rs_r_out[element]
+
+                    if const_expr(use_tma_output):
+                        out_buffer = fragment_idx % _NUM_OUT_STAGES
+                        if warp_idx == _EPILOGUE_WARPS[0]:
+                            out_pipeline.producer_acquire()
+                        epilogue_barrier.arrive_and_wait()
                         cute.copy(
-                            tma_atom_out,
-                            b_sg_s_out[(None, out_buffer)],
-                            b_sg_g_out[(None, fragment_idx)],
+                            tiled_copy_r2s,
+                            t_rs_r_out,
+                            t_rs_s_out[(None, None, None, out_buffer)],
                         )
-                        out_pipeline.producer_commit()
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        epilogue_barrier.arrive_and_wait()
+                        if warp_idx == _EPILOGUE_WARPS[0]:
+                            cute.copy(
+                                tma_atom_out,
+                                b_sg_s_out[(None, out_buffer)],
+                                b_sg_g_out[(None, fragment_idx)],
+                            )
+                            out_pipeline.producer_commit()
+
+            if const_expr(epilogue_fragments == 2):
+                pair_count = tile_n // (2 * epilogue_tile_n)
+                for pair_idx in cutlass.range_constexpr(pair_count):
+                    lhs_subtile = pair_idx * 2
+                    cute.copy(
+                        tiled_copy_t2r,
+                        t_tr_t_acc[(None, None, None, lhs_subtile + 1)],
+                        t_tr_r_acc,
+                    )
+                    cute.copy(
+                        tiled_copy_t2r,
+                        t_tr_t_acc[(None, None, None, lhs_subtile)],
+                        t_tr_r_lhs,
+                    )
+                    if pair_idx == pair_count - 1:
+                        with cute.arch.elect_one():
+                            acc_pipeline.consumer_release(acc_consumer_state)
+                        acc_consumer_state.advance()
+
+                    epilogue(t_rs_r_lhs, t_rs_r_acc, t_rs_r_out)
+                    if const_expr(not use_tma_output):
+                        t_rs_g_c = tiled_copy_r2s.retile(t_tr_g_c[(None, None, None, lhs_subtile)])
+                        for element in cutlass.range(
+                            cute.size(t_rs_r_acc),
+                            unroll_full=True,
+                        ):
+                            output_coord = t_rs_g_c[element]
+                            output_row = output_coord[0]
+                            physical_col = output_coord[1]
+                            physical_base = n_tile * tile_n + pair_idx * epilogue_tile_n * 2
+                            logical_col = (
+                                n_tile * (tile_n // 2) + pair_idx * epilogue_tile_n + physical_col - physical_base
+                            )
+                            if output_row < m and physical_col < n and logical_col < m_out_direct_mnl.shape[1]:
+                                m_out_direct_mnl[output_row, logical_col, 0] = t_rs_r_out[element]
+
+                    if const_expr(use_tma_output):
+                        out_buffer = pair_idx % _NUM_OUT_STAGES
+                        if warp_idx == _EPILOGUE_WARPS[0]:
+                            out_pipeline.producer_acquire()
+                        epilogue_barrier.arrive_and_wait()
+                        cute.copy(
+                            tiled_copy_r2s,
+                            t_rs_r_out,
+                            t_rs_s_out[(None, None, None, out_buffer)],
+                        )
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        epilogue_barrier.arrive_and_wait()
+                        if warp_idx == _EPILOGUE_WARPS[0]:
+                            cute.copy(
+                                tma_atom_out,
+                                b_sg_s_out[(None, out_buffer)],
+                                b_sg_g_out[(None, pair_idx)],
+                            )
+                            out_pipeline.producer_commit()
 
         if const_expr(use_tma_output) and warp_idx == _EPILOGUE_WARPS[0]:
             out_pipeline.producer_tail()
@@ -607,19 +731,48 @@ def _host(
     m_out: cute.Tensor,
     num_ab_stages: cutlass.Constexpr,
     epilogue: cutlass.Constexpr,
+    epilogue_fragments: cutlass.Constexpr,
+    b_stacked: cutlass.Constexpr,
     use_tma_output: cutlass.Constexpr,
     swizzle_size: cutlass.Constexpr,
     max_active_clusters: cutlass.Constexpr,
     stream: cuda.CUstream,
+    epilogue_args: tuple = (),
+    a_k_major: cutlass.Constexpr = True,
+    b_k_major: cutlass.Constexpr = True,
+    reduce_add_output: cutlass.Constexpr = False,
+    tile_n: cutlass.Constexpr = _MMA_N,
 ):
+    # Two adjacent N256 UMMAs share A; the wider result uses the full TMEM allocation.
+    assert tile_n in (_MMA_N, 512)
+    epilogue_tile_n = 64 if tile_n == 512 else _EPI_N
+    mma_tiler = (_MMA_M, tile_n, _MMA_K)
+    epi_tile = (_CTA_M, epilogue_tile_n)
     m_a_mkl = cute.make_tensor(
         m_a.iterator,
         cute.append(m_a.layout, cute.make_layout(1)),
     )
-    m_b_nkl = cute.make_tensor(
-        m_b.iterator,
-        cute.append(m_b.layout, cute.make_layout(1)),
-    )
+    if const_expr(b_stacked):
+        # ``m_b`` is a plain row-major ``[2N', K]`` stack (gate rows ``[0:N']``,
+        # up rows ``[N':2N']``). Present it to the grouped kernel with a nested
+        # N-layout so that N-tile ``t`` gathers ``[gate 0:32, up 0:32, gate
+        # 32:64, up 32:64, ...]`` -- byte-identical to the interleaved packed
+        # tensor the epilogue expects, but WITHOUT any physical repack.
+        b_k = cute.size(m_b, mode=[1])
+        b_np = cute.size(m_b, mode=[0]) // 2
+        b_t = b_np // _EPI_N
+        m_b_nkl = cute.make_tensor(
+            m_b.iterator,
+            cute.make_layout(
+                ((_EPI_N, 2, b_t), b_k, 1),
+                stride=((b_k, b_np * b_k, _EPI_N * b_k), 1, 0),
+            ),
+        )
+    else:
+        m_b_nkl = cute.make_tensor(
+            m_b.iterator,
+            cute.append(m_b.layout, cute.make_layout(1)),
+        )
     m_out_mnl = cute.make_tensor(
         m_out.iterator,
         cute.append(m_out.layout, cute.make_layout(1)),
@@ -631,8 +784,8 @@ def _host(
         (_MMA_M, _MMA_N, 16),
         tcgen05.CtaGroup.TWO,
         tcgen05.OperandSource.SMEM,
-        cute.nvgpu.OperandMajorMode.K,
-        cute.nvgpu.OperandMajorMode.K,
+        cute.nvgpu.OperandMajorMode.K if a_k_major else cute.nvgpu.OperandMajorMode.MN,
+        cute.nvgpu.OperandMajorMode.K if b_k_major else cute.nvgpu.OperandMajorMode.MN,
     )
     tiled_mma = cute.make_tiled_mma(mma_op)
     cluster_layout_vmnk = cute.tiled_divide(
@@ -642,20 +795,20 @@ def _host(
 
     a_smem_layout_staged = utils.sm100.make_smem_layout_a(
         tiled_mma,
-        _MMA_TILER,
+        mma_tiler,
         io_dtype,
         num_ab_stages,
     )
     b_smem_layout_staged = utils.sm100.make_smem_layout_b(
         tiled_mma,
-        _MMA_TILER,
+        mma_tiler,
         io_dtype,
         num_ab_stages,
     )
     out_smem_layout_staged = utils.sm100.make_smem_layout_epi(
-        io_dtype,
+        m_out_mnl.element_type,
         utils.LayoutEnum.ROW_MAJOR,
-        _EPI_TILE,
+        epi_tile,
         _NUM_OUT_STAGES,
     )
 
@@ -668,7 +821,7 @@ def _host(
         a_op,
         m_a_mkl,
         a_smem_layout,
-        _MMA_TILER,
+        mma_tiler,
         tiled_mma,
         cluster_layout_vmnk.shape,
     )
@@ -682,22 +835,26 @@ def _host(
         b_op,
         m_b_nkl,
         b_smem_layout,
-        _MMA_TILER,
+        mma_tiler,
         tiled_mma,
         cluster_layout_vmnk.shape,
     )
     out_smem_layout = cute.select(out_smem_layout_staged, mode=[0, 1])
+    if const_expr(reduce_add_output):
+        out_op = cpasync.CopyReduceBulkTensorTileS2GOp(cute.ReductionKind.ADD)
+    else:
+        out_op = cpasync.CopyBulkTensorTileS2GOp()
     tma_atom_out, tma_tensor_out = cpasync.make_tiled_tma_atom(
-        cpasync.CopyBulkTensorTileS2GOp(),
+        out_op,
         m_out_mnl,
         out_smem_layout,
-        _EPI_TILE,
+        epi_tile,
     )
 
-    m_c_mnl = cute.make_identity_tensor((m_a_mkl.shape[0], m_b_nkl.shape[0], 1))
+    m_c_mnl = cute.make_identity_tensor((m_a_mkl.shape[0], cute.size(m_b_nkl, mode=[0]), 1))
     g_c_mnl = cute.zipped_divide(
         m_c_mnl,
-        tiler=(_CTA_M, _MMA_N),
+        tiler=(_CTA_M, tile_n),
     )
     tile_sched_params = utils.PersistentTileSchedulerParams(
         g_c_mnl[(0, (None, None, None))].shape,
@@ -726,7 +883,10 @@ def _host(
         num_ab_stages,
         io_dtype,
         epilogue,
+        epilogue_fragments,
         use_tma_output,
+        epilogue_args,
+        tile_n,
     ).launch(
         grid=grid,
         block=(_THREADS, 1, 1),
@@ -812,14 +972,14 @@ def _fake_dynamic_tensor(tensor, leading_dim, assumed_align, stride_divisibility
 
 
 @functools.cache
-def _validate_epilogue_callback(epilogue):
+def _validate_epilogue_callback(epilogue, expected_parameters):
     wrapped = getattr(epilogue, "__wrapped__", None)
     if wrapped is None or getattr(epilogue, "_dsl_cls", None) is None:
         raise TypeError("epilogue must be a module-level function decorated with @cute.jit.")
     if "<locals>" in wrapped.__qualname__ or wrapped.__closure__ or wrapped.__code__.co_freevars:
         raise ValueError("epilogue must be module-level and cannot close over local variables.")
-    if len(inspect.signature(wrapped).parameters) != 2:
-        raise TypeError("epilogue must accept exactly 2 parameters.")
+    if len(inspect.signature(wrapped).parameters) != expected_parameters:
+        raise TypeError(f"epilogue must accept exactly {expected_parameters} parameters.")
     return wrapped.__module__, wrapped.__qualname__, wrapped
 
 
@@ -832,6 +992,7 @@ def _validate_epilogue_signature(
     aligned,
     devices,
     dtypes,
+    epilogue_fragments,
 ):
     for name, shape, is_contiguous, is_aligned, device in zip(
         ("a", "b", "out"),
@@ -861,12 +1022,14 @@ def _validate_epilogue_signature(
         raise ValueError(f"a and b K dimensions must match, got {a_shape[1]} and {b_shape[1]}.")
     if a_shape[1] % K_ALIGNMENT:
         raise ValueError(f"K must be divisible by {K_ALIGNMENT}, got {a_shape[1]}.")
-    expected_shape = (a_shape[0], b_shape[0])
+    if epilogue_fragments == 2 and b_shape[0] % (2 * EPILOGUE_TILE_SIZE):
+        raise ValueError(f"Grouped b rows must be divisible by {2 * EPILOGUE_TILE_SIZE}, got {b_shape[0]}.")
+    expected_shape = (a_shape[0], b_shape[0] // epilogue_fragments)
     if out_shape != expected_shape:
         raise ValueError(f"out must have shape {expected_shape}, got {out_shape}.")
 
 
-def _validate_epilogue_inputs(a, b, out):
+def _validate_epilogue_inputs(a, b, out, epilogue_fragments):
     if out.stride(1) != 1 or out.stride(0) < out.shape[1]:
         raise ValueError("out must be a dense row-major tensor or row-padded row-major view.")
     tensors = (a, b, out)
@@ -876,6 +1039,7 @@ def _validate_epilogue_inputs(a, b, out):
         tuple(tensor.data_ptr() % 16 == 0 for tensor in tensors),
         tuple(tensor.device for tensor in tensors),
         tuple(tensor.dtype for tensor in tensors),
+        epilogue_fragments,
     )
 
 
@@ -890,76 +1054,114 @@ def _select_epilogue_config(a):
     return _NUM_AB_STAGES, 1
 
 
-def _run_epilogue_gemm(a, b, out, epilogue):
-    with device_context(a.device):
-        _validate_epilogue_inputs(a, b, out)
-        epilogue_key = _validate_epilogue_callback(epilogue)
-        current_stream = _current_stream(a.device)
+def _run_epilogue_gemm(a, b, out, epilogue, epilogue_fragments, b_stacked=False):
+    _validate_epilogue_inputs(a, b, out, epilogue_fragments)
+    epilogue_key = _validate_epilogue_callback(epilogue, epilogue_fragments + 1)
+    current_stream = _current_stream(a.device)
+    if epilogue_fragments == 2:
+        m_tiles = (a.shape[0] + _CTA_M - 1) // _CTA_M
+        if m_tiles == _M_TILES_GROUPED_SHORT_M:
+            num_ab_stages = _NUM_AB_STAGES_GROUPED_SHORT_M
+            swizzle_size = _SWIZZLE_GROUPED_SHORT_M
+        else:
+            num_ab_stages = _NUM_AB_STAGES_GROUPED_LARGE_M if m_tiles >= _M_TILES_GROUPED_LARGE_M else _NUM_AB_STAGES
+            swizzle_size = next((size for size in _SWIZZLE_SIZES_GROUPED if m_tiles % size == 0), 1)
+    else:
         num_ab_stages, swizzle_size = _select_epilogue_config(a)
-        use_tma_output = out.stride(0) * out.element_size() % 16 == 0
-        max_active_clusters = _max_active_clusters(a.device.index)
+    use_tma_output = out.stride(0) * out.element_size() % 16 == 0
+    max_active_clusters = _max_active_clusters(a.device.index)
 
-        key = (
-            a.device,
-            a.dtype,
-            b.dtype,
-            out.dtype,
-            epilogue_key,
-            use_tma_output,
-            swizzle_size,
-            num_ab_stages,
-            max_active_clusters,
-        )
-        compiled = _COMPILE_CACHE.get(key)
-        if compiled is None:
-            if _TVM_FFI_AVAILABLE:
-                # TVM-FFI is only the Python ABI used to pass torch tensors and the
-                # current stream directly; cute.compile still produces a CUDA kernel.
-                m_a = _fake_matrix(a.dtype)
-                m_b = _fake_matrix(b.dtype)
-                m_out = _fake_dynamic_tensor(
-                    out,
-                    leading_dim=1,
-                    assumed_align=16,
-                    stride_divisibility=8 if use_tma_output else 1,
-                )
-                stream = cute.runtime.make_fake_stream()
-                options = "--enable-tvm-ffi"
-            else:
-                m_a = _matrix_tensor(a)
-                m_b = _matrix_tensor(b)
-                m_out = _dynamic_tensor(out, leading_dim=1, assumed_align=16)
-                stream = _driver_stream(current_stream)
-                options = None
-            compile_args = (
-                m_a,
-                m_b,
-                m_out,
-                num_ab_stages,
-                epilogue,
-                use_tma_output,
-                swizzle_size,
-                max_active_clusters,
-                stream,
-            )
-            with _compile_guard():
-                if options is None:
-                    compiled = cute.compile(_host, *compile_args)
-                else:
-                    compiled = cute.compile(_host, *compile_args, options=options)
-            _COMPILE_CACHE[key] = compiled
-
+    key = (
+        a.device,
+        a.dtype,
+        b.dtype,
+        out.dtype,
+        epilogue_key,
+        epilogue_fragments,
+        b_stacked,
+        use_tma_output,
+        swizzle_size,
+        num_ab_stages,
+        max_active_clusters,
+    )
+    compiled = _COMPILE_CACHE.get(key)
+    if compiled is None:
         if _TVM_FFI_AVAILABLE:
-            compiled(a, b, out, current_stream)
+            # TVM-FFI is only the Python ABI used to pass torch tensors and the
+            # current stream directly; cute.compile still produces a CUDA kernel.
+            m_a = _fake_matrix(a.dtype)
+            m_b = _fake_matrix(b.dtype)
+            m_out = _fake_dynamic_tensor(
+                out,
+                leading_dim=1,
+                assumed_align=16,
+                stride_divisibility=8 if use_tma_output else 1,
+            )
+            stream = cute.runtime.make_fake_stream()
+            options = "--enable-tvm-ffi"
         else:
             m_a = _matrix_tensor(a)
             m_b = _matrix_tensor(b)
             m_out = _dynamic_tensor(out, leading_dim=1, assumed_align=16)
             stream = _driver_stream(current_stream)
+            options = None
+        compile_args = (
+            m_a,
+            m_b,
+            m_out,
+            num_ab_stages,
+            epilogue,
+            epilogue_fragments,
+            b_stacked,
+            use_tma_output,
+            swizzle_size,
+            max_active_clusters,
+            stream,
+        )
+        with _compile_guard():
+            if options is None:
+                compiled = cute.compile(_host, *compile_args)
+            else:
+                compiled = cute.compile(_host, *compile_args, options=options)
+        _COMPILE_CACHE[key] = compiled
+
+    if _TVM_FFI_AVAILABLE:
+        with device_context(a.device):
+            compiled(a, b, out, current_stream)
+    else:
+        m_a = _matrix_tensor(a)
+        m_b = _matrix_tensor(b)
+        m_out = _dynamic_tensor(out, leading_dim=1, assumed_align=16)
+        stream = _driver_stream(current_stream)
+        with device_context(a.device):
             compiled(m_a, m_b, m_out, stream)
 
 
 def run_epilogue_gemm(a, b, out, epilogue):
     """Run ``a @ b.T`` and apply ``epilogue(accumulator, output)`` per fragment."""
     with _device_guard(a.device):
-        _run_epilogue_gemm(a, b, out, epilogue)
+        _run_epilogue_gemm(a, b, out, epilogue, epilogue_fragments=1)
+
+
+def run_grouped_epilogue_gemm(a, packed_b, out, epilogue):
+    """Apply ``epilogue(first, second, output)`` to adjacent packed fragments.
+
+    ``packed_b`` interleaves two logical matrices in 32-row tiles, allowing the
+    callback to fuse arbitrary binary projection math without materialization.
+    """
+    with _device_guard(a.device):
+        _run_epilogue_gemm(a, packed_b, out, epilogue, epilogue_fragments=2)
+
+
+def run_grouped_epilogue_gemm_stacked(a, stacked_b, out, epilogue):
+    """Grouped epilogue GEMM over a plainly *stacked* ``[2N', K]`` weight.
+
+    Identical numerics to :func:`run_grouped_epilogue_gemm`, but ``stacked_b``
+    holds the two logical matrices as a simple concatenation (rows ``[0:N']``
+    then ``[N':2N']``) instead of the bespoke 32-row interleave. The kernel
+    reinterprets the strides on the fly (nested N-layout), so no pre-packing and
+    no extra weight copy is needed -- the epilogue still sees adjacent
+    ``(first, second)`` fragments.
+    """
+    with _device_guard(a.device):
+        _run_epilogue_gemm(a, stacked_b, out, epilogue, epilogue_fragments=2, b_stacked=True)

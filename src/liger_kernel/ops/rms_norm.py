@@ -114,16 +114,16 @@ def _rms_norm_forward_kernel(
         X_row = X_row.to(tl.float32)
 
     if casting_mode == _CASTING_MODE_NONE:
-        eps = eps.to(X_row_dtype)
-        offset = offset.to(X_row_dtype)
+        eps = tl.cast(eps, X_row_dtype)
+        offset = tl.cast(offset, X_row_dtype)
     else:
         # Scalar kernel params are specialized to fp32 by eager Triton but to
         # fp64 by Inductor when this kernel is launched from inside
         # torch.compile. An fp64 scalar silently promotes mean_square, rsqrt
         # and the weight multiply to float64, roughly halving throughput.
         # Pinning to fp32 is a no-op in eager and keeps both paths identical.
-        eps = eps.to(tl.float32)
-        offset = offset.to(tl.float32)
+        eps = tl.cast(eps, tl.float32)
+        offset = tl.cast(offset, tl.float32)
 
     mean_square = tl.sum(X_row * X_row, axis=0) / n_cols
     rstd = rsqrt(mean_square + eps)
@@ -172,6 +172,7 @@ def _rms_norm_backward_kernel(
     casting_mode: tl.constexpr,
     elementwise_affine: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    COMPUTE_DW: tl.constexpr = True,
 ):
     """
     dx = (1 / RMS) * [dy * (w + offset - (1 / N) * (1 / RMS^2) * ((dy * (w + offset)) dot x) * x]. * means element-wise multiplication, whileas dot means dot product
@@ -184,13 +185,13 @@ def _rms_norm_backward_kernel(
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
 
-    if elementwise_affine:
+    if elementwise_affine and COMPUTE_DW:
         dW_row = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
 
     if elementwise_affine:
         W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0.0)
         # Pin the fp64 scalar Inductor passes to fp32 (see _rms_norm_forward_kernel).
-        W_row = W_row + offset.to(tl.float32)
+        W_row = W_row + tl.cast(offset, tl.float32)
 
     for row_idx in range(row_start, row_end):
         dy_base = dY_ptr + row_idx * dY_row_stride
@@ -230,7 +231,7 @@ def _rms_norm_backward_kernel(
 
         dX_row += (rstd_row) * (-(1 / n_cols) * rstd_row * rstd_row * tl.sum(m * X_row, axis=0) * X_row)
 
-        if elementwise_affine:
+        if elementwise_affine and COMPUTE_DW:
             # calculate the gradient of W
             if casting_mode == _CASTING_MODE_LLAMA:
                 dW_row += dY_row * (X_row * rstd_row).to(X_dtype)
@@ -240,7 +241,7 @@ def _rms_norm_backward_kernel(
 
         tl.store(dx_base + col_offsets, dX_row.to(X_dtype), mask=mask)
 
-    if elementwise_affine:
+    if elementwise_affine and COMPUTE_DW:
         tl.store(dW_ptr + row_block_id * dW_row_stride + col_offsets, dW_row, mask=mask)
 
 
@@ -272,7 +273,7 @@ def _block_rms_norm_forward_kernel(
     3. https://arxiv.org/pdf/1910.07467
     """
 
-    row_idx = tl.program_id(0) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    row_idx = tl.program_id(0).to(tl.int64) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     row_mask = row_idx < n_rows
     col_mask = col_offsets < n_cols
@@ -297,12 +298,12 @@ def _block_rms_norm_forward_kernel(
         X_row = X_row.to(tl.float32)
 
     if casting_mode == _CASTING_MODE_NONE:
-        eps = eps.to(X_row_dtype)
-        offset = offset.to(X_row_dtype)
+        eps = tl.cast(eps, X_row_dtype)
+        offset = tl.cast(offset, X_row_dtype)
     else:
         # See _rms_norm_forward_kernel: pin fp64 scalars from Inductor to fp32.
-        eps = eps.to(tl.float32)
-        offset = offset.to(tl.float32)
+        eps = tl.cast(eps, tl.float32)
+        offset = tl.cast(offset, tl.float32)
 
     mean_square = tl.sum(X_row * X_row, axis=1) / n_cols
     rstd = rsqrt(mean_square + eps)
@@ -355,6 +356,7 @@ def _block_rms_norm_backward_kernel(
     elementwise_affine: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
+    COMPUTE_DW: tl.constexpr = True,
 ):
     """
     dx = (1 / RMS) * [dy * (w + offset - (1 / N) * (1 / RMS^2) * ((dy * (w + offset)) dot x) * x]. * means element-wise multiplication, whileas dot means dot product
@@ -367,12 +369,13 @@ def _block_rms_norm_backward_kernel(
     col_offsets = tl.arange(0, BLOCK_SIZE)
     col_mask = col_offsets < n_cols
 
-    if elementwise_affine:
+    if elementwise_affine and COMPUTE_DW:
         dW_row = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
 
+    if elementwise_affine:
         W_row = tl.load(W_ptr + col_offsets, mask=col_mask, other=0.0)
         # Pin the fp64 scalar Inductor passes to fp32 (see _rms_norm_forward_kernel).
-        W_row = W_row + offset.to(tl.float32)
+        W_row = W_row + tl.cast(offset, tl.float32)
 
     for start in range(pid * BLOCK_ROW, n_rows, NUM_SMS * BLOCK_ROW):
         row_idx = start + tl.arange(0, BLOCK_ROW)
@@ -418,7 +421,7 @@ def _block_rms_norm_backward_kernel(
             -(1 / n_cols) * (rstd_row * rstd_row * tl.sum(m * X_row, axis=1))[:, None] * X_row
         )
 
-        if elementwise_affine:
+        if elementwise_affine and COMPUTE_DW:
             if casting_mode == _CASTING_MODE_LLAMA:
                 # TODO(tcc): use tl.sum(..., dtype=tl.float32) once we upgrade to triton>=3.3.0
                 dW_row += tl.sum((dY_row * (X_row * rstd_row[:, None]).to(X_dtype)).to(tl.float32), 0)
@@ -432,7 +435,7 @@ def _block_rms_norm_backward_kernel(
             mask=row_mask[:, None] & col_mask[None, :],
         )
 
-    if elementwise_affine:
+    if elementwise_affine and COMPUTE_DW:
         tl.store(dW_ptr + pid * dW_row_stride + col_offsets, dW_row, mask=col_mask)
 
 
@@ -520,7 +523,7 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
     return Y.view(*shape), X, RSTD, BLOCK_SIZE, num_warps, casting_mode
 
 
-def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warps, in_place, row_mode):
+def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warps, in_place, row_mode, needs_dw=None):
     shape = dY.shape
     dim = shape[-1]
     dY = dY.view(-1, dim)
@@ -535,12 +538,14 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
         sm_count = get_npu_core_count()
 
     if W is not None:
-        # fp32 for numerical stability especially.
-        _dW = torch.empty((sm_count, n_cols), dtype=torch.float32, device=W.device)
         elementwise_affine = True
+        compute_dw = elementwise_affine if needs_dw is None else (elementwise_affine and needs_dw)
+        # fp32 for numerical stability especially.
+        _dW = torch.empty((sm_count, n_cols), dtype=torch.float32, device=W.device) if compute_dw else None
     else:
-        _dW = None
         elementwise_affine = False
+        compute_dw = False
+        _dW = None
 
     if n_cols > BLOCK_SIZE:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
@@ -550,7 +555,8 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
     if in_place is True:
         dX = dY
     else:
-        dX = torch.zeros_like(dY)
+        # Both backward kernels write every element of dX, so no zero-fill is needed.
+        dX = torch.empty_like(dY)
 
     # XPU-specific optimization
     kernel_args = {}
@@ -572,7 +578,7 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
                 RSTD,
                 RSTD.stride(0),
                 _dW,
-                _dW.stride(0) if elementwise_affine else 0,
+                _dW.stride(0) if compute_dw else 0,
                 n_rows,
                 n_cols,
                 offset,
@@ -580,6 +586,7 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
                 casting_mode,
                 elementwise_affine=elementwise_affine,
                 BLOCK_SIZE=BLOCK_SIZE,
+                COMPUTE_DW=compute_dw,
                 num_warps=num_warps,
                 **kernel_args,  # XPU-specific optimization
             )
@@ -599,19 +606,20 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
                 RSTD,
                 RSTD.stride(0),
                 _dW,
-                _dW.stride(0) if elementwise_affine else 0,
+                _dW.stride(0) if compute_dw else 0,
                 n_rows,
                 n_cols,
                 offset,
                 casting_mode,
                 elementwise_affine=elementwise_affine,
                 BLOCK_SIZE=BLOCK_SIZE,
+                COMPUTE_DW=compute_dw,
                 num_warps=num_warps,
                 **kernel_args,  # XPU-specific optimization
             )
     dX = dX.view(*shape)
 
-    if elementwise_affine:
+    if compute_dw:
         dW = _dW.sum(dim=0).to(W.dtype)
     else:
         dW = None
@@ -687,7 +695,19 @@ class LigerRMSNormFunction(torch.autograd.Function):
             # TODO: support CP.
             dY = dY.full_tensor()
 
+        needs_dw = ctx.needs_input_grad[1] if ctx.elementwise_affine else False
+
         dX, dW = rms_norm_backward(
-            dY, X, W, RSTD, ctx.offset, ctx.casting_mode, ctx.BLOCK_SIZE, ctx.num_warps, ctx.in_place, ctx.row_mode
+            dY,
+            X,
+            W,
+            RSTD,
+            ctx.offset,
+            ctx.casting_mode,
+            ctx.BLOCK_SIZE,
+            ctx.num_warps,
+            ctx.in_place,
+            ctx.row_mode,
+            needs_dw=needs_dw,
         )
         return dX, dW, None, None, None, None, None

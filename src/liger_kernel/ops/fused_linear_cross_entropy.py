@@ -22,23 +22,31 @@ from liger_kernel.utils import infer_device
 # The optimal maximum block size depends on your hardware, your kernel, and your dtype
 MAX_FUSED_SIZE = 2048 if infer_device() == "npu" else 65536 // 2
 
-# Memory-budget constant for the token-chunk geometry below. The historical
-# formula (inc_factor = cdiv(V, H), i.e. budget C=1) sizes chunks to a memory
-# FLOOR of ~BT x H transient logits, which at LLM vocab shapes forces many tiny
-# chunks and a launch-bound wall. At llama_3 shapes (V=128256, H=4096) C=1 gives
-# inc_factor=32 -> chunk_size=BT/32 (256 rows @ BT=8192) = 32 loop iterations.
-# Widening the transient budget to C x BT x H collapses the loop. Measured
-# Blackwell B200 (full fwd+bwd, bf16): V=128256/H=4096 BT=8192 123.4ms (C=1) ->
-# 24.7ms (C=16) = 5.0x; BT=4096 119.3 -> 15.1 = 7.9x; BT=1024 116.9 -> 9.07 =
-# 12.9x; small V=32000 BT=8192 11.0 -> 5.4 = 2.0x (flat for C>=8). C=16 is the
-# knee (gains flatten beyond it at BT>=4096). Numerics are partition-invariant
-# per row: loss is bit-identical across C; input-grad differs only at the ~1e-5
-# GEMM reduction-order level; weight-grad differs only in addmm chunk-accumulation
-# order (same class as the fused_linear_jsd chunk-memory idiom). Same constant on
-# all devices.
-_CHUNK_MEM_CONST = 16
+# Public callers default to the historical minimum transient-logits budget:
+# approximately BT x H elements regardless of vocabulary size. Integrations
+# with stricter reduction-order requirements may explicitly request more.
+_CHUNK_MEM_CONST = 1
 _TORCH_VERSION = Version(torch.__version__.split("+")[0])
 _ADDMM_SUPPORTS_OUT_DTYPE = _TORCH_VERSION >= Version("2.8.0")
+
+
+def _can_use_mm_out(_input, weight):
+    # out= bypasses autocast. Only use it when @ would use these exact operands
+    # and return their dtype; keep AMP casts/rounding on the original path.
+    if (
+        _input.device.type != "cuda"
+        or is_hip()
+        or torch.is_grad_enabled()
+        or _input.dtype != weight.dtype
+        or _input.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return False
+    if torch.is_autocast_enabled():
+        autocast_dtype = (
+            torch.get_autocast_dtype("cuda") if _TORCH_VERSION >= Version("2.4.0") else torch.get_autocast_gpu_dtype()
+        )
+        return _input.dtype == autocast_dtype
+    return True
 
 
 def fused_linear_cross_entropy_forward(
@@ -62,131 +70,154 @@ def fused_linear_cross_entropy_forward(
     token_grad_output=None,
     compute_gradients=None,
     weight_requires_grad=None,
+    chunk_mem_const: int = _CHUNK_MEM_CONST,
 ):
-    with device_context(_input.device):
-        assert isinstance(return_z_loss, bool), f"return_z_loss must be True or False. Got: {return_z_loss}"
-        assert isinstance(return_token_accuracy, bool), (
-            f"return_token_accuracy must be True or False. Got: {return_token_accuracy}"
-        )
-        assert isinstance(return_predicted_tokens, bool), (
-            f"return_predicted_tokens must be True or False. Got: {return_predicted_tokens}"
-        )
-        device = _input.device
-        # ``compute_gradients`` / ``weight_requires_grad`` let backward re-enter this
-        # function with *detached* saved tensors (whose ``.requires_grad`` is False) and
-        # still get gradients out. ``token_grad_output`` is the per-token upstream
-        # gradient for reduction="none"; it must be folded into the logits gradient
-        # before that gradient is summed into grad_weight/grad_bias.
-        input_requires_grad = _input.requires_grad if compute_gradients is None else compute_gradients
-        weight_needs_grad = weight.requires_grad if weight_requires_grad is None else weight_requires_grad
+    assert isinstance(return_z_loss, bool), f"return_z_loss must be True or False. Got: {return_z_loss}"
+    assert isinstance(return_token_accuracy, bool), (
+        f"return_token_accuracy must be True or False. Got: {return_token_accuracy}"
+    )
+    assert isinstance(return_predicted_tokens, bool), (
+        f"return_predicted_tokens must be True or False. Got: {return_predicted_tokens}"
+    )
+    if isinstance(chunk_mem_const, bool) or not isinstance(chunk_mem_const, int) or chunk_mem_const < 1:
+        raise ValueError(f"chunk_mem_const must be a positive integer. Got: {chunk_mem_const!r}")
+    device = _input.device
+    # ``compute_gradients`` / ``weight_requires_grad`` let backward re-enter this
+    # function with *detached* saved tensors (whose ``.requires_grad`` is False) and
+    # still get gradients out. ``token_grad_output`` is the per-token upstream
+    # gradient for reduction="none"; it must be folded into the logits gradient
+    # before that gradient is summed into grad_weight/grad_bias.
+    input_requires_grad = _input.requires_grad if compute_gradients is None else compute_gradients
+    weight_needs_grad = weight.requires_grad if weight_requires_grad is None else weight_requires_grad
 
-        # inputs have shape: BT x H
-        # materialized activations will have shape: BT x V
-        # the increase in memory = BT x V
-        # reduction can be achieved by partitioning the number of tokens BT into smaller chunks.
-        # for ex: if we were to achieve the same memory consumption as BT x H, then the chunk size should be:
-        # inc_factor = (V+H-1)//H, chunk_size = (BT + inc_factor - 1)//inc_factor
-        # for ex: BT = 4096*4, V = 32000, H = 4096 ==> inc_factor = 8, chunk_size = 2048
-        BT, H = _input.shape
-        V = weight.shape[0]
+    # inputs have shape: BT x H
+    # materialized activations will have shape: BT x V
+    # the increase in memory = BT x V
+    # reduction can be achieved by partitioning the number of tokens BT into smaller chunks.
+    # for ex: if we were to achieve the same memory consumption as BT x H, then the chunk size should be:
+    # inc_factor = (V+H-1)//H, chunk_size = (BT + inc_factor - 1)//inc_factor
+    # for ex: BT = 4096*4, V = 32000, H = 4096 ==> inc_factor = 8, chunk_size = 2048
+    BT, H = _input.shape
+    V = weight.shape[0]
 
-        # widen the transient logits budget to C x BT x H (C=1 is a memory floor, not a perf target)
-        inc_factor = triton.cdiv(V, _CHUNK_MEM_CONST * H)
-        chunk_size = triton.next_power_of_2(triton.cdiv(BT, inc_factor))  # (BT + inc_factor - 1) // inc_factor
-        chunk_size = min(chunk_size, BT)  # a single chunk covers BT when the budget allows; never exceed BT
-        num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
+    # Bound transient logits to C x BT x H.
+    inc_factor = triton.cdiv(V, chunk_mem_const * H)
+    chunk_size = triton.next_power_of_2(triton.cdiv(BT, inc_factor))  # (BT + inc_factor - 1) // inc_factor
+    chunk_size = min(chunk_size, BT)  # a single chunk covers BT when the budget allows; never exceed BT
+    num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
 
-        grad_input = torch.zeros_like(_input, device=device)
+    grad_input = torch.zeros_like(_input, device=device)
 
-        # we use fp32 for loss and gradients accumulator
-        if input_requires_grad:
-            if accum_dtype is None:
-                grad_weight = torch.zeros_like(weight, device=device) if weight_needs_grad else None
-                grad_bias = torch.zeros_like(bias, device=device) if bias is not None else None
-            else:
-                grad_weight = torch.zeros_like(weight, dtype=accum_dtype, device=device) if weight_needs_grad else None
-                grad_bias = torch.zeros_like(bias, dtype=accum_dtype, device=device) if bias is not None else None
+    # loss_1d is always fp32. The weight/bias grad accumulators are NOT always fp32:
+    # with accum_dtype=None they inherit the parameter dtype (e.g. bf16/fp16), and only
+    # take accum_dtype when one is explicitly requested. The weight-grad projection below
+    # therefore has a dtype-matched low-precision path in addition to the fp32 fast path.
+    if input_requires_grad:
+        if accum_dtype is None:
+            grad_weight = torch.zeros_like(weight, device=device) if weight_needs_grad else None
+            grad_bias = torch.zeros_like(bias, device=device) if bias is not None else None
         else:
-            grad_weight = None
-            grad_bias = None
+            grad_weight = torch.zeros_like(weight, dtype=accum_dtype, device=device) if weight_needs_grad else None
+            grad_bias = torch.zeros_like(bias, dtype=accum_dtype, device=device) if bias is not None else None
+    else:
+        grad_weight = None
+        grad_bias = None
 
-        loss_1d = torch.zeros(BT, dtype=torch.float32, device=device)
-        z_loss_1d = torch.zeros(BT, dtype=_input.dtype, device=_input.device) if return_z_loss else None
-        token_accuracy_1d = torch.zeros(BT, dtype=torch.float32, device=device) if return_token_accuracy else None
-        predicted_tokens_1d = (
-            torch.full((BT,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+    loss_1d = torch.zeros(BT, dtype=torch.float32, device=device)
+    z_loss_1d = torch.zeros(BT, dtype=_input.dtype, device=_input.device) if return_z_loss else None
+    token_accuracy_1d = torch.zeros(BT, dtype=torch.float32, device=device) if return_token_accuracy else None
+    predicted_tokens_1d = torch.full((BT,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+
+    # TODO: evaluate how CUDA synchronization caused by .item() affects the speed
+    target_mask = target != ignore_index
+    total_n_non_ignore = target_mask.sum().item()
+    total_sum_non_ignore_ce_weight = total_n_non_ignore
+    ce_weight_sum = 0.0
+    if ce_weight is not None:
+        assert ce_weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {ce_weight.shape}"
+        assert torch.is_floating_point(ce_weight), (
+            f"If given, weight has to be a Tensor of floating point dtype. Got: {ce_weight.dtype}"
         )
+        total_sum_non_ignore_ce_weight = (
+            torch.gather(ce_weight, dim=0, index=target.masked_select(target_mask)).sum().item()
+        )
+        ce_weight_sum = ce_weight.sum().item()
+        if ce_weight.stride(-1) != 1:
+            ce_weight = ce_weight.contiguous()
 
-        # TODO: evaluate how CUDA synchronization caused by .item() affects the speed
-        target_mask = target != ignore_index
-        total_n_non_ignore = target_mask.sum().item()
-        total_sum_non_ignore_ce_weight = total_n_non_ignore
-        ce_weight_sum = 0.0
-        if ce_weight is not None:
-            assert ce_weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {ce_weight.shape}"
-            assert torch.is_floating_point(ce_weight), (
-                f"If given, weight has to be a Tensor of floating point dtype. Got: {ce_weight.dtype}"
-            )
-            total_sum_non_ignore_ce_weight = (
-                torch.gather(ce_weight, dim=0, index=target.masked_select(target_mask)).sum().item()
-            )
-            ce_weight_sum = ce_weight.sum().item()
-            if ce_weight.stride(-1) != 1:
-                ce_weight = ce_weight.contiguous()
+    use_mm_out = _can_use_mm_out(_input, weight)
+    # A promoted bias needs the original out-of-place add. Do not reserve an
+    # unused low-precision buffer alongside those promoted logits.
+    logits_storage = (
+        torch.empty((chunk_size, V), dtype=_input.dtype, device=device)
+        if use_mm_out and (bias is None or bias.dtype == _input.dtype)
+        else None
+    )
 
-        for chunk_id in range(num_chunks):
-            start_idx = chunk_id * chunk_size
-            end_idx = min((chunk_id + 1) * chunk_size, BT)
-            _input_chunk = _input[start_idx:end_idx]  # chunk_size x H
+    for chunk_id in range(num_chunks):
+        start_idx = chunk_id * chunk_size
+        end_idx = min((chunk_id + 1) * chunk_size, BT)
+        _input_chunk = _input[start_idx:end_idx]  # chunk_size x H
 
-            # when doing matmul, use the original precision
+        # when doing matmul, use the original precision
+        if logits_storage is not None:
+            logits_chunk = logits_storage[: end_idx - start_idx]
+            torch.mm(_input_chunk, weight.t(), out=logits_chunk)
+            if bias is not None:
+                logits_chunk.add_(bias)
+        else:
             logits_chunk = _input_chunk @ weight.t()  # chunk_size x V
             if bias is not None:
                 logits_chunk = logits_chunk + bias
 
-            target_chunk = target[start_idx:end_idx]  # chunk_size,
+        target_chunk = target[start_idx:end_idx]  # chunk_size,
 
-            # Compute predicted probabilities for token scaling if needed
-            if use_token_scaling:
-                # Compute softmax probabilities for scaling
-                # We need to compute this before the cross entropy kernel modifies logits_chunk
-                logits_for_softmax = logits_chunk.detach().clone()  # Detach to avoid gradient flow
-                if softcap is not None:
-                    logits_for_softmax = softcap * torch.tanh(logits_for_softmax / softcap)
+        # Compute predicted probabilities for token scaling if needed
+        if use_token_scaling:
+            # Compute softmax probabilities for scaling
+            # We need to compute this before the cross entropy kernel modifies logits_chunk
+            logits_for_softmax = logits_chunk.detach().clone()  # Detach to avoid gradient flow
+            if softcap is not None:
+                logits_for_softmax = softcap * torch.tanh(logits_for_softmax / softcap)
 
-                # Compute softmax to get predicted probabilities
-                probs = torch.softmax(logits_for_softmax, dim=-1)
+            # Compute softmax to get predicted probabilities
+            probs = torch.softmax(logits_for_softmax, dim=-1)
+            del logits_for_softmax
 
-                # Get predicted probabilities for token scaling, handling ignored targets
-                valid_target_mask = target_chunk != ignore_index
-                valid_targets = target_chunk[valid_target_mask]
+            # Get predicted probabilities for token scaling, handling ignored targets
+            valid_target_mask = target_chunk != ignore_index
+            valid_targets = target_chunk[valid_target_mask]
 
-                if len(valid_targets) > 0:
-                    # Gather probabilities only for valid targets
-                    valid_probs = probs[valid_target_mask]
-                    pred_probs_valid = torch.gather(valid_probs, -1, valid_targets.unsqueeze(-1)).squeeze(-1)
+            if len(valid_targets) > 0:
+                # Gather probabilities only for valid targets
+                valid_probs = probs[valid_target_mask]
+                pred_probs_valid = torch.gather(valid_probs, -1, valid_targets.unsqueeze(-1)).squeeze(-1)
+                del valid_probs
 
-                    # Create full tensor with zeros for ignored targets
-                    pred_probs = torch.zeros_like(target_chunk, dtype=probs.dtype, device=probs.device)
-                    pred_probs[valid_target_mask] = pred_probs_valid
-                else:
-                    # All targets are ignored
-                    pred_probs = torch.zeros_like(target_chunk, dtype=probs.dtype, device=probs.device)
+                # Create full tensor with zeros for ignored targets
+                pred_probs = torch.zeros_like(target_chunk, dtype=probs.dtype, device=probs.device)
+                pred_probs[valid_target_mask] = pred_probs_valid
+                del pred_probs_valid
+            else:
+                # All targets are ignored
+                pred_probs = torch.zeros_like(target_chunk, dtype=probs.dtype, device=probs.device)
 
-                # Store the scaling factors
-                scaling_factors = pred_probs.detach()  # Detach to ensure no gradient flow
+            # Store the scaling factors
+            scaling_factors = pred_probs.detach()  # Detach to ensure no gradient flow
+            del probs, pred_probs, valid_target_mask, valid_targets
 
-            # ensure _input and target are contiguous
-            logits_chunk = logits_chunk.contiguous()
-            target_chunk = target_chunk.contiguous()
+        # ensure _input and target are contiguous
+        logits_chunk = logits_chunk.contiguous()
+        target_chunk = target_chunk.contiguous()
 
-            if ce_impl is None:
-                loss_1d_slice = loss_1d[start_idx:end_idx]
-                z_loss_1d_slice = z_loss_1d[start_idx:end_idx] if return_z_loss else None
-                token_accuracy_1d_slice = token_accuracy_1d[start_idx:end_idx] if return_token_accuracy else None
-                predicted_tokens_1d_slice = predicted_tokens_1d[start_idx:end_idx] if return_predicted_tokens else None
-                block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+        if ce_impl is None:
+            loss_1d_slice = loss_1d[start_idx:end_idx]
+            z_loss_1d_slice = z_loss_1d[start_idx:end_idx] if return_z_loss else None
+            token_accuracy_1d_slice = token_accuracy_1d[start_idx:end_idx] if return_token_accuracy else None
+            predicted_tokens_1d_slice = predicted_tokens_1d[start_idx:end_idx] if return_predicted_tokens else None
+            block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
 
+            with device_context(_input.device):
                 liger_cross_entropy_kernel[(end_idx - start_idx,)](
                     X_ptr=logits_chunk,
                     X_stride=logits_chunk.stride(-2),
@@ -218,167 +249,215 @@ def fused_linear_cross_entropy_forward(
                     BLOCK_SIZE=block_size,
                     num_warps=32 if not is_hip() else 16,
                 )
-                grad_logits_chunk = logits_chunk
-            else:
-                ce_args = (
-                    logits_chunk,
-                    target_chunk,
-                    ce_weight,
-                    ignore_index,
-                    lse_square_scale,
-                    label_smoothing,
-                    reduction,
-                    softcap,
-                    total_n_non_ignore,
-                    total_sum_non_ignore_ce_weight,
-                    ce_weight_sum,
-                    return_z_loss,
-                    return_token_accuracy,
-                    return_predicted_tokens,
-                    input_requires_grad,
-                )
-                (
-                    loss_1d_slice,
-                    z_loss_1d_slice,
-                    token_accuracy_1d_slice,
-                    predicted_tokens_1d_slice,
-                    grad_logits_chunk,
-                ) = dispatch(
-                    "cross_entropy_loss_and_grad",
-                    *ce_args,
-                    impl=ce_impl,
-                    mode=ce_mode,
-                )
+            grad_logits_chunk = logits_chunk
+        else:
+            ce_args = (
+                logits_chunk,
+                target_chunk,
+                ce_weight,
+                ignore_index,
+                lse_square_scale,
+                label_smoothing,
+                reduction,
+                softcap,
+                total_n_non_ignore,
+                total_sum_non_ignore_ce_weight,
+                ce_weight_sum,
+                return_z_loss,
+                return_token_accuracy,
+                return_predicted_tokens,
+                input_requires_grad,
+            )
+            (
+                loss_1d_slice,
+                z_loss_1d_slice,
+                token_accuracy_1d_slice,
+                predicted_tokens_1d_slice,
+                grad_logits_chunk,
+            ) = dispatch(
+                "cross_entropy_loss_and_grad",
+                *ce_args,
+                impl=ce_impl,
+                mode=ce_mode,
+            )
+            del ce_args
 
-            # Apply token scaling if requested
-            if use_token_scaling:
-                loss_1d_slice = loss_1d_slice * scaling_factors
-                if return_z_loss:
-                    z_loss_1d_slice = z_loss_1d_slice * scaling_factors
+        # CE may return an alias of logits. Keep only the gradient reference so
+        # replacing it with scaled gradients also releases fallback logits.
+        del logits_chunk
 
-            loss_1d[start_idx:end_idx] = loss_1d_slice
+        # Apply token scaling if requested
+        if use_token_scaling:
+            loss_1d_slice = loss_1d_slice * scaling_factors
             if return_z_loss:
-                z_loss_1d[start_idx:end_idx] = z_loss_1d_slice
-            if return_token_accuracy:
-                token_accuracy_1d[start_idx:end_idx] = token_accuracy_1d_slice
-            if return_predicted_tokens:
-                predicted_tokens_1d[start_idx:end_idx] = predicted_tokens_1d_slice
+                z_loss_1d_slice = z_loss_1d_slice * scaling_factors
 
-            # Apply token scaling to gradients if requested
-            if use_token_scaling:
-                # Expand scaling factors to match gradient dimensions
-                scaling_factors_expanded = scaling_factors.unsqueeze(-1)  # chunk_size x 1
-                grad_logits_chunk = grad_logits_chunk * scaling_factors_expanded
+        loss_1d[start_idx:end_idx] = loss_1d_slice
+        if return_z_loss:
+            z_loss_1d[start_idx:end_idx] = z_loss_1d_slice
+        if return_token_accuracy:
+            token_accuracy_1d[start_idx:end_idx] = token_accuracy_1d_slice
+        if return_predicted_tokens:
+            predicted_tokens_1d[start_idx:end_idx] = predicted_tokens_1d_slice
 
-            # reduction="none": fold the per-token upstream gradient in HERE, before the
-            # projections below sum over the token dimension. grad_weight is
-            # sum_i go_i * (g_i outer x_i); once the sum has happened the per-token
-            # weights can no longer be recovered, so scaling grad_weight afterwards
-            # (as element_mul_kernel does) is mathematically incapable of being correct.
-            if token_grad_output is not None:
-                grad_logits_chunk = grad_logits_chunk * token_grad_output[start_idx:end_idx].unsqueeze(-1).to(
-                    grad_logits_chunk.dtype
-                )
+        # Apply token scaling to gradients if requested
+        if use_token_scaling:
+            # Expand scaling factors to match gradient dimensions
+            scaling_factors_expanded = scaling_factors.unsqueeze(-1)  # chunk_size x 1
+            grad_logits_chunk = grad_logits_chunk * scaling_factors_expanded
+            del scaling_factors, scaling_factors_expanded
 
-            if input_requires_grad:
+        # reduction="none": fold the per-token upstream gradient in HERE, before the
+        # projections below sum over the token dimension. grad_weight is
+        # sum_i go_i * (g_i outer x_i); once the sum has happened the per-token
+        # weights can no longer be recovered, so scaling grad_weight afterwards
+        # (as element_mul_kernel does) is mathematically incapable of being correct.
+        if token_grad_output is not None:
+            grad_logits_chunk = grad_logits_chunk * token_grad_output[start_idx:end_idx].unsqueeze(-1).to(
+                grad_logits_chunk.dtype
+            )
+
+        if input_requires_grad:
+            if use_mm_out and grad_logits_chunk.dtype == grad_input.dtype:
+                torch.mm(grad_logits_chunk, weight, out=grad_input[start_idx:end_idx])
+            else:
                 grad_input[start_idx:end_idx] = grad_logits_chunk @ weight
 
-            if grad_weight is not None and input_requires_grad:
-                grad_logits_t = grad_logits_chunk.t()
-                if (
-                    _ADDMM_SUPPORTS_OUT_DTYPE
-                    and grad_weight.device.type == "cuda"
-                    and torch.cuda.get_device_capability(grad_weight.device)[0] >= 8
-                    and grad_weight.dtype == torch.float32
-                    and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
-                ):
-                    # Unlike torch.mm, torch.addmm's out_dtype path does not participate in
-                    # autocast operand casting, so under AMP (fp32 params, no bias) _input_chunk
-                    # can stay fp32 while grad_logits is the autocast dtype. addmm requires mat1
-                    # and mat2 to share a dtype, so align _input_chunk before accumulating.
-                    input_chunk = _input_chunk
-                    if input_chunk.dtype != grad_logits_t.dtype:
-                        input_chunk = input_chunk.to(grad_logits_t.dtype)
-                    torch.addmm(
-                        grad_weight,
-                        grad_logits_t,
-                        input_chunk,
-                        out_dtype=torch.float32,
-                        out=grad_weight,
-                    )
-                else:
-                    grad_weight += torch.mm(grad_logits_chunk.t(), _input_chunk).float()
-
-            if bias is not None and input_requires_grad:
-                torch.add(
-                    input=grad_bias,
-                    other=grad_logits_chunk.sum(dim=0),
-                    out=grad_bias,
-                    alpha=1.0,
+        if grad_weight is not None and input_requires_grad:
+            grad_logits_t = grad_logits_chunk.t()
+            if (
+                _ADDMM_SUPPORTS_OUT_DTYPE
+                and grad_weight.device.type == "cuda"
+                and torch.cuda.get_device_capability(grad_weight.device)[0] >= 8
+                and grad_weight.dtype == torch.float32
+                and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
+            ):
+                # FP32 accumulator (accum_dtype=torch.float32, or fp32 params under AMP).
+                # Unlike torch.mm, torch.addmm's out_dtype path does not participate in
+                # autocast operand casting, so under AMP (fp32 params, no bias) _input_chunk
+                # can stay fp32 while grad_logits is the autocast dtype. addmm requires mat1
+                # and mat2 to share a dtype, so align _input_chunk before accumulating.
+                input_chunk = _input_chunk
+                if input_chunk.dtype != grad_logits_t.dtype:
+                    input_chunk = input_chunk.to(grad_logits_t.dtype)
+                torch.addmm(
+                    grad_weight,
+                    grad_logits_t,
+                    input_chunk,
+                    out_dtype=torch.float32,
+                    out=grad_weight,
                 )
+                del input_chunk
+            elif (
+                grad_weight.device.type == "cuda"
+                and torch.cuda.get_device_capability(grad_weight.device)[0] >= 8
+                and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
+                and grad_weight.dtype == grad_logits_t.dtype
+            ):
+                # Low-precision accumulator (accum_dtype=None with bf16/fp16 params) whose
+                # dtype already matches grad_logits. Accumulate straight into grad_weight with
+                # addmm(out=grad_weight); this mirrors the CuTe backend's direct bf16 addmm and
+                # avoids the legacy path's parameter-sized bf16->fp32 temporary + cast per chunk.
+                # In-place out ops are not autocast, so -- as torch.mm's autocast used to do --
+                # align _input_chunk (which may be promoted fp32 under bf16 AMP) to grad_logits.
+                input_chunk = _input_chunk
+                if input_chunk.dtype != grad_logits_t.dtype:
+                    input_chunk = input_chunk.to(grad_logits_t.dtype)
+                torch.addmm(
+                    grad_weight,
+                    grad_logits_t,
+                    input_chunk,
+                    out=grad_weight,
+                )
+                del input_chunk
+            else:
+                # Legacy fallback: unsupported torch/device (no out_dtype), fp64 accumulators,
+                # or a dtype mismatch (e.g. fp32 grad_logits promoted under AMP). Correct but
+                # allocates a parameter-sized fp32 temporary before summing into grad_weight.
+                grad_weight += torch.mm(grad_logits_chunk.t(), _input_chunk).float()
+            del grad_logits_t
 
-        # Need extra calculations for backward if reduction=='none'. Not supporting reduction='none' now.
-        # if reduction == "none":
-        #     loss = loss_1d
-        #     z_loss = z_loss_1d if return_z_loss else None
+        if bias is not None and input_requires_grad:
+            torch.add(
+                input=grad_bias,
+                other=grad_logits_chunk.sum(dim=0),
+                out=grad_bias,
+                alpha=1.0,
+            )
 
-        if reduction == "none":
-            # Return per-token losses
-            loss = loss_1d
-            z_loss = z_loss_1d if return_z_loss else None
-            token_accuracy = token_accuracy_1d if return_token_accuracy else None
-        else:
-            loss = torch.sum(loss_1d)
-            z_loss = torch.sum(z_loss_1d) if return_z_loss else None
-            # For accuracy, we compute the mean across all non-ignored tokens
-            token_accuracy = torch.sum(token_accuracy_1d) / total_n_non_ignore if return_token_accuracy else None
+        # In particular, no transposed/scaled gradient or CE argument tuple may
+        # keep the previous chunk alive when the fallback allocates new logits.
+        del grad_logits_chunk, _input_chunk, target_chunk
 
-        predicted_tokens = predicted_tokens_1d if return_predicted_tokens else None
+    # Release even the persistent buffer before allocating a dtype-converted dW.
+    del logits_storage
 
-        # Cast back to original dtype
-        grad_weight = grad_weight.to(weight.dtype) if grad_weight is not None else None
-        grad_bias = grad_bias.to(bias.dtype) if grad_bias is not None else None
+    # Need extra calculations for backward if reduction=='none'. Not supporting reduction='none' now.
+    # if reduction == "none":
+    #     loss = loss_1d
+    #     z_loss = z_loss_1d if return_z_loss else None
 
-        return loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight, grad_bias
+    if reduction == "none":
+        # Return per-token losses
+        loss = loss_1d
+        z_loss = z_loss_1d if return_z_loss else None
+        token_accuracy = token_accuracy_1d if return_token_accuracy else None
+    else:
+        loss = torch.sum(loss_1d)
+        z_loss = torch.sum(z_loss_1d) if return_z_loss else None
+        # For accuracy, we compute the mean across all non-ignored tokens
+        token_accuracy = torch.sum(token_accuracy_1d) / total_n_non_ignore if return_token_accuracy else None
+
+    predicted_tokens = predicted_tokens_1d if return_predicted_tokens else None
+
+    # Cast back to original dtype
+    grad_weight = grad_weight.to(weight.dtype) if grad_weight is not None else None
+    grad_bias = grad_bias.to(bias.dtype) if grad_bias is not None else None
+
+    return loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight, grad_bias
 
 
 def fused_linear_cross_entropy_backward(grad_output, grad_input, grad_weight, grad_bias):
     # If cross entropy is the last layer, grad_output is 1.0. Skip the mul to save time
-    with device_context(grad_input.device):
-        if not torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
-            # We use a Triton kernel instead of a PyTorch operation because modifying inputs in-place
-            # for gradient storage and backward multiple times causes anomalies with PyTorch but not with Triton.
-            BT, H = grad_input.shape
-            n_rows = BT
-            BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
+    if not torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
+        # We use a Triton kernel instead of a PyTorch operation because modifying inputs in-place
+        # for gradient storage and backward multiple times causes anomalies with PyTorch but not with Triton.
+        BT, H = grad_input.shape
+        n_rows = BT
+        BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
 
+        with device_context(grad_input.device):
             element_mul_kernel[(n_rows,)](
                 grad_input,
                 grad_input.stride(-2),
                 grad_output,
                 H,
                 BLOCK_SIZE=BLOCK_SIZE,
+                X_col_stride=grad_input.stride(-1),
                 num_warps=32 if not is_hip() else 16,
             )
 
-            # handle grad_weight
-            if grad_weight is not None:
-                V, H = grad_weight.shape
-                n_rows = V
+        # handle grad_weight
+        if grad_weight is not None:
+            V, H = grad_weight.shape
+            n_rows = V
 
+            with device_context(grad_weight.device):
                 element_mul_kernel[(n_rows,)](
                     grad_weight,
                     grad_weight.stride(-2),
                     grad_output,
                     H,
                     BLOCK_SIZE=BLOCK_SIZE,
+                    X_col_stride=grad_weight.stride(-1),
                     num_warps=32 if not is_hip() else 16,
                 )
 
-            if grad_bias is not None:
-                V = grad_bias.shape[0]
-                n_rows = V
+        if grad_bias is not None:
+            V = grad_bias.shape[0]
+            n_rows = V
 
+            with device_context(grad_bias.device):
                 element_mul_kernel[(n_rows,)](
                     grad_bias,
                     grad_bias.stride(-1),
@@ -387,7 +466,7 @@ def fused_linear_cross_entropy_backward(grad_output, grad_input, grad_weight, gr
                     BLOCK_SIZE=BLOCK_SIZE,
                     num_warps=32 if not is_hip() else 16,
                 )
-        return grad_input, grad_weight, grad_bias
+    return grad_input, grad_weight, grad_bias
 
 
 class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
@@ -414,6 +493,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
         return_predicted_tokens: bool = False,
         ce_impl=None,
         ce_mode=None,
+        chunk_mem_const: int = _CHUNK_MEM_CONST,
     ):
         """
         Fusing the last linear layer with cross-entropy loss
@@ -439,6 +519,8 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
             Default: False.
         return_token_accuracy (bool): When `return_token_accuracy` is `True`, computes and returns per-token accuracy without materializing logits. Default: `False`
         return_predicted_tokens (bool): When `return_predicted_tokens` is `True`, returns per-token predicted class indices (argmax) without materializing logits. Default: `False`
+        chunk_mem_const (int): transient-logits budget multiplier. Defaults to
+            `1`; larger values trade memory for fewer chunk reductions.
         """
 
         # With reduction="none" the loss is per-token, so backward receives a
@@ -470,6 +552,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
                 ce_impl=ce_impl,
                 ce_mode=ce_mode,
                 compute_gradients=False if ctx.defer_grads else None,
+                chunk_mem_const=chunk_mem_const,
             )
         )
 
@@ -488,6 +571,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
                 # reduction="none" path re-enters forward from backward to recompute grads.
                 ce_impl=ce_impl,
                 ce_mode=ce_mode,
+                chunk_mem_const=chunk_mem_const,
             )
             ctx.weight_requires_grad = weight.requires_grad
         else:
@@ -532,7 +616,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
             grad_input, grad_weight, grad_bias = fused_linear_cross_entropy_backward(
                 grad_output, grad_input, grad_weight, grad_bias
             )
-        return (
+        gradients = (
             grad_input,
             grad_weight,
             None,
@@ -550,4 +634,6 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
             None,  # return_predicted_tokens
             None,  # ce_impl
             None,  # ce_mode
+            None,  # chunk_mem_const
         )
+        return gradients[: len(ctx.needs_input_grad)]
