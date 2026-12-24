@@ -457,11 +457,6 @@ apply_liger_tiled_mlp(model=model, num_shards=4)
 It is also reachable through the standard instance patching entry point (and therefore the Hugging Face
 Trainer `use_liger_kernel` config) via the `tiled_mlp` and `tiled_mlp_num_shards` keyword arguments.
 
-> [!NOTE]
-> Tiled MLP uses non-reentrant activation checkpointing per shard and supports DDP, FSDP1, and FSDP2
-> (including frozen inputs). It also aligns shard counts across ranks for sharded-parameter backends
-> and unshards FSDP2 submodules during recomputation.
-
 ### 3. Compose Your Own Model
 
 You can take individual [kernels](https://github.com/linkedin/Liger-Kernel?tab=readme-ov-file#model-kernels) to compose your models.
