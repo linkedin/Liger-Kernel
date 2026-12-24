@@ -17,6 +17,7 @@ from cutlass.cutlass_dsl import T
 from cutlass.cutlass_dsl import dsl_user_op
 
 from liger_kernel.ops.cutedsl.ops.utils import to_cute_tensor
+from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.utils import infer_device_arch
 
@@ -944,20 +945,46 @@ def cross_entropy_forward(
     return loss, z_loss, token_accuracy, predicted_tokens, _input
 
 
+def _can_scale_in_place() -> bool:
+    """Return True only during a final eager autograd backward where saved tensors will not be reused."""
+    if _is_compiling():
+        return False
+    keep_graph = getattr(torch._C._autograd, "_get_current_graph_task_keep_graph", None)
+    return keep_graph is not None and not keep_graph()
+
+
+def _mul_preserving_dtype(_input: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    if _is_compiling():
+        return (_input * scale).to(_input.dtype)
+    grad = torch.empty_like(_input)
+    torch.mul(_input, scale, out=grad)
+    return grad
+
+
 def cross_entropy_backward(_input, grad_output):
-    """Scale the saved in-place gradient by grad_output (chain rule from upstream)."""
-    # CE is usually the last layer -> grad_output == 1.0; skip the mul.
-    if torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
-        return _input
-    # reduction="none": per-row upstream grad.
+    """Scale the saved gradient by grad_output (chain rule from upstream)."""
+    # reduction="none": per-row upstream grad (always out-of-place, preserves saved buffer).
     if grad_output.ndim > 0:
-        return _input * grad_output.unsqueeze(dim=1)
-    # reduction in {mean, sum}: scalar upstream grad. Scale the saved gradient IN PLACE so we
-    # never materialize a second BT×V buffer (Triton-parity peak memory: 1x logits, not 2x).
-    # A raw CuTe DSL kernel is used instead of `_input *= grad_output` because the torch op
-    # bumps the forward output's autograd version counter and breaks repeated backward.
-    _scale_in_place(_input, grad_output)
-    return _input
+        return _mul_preserving_dtype(_input, grad_output.unsqueeze(dim=1))
+    # Only the final eager backward can safely reuse or mutate ctx.saved_tensors[0] in place
+    # (preserving 1x-logits peak memory for standard training). Under retain_graph=True,
+    # torch.compile, or direct calls outside autograd, return a fresh tensor so neither the
+    # saved buffer nor an earlier backward's returned gradient can be overwritten.
+    if _can_scale_in_place():
+        # CE is usually the last layer -> grad_output == 1.0; skip the mul.
+        if torch.equal(grad_output, torch.tensor(1.0, dtype=grad_output.dtype, device=grad_output.device)):
+            return _input
+        # reduction in {mean, sum}: scalar upstream grad. Scale the saved gradient IN PLACE so we
+        # never materialize a second BT×V buffer (Triton-parity peak memory: 1x logits, not 2x).
+        # A raw CuTe DSL kernel is used instead of `_input *= grad_output` because the torch op
+        # bumps the forward output's autograd version counter and breaks repeated backward.
+        _scale_in_place(_input, grad_output)
+        return _input
+    if not _is_compiling() and torch.equal(
+        grad_output, torch.tensor(1.0, dtype=grad_output.dtype, device=grad_output.device)
+    ):
+        return _input.clone()
+    return _mul_preserving_dtype(_input, grad_output)
 
 
 class LigerCrossEntropyFunction(torch.autograd.Function):
