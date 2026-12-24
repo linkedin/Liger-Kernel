@@ -70,7 +70,9 @@ from liger_kernel.ops.cutedsl.ops._sm100_gemm import K_ALIGNMENT
 from liger_kernel.ops.cutedsl.ops._sm100_gemm import run_grouped_epilogue_gemm_stacked
 from liger_kernel.ops.cutedsl.ops.utils import make_fake_tensor
 from liger_kernel.ops.cutedsl.ops.utils import torch2cute_dtype_map
+from liger_kernel.ops.utils import broadcast_binary_operands
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import reduce_grad_to_shape
 from liger_kernel.utils import infer_device_arch
 
 # log2(e); sigmoid(x) = 1 / (1 + exp(-x)) = 1 / (1 + exp2(-x * LOG2E))
@@ -870,6 +872,7 @@ def swiglu_forward(a, b, gate_multiplier: float = 1.0):
         raise TypeError(f"a and b must have the same dtype, got {a.dtype} and {b.dtype}.")
     _validate_supported_dtype(a.dtype)
 
+    a, b = broadcast_binary_operands(a, b)
     ori_shape = a.shape
     n_cols = ori_shape[-1]
     a = a.view(-1, n_cols).reshape(-1)
@@ -956,13 +959,19 @@ class LigerSiLUMulCuteDSLFunction(torch.autograd.Function):
                 a = torch.distributed.tensor.distribute_tensor(a, device_mesh=device_mesh, placements=placements)
             if not isinstance(b, torch.distributed.tensor.DTensor):
                 b = torch.distributed.tensor.distribute_tensor(b, device_mesh=device_mesh, placements=placements)
-            a_local, b_local, c_local = swiglu_forward(a.to_local(), b.to_local(), gate_multiplier)
+            a_local_in = a.to_local()
+            b_local_in = b.to_local()
+            ctx.orig_a_shape = a_local_in.shape
+            ctx.orig_b_shape = b_local_in.shape
+            a_local, b_local, c_local = swiglu_forward(a_local_in, b_local_in, gate_multiplier)
             if down_multiplier != 1.0:
                 c_local = c_local * down_multiplier
             ctx.save_for_backward(a_local, b_local)
             ctx.dtensor_metadata = (device_mesh, placements)
             return torch.distributed.tensor.DTensor.from_local(c_local, device_mesh, placements)
         else:
+            ctx.orig_a_shape = a.shape
+            ctx.orig_b_shape = b.shape
             a, b, c = swiglu_forward(a, b, gate_multiplier)
             if down_multiplier != 1.0:
                 c = c * down_multiplier
@@ -989,6 +998,8 @@ class LigerSiLUMulCuteDSLFunction(torch.autograd.Function):
             if down_multiplier != 1.0:
                 dc_local = dc_local * down_multiplier
             a_local, b_local = swiglu_backward(a, b, dc_local, gate_multiplier)
+            a_local = reduce_grad_to_shape(a_local, ctx.orig_a_shape)
+            b_local = reduce_grad_to_shape(b_local, ctx.orig_b_shape)
             return (
                 torch.distributed.tensor.DTensor.from_local(a_local, device_mesh, placements),
                 torch.distributed.tensor.DTensor.from_local(b_local, device_mesh, placements),
@@ -999,4 +1010,6 @@ class LigerSiLUMulCuteDSLFunction(torch.autograd.Function):
         if down_multiplier != 1.0:
             dc = dc * down_multiplier
         a, b = swiglu_backward(a, b, dc, gate_multiplier)
+        a = reduce_grad_to_shape(a, ctx.orig_a_shape)
+        b = reduce_grad_to_shape(b, ctx.orig_b_shape)
         return a, b, None, None

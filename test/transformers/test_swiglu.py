@@ -858,3 +858,48 @@ def test_triton_silumul_cuda_graph(shape, dtype):
 
     max_abs_diff = (graph_out.float() - eager_out.float()).abs().max().item()
     assert max_abs_diff == 0.0, f"graph vs eager mismatch: max_abs_diff={max_abs_diff}"
+
+
+@pytest.mark.parametrize(
+    "a_shape, b_shape",
+    [
+        ((4, 8, 256), (1, 8, 256)),
+        ((1, 8, 256), (4, 8, 256)),
+        ((4, 8, 256), (8, 256)),
+    ],
+)
+def test_swiglu_broadcast_operands_forward_and_backward(a_shape, b_shape):
+    """Broadcastable (a, b) shapes must match PyTorch SiLU-mul without OOB reads or writes."""
+    torch.manual_seed(0)
+    poison = [torch.full((4, 8, 256), 100.0, device=device, dtype=torch.float32) for _ in range(8)]
+    del poison
+
+    a_base = torch.randn(*a_shape, device=device, dtype=torch.float32)
+    b_base = torch.randn(*b_shape, device=device, dtype=torch.float32)
+
+    a_ref = a_base.clone().requires_grad_(True)
+    b_ref = b_base.clone().requires_grad_(True)
+    a_test = a_base.clone().requires_grad_(True)
+    b_test = b_base.clone().requires_grad_(True)
+
+    ref_out = _ref_silu_mul(a_ref, b_ref)
+    test_out = liger_swiglu(a_test, b_test)
+
+    assert test_out.shape == ref_out.shape
+    torch.testing.assert_close(test_out, ref_out, atol=1e-4, rtol=1e-4)
+
+    dc = torch.randn_like(ref_out)
+    ref_out.backward(dc)
+    test_out.backward(dc.clone())
+
+    assert a_test.grad.shape == a_ref.grad.shape
+    assert b_test.grad.shape == b_ref.grad.shape
+    torch.testing.assert_close(a_test.grad, a_ref.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(b_test.grad, b_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_swiglu_incompatible_shapes_raise_value_error():
+    a = torch.randn(4, 8, 256, device=device, dtype=torch.float32)
+    b = torch.randn(3, 8, 256, device=device, dtype=torch.float32)
+    with pytest.raises(ValueError, match="Incompatible shapes"):
+        liger_swiglu(a, b)

@@ -75,6 +75,8 @@ from liger_kernel.ops._nvidia_shared import is_dtensor as _is_dtensor
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.compile_utils import make_fake_tensor as fake_tensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dtype_map
+from liger_kernel.ops.utils import broadcast_binary_operands
+from liger_kernel.ops.utils import reduce_grad_to_shape
 
 
 # ===========================================================================
@@ -432,6 +434,7 @@ def _swiglu_cutedsl_forward(
     Returns ``(a_eff, b, c)`` where ``a_eff`` is the gate-multiplied ``a``
     saved for the backward.  ``c`` keeps the original shape.
     """
+    a, b = broadcast_binary_operands(a, b)
     shape = a.shape
     N = shape[-1]
     # Pre-scale a by gate_multiplier so the kernel only sees silu(a') * b.
@@ -488,6 +491,8 @@ class _LigerSwiGLUCuTeDSLFunction(torch.autograd.Function):
         b = _to_local_if_dtensor(b)
         a = a.contiguous()
         b = b.contiguous()
+        ctx.orig_a_shape = a.shape
+        ctx.orig_b_shape = b.shape
         gate_multiplier = float(gate_multiplier)
         down_multiplier = float(down_multiplier)
         ctx.gate_multiplier = gate_multiplier
@@ -501,6 +506,8 @@ class _LigerSwiGLUCuTeDSLFunction(torch.autograd.Function):
         dc = _to_local_if_dtensor(dc).contiguous()
         a_eff, b = ctx.saved_tensors
         da, db = _swiglu_cutedsl_backward(dc, a_eff, b, ctx.gate_multiplier, ctx.down_multiplier)
+        da = reduce_grad_to_shape(da, ctx.orig_a_shape)
+        db = reduce_grad_to_shape(db, ctx.orig_b_shape)
         return da, db, None, None
 
 

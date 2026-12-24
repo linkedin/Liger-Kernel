@@ -4,10 +4,12 @@ import torch
 import triton
 import triton.language as tl
 
+from liger_kernel.ops.utils import broadcast_binary_operands
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import reduce_grad_to_shape
 from liger_kernel.utils import is_npu_available
 
 if compare_version("triton", operator.ge, "3.0.0") and not is_npu_available():
@@ -85,6 +87,7 @@ def _geglu_tanh_backward_kernel(dc, a, b, stride, n_cols: tl.constexpr, BLOCK_SI
 
 
 def geglu_forward(a, b):
+    a, b = broadcast_binary_operands(a, b)
     ori_shape = a.shape
 
     n_cols = ori_shape[-1]
@@ -134,6 +137,8 @@ class LigerGELUMulFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def forward(ctx, a, b):
+        ctx.orig_a_shape = a.shape
+        ctx.orig_b_shape = b.shape
         a, b, c = geglu_forward(a, b)
         ctx.save_for_backward(a, b)
         return c
@@ -143,4 +148,6 @@ class LigerGELUMulFunction(torch.autograd.Function):
     def backward(ctx, dc):
         a, b = ctx.saved_tensors
         a, b = geglu_backward(a, b, dc)
+        a = reduce_grad_to_shape(a, ctx.orig_a_shape)
+        b = reduce_grad_to_shape(b, ctx.orig_b_shape)
         return a, b
