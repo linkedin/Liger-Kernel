@@ -458,9 +458,9 @@ It is also reachable through the standard instance patching entry point (and the
 Trainer `use_liger_kernel` config) via the `tiled_mlp` and `tiled_mlp_num_shards` keyword arguments.
 
 > [!NOTE]
-> Distributed support, verified on 2x H100: tiled gradients match a non-tiled reference under both FSDP2
-> (`torch.distributed.fsdp.fully_shard`) and DeepSpeed ZeRO-3. Plain DDP is not yet covered (a fix is in
-> flight in #1125). Verify gradient correctness for your setup before relying on it.
+> Tiled MLP uses non-reentrant activation checkpointing per shard and supports DDP, FSDP1, and FSDP2
+> (including frozen inputs). It also aligns shard counts across ranks for sharded-parameter backends
+> and unshards FSDP2 submodules during recomputation.
 
 ### 3. Compose Your Own Model
 
