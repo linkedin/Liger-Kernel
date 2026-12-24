@@ -115,6 +115,9 @@ def _moe_router_histogram_kernel(
         other=-1,
     )
 
+    # Every warp's zeroing store above has to land before any warp starts adding.
+    tl.debug_barrier()
+
     # Flatten and atomically histogram into partial_sum[:, tile_id].
     flat_experts = tl.reshape(expert_ids, [TOKENS_PER_TILE * K_POW2])
     flat_mask = tl.reshape(load_mask, [TOKENS_PER_TILE * K_POW2])
