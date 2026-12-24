@@ -186,3 +186,99 @@ def test_kl_div_cutedsl_honors_nondefault_eps(eps):
     actual.backward()
     expected.backward()
     torch.testing.assert_close(y_pred.grad, y_pred_ref.grad, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("V", [1, 71, 1001, 16001])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("log_target", [False, True])
+@pytest.mark.parametrize("reduction", ["sum", "mean", "batchmean"])
+def test_kl_div_cutedsl_odd_vocab_width(V, dtype, log_target, reduction):
+    """Odd-width 16-bit inputs must run cleanly on CuTe DSL without 16-bit cp.async ICE (#1865)."""
+    if "nvidia-cutedsl" not in _REGISTERED_BACKENDS:
+        pytest.skip("CuTe DSL kl_div is unavailable")
+
+    torch.manual_seed(0)
+    y_pred = torch.log_softmax(
+        torch.randn(4, V, device="cuda", dtype=dtype),
+        dim=-1,
+    ).requires_grad_(True)
+    if log_target:
+        y_true = torch.log_softmax(
+            torch.randn(4, V, device="cuda", dtype=dtype),
+            dim=-1,
+        )
+    else:
+        y_true = torch.softmax(
+            torch.randn(4, V, device="cuda", dtype=dtype),
+            dim=-1,
+        )
+    y_pred_ref = y_pred.detach().clone().requires_grad_(True)
+
+    actual = dispatch(
+        "kl_div",
+        y_pred,
+        y_true,
+        reduction,
+        log_target,
+        1e-10,
+        backend="nvidia-cutedsl",
+    )
+    expected = dispatch(
+        "kl_div",
+        y_pred_ref,
+        y_true,
+        reduction,
+        log_target,
+        1e-10,
+        backend="nvidia-triton",
+    )
+
+    atol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    rtol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(y_pred.grad, y_pred_ref.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("y_dtype,t_dtype", [(torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)])
+@pytest.mark.parametrize("V", [71, 1001])
+def test_kl_div_cutedsl_odd_vocab_mixed_dtype(y_dtype, t_dtype, V):
+    """Mixed 16-bit/32-bit odd-width inputs must use sync load for the 16-bit operand and cp.async for 32-bit."""
+    if "nvidia-cutedsl" not in _REGISTERED_BACKENDS:
+        pytest.skip("CuTe DSL kl_div is unavailable")
+
+    torch.manual_seed(0)
+    y_pred = torch.log_softmax(
+        torch.randn(4, V, device="cuda", dtype=y_dtype),
+        dim=-1,
+    ).requires_grad_(True)
+    y_true = torch.softmax(
+        torch.randn(4, V, device="cuda", dtype=t_dtype),
+        dim=-1,
+    )
+    y_pred_ref = y_pred.detach().clone().requires_grad_(True)
+
+    actual = dispatch(
+        "kl_div",
+        y_pred,
+        y_true,
+        "batchmean",
+        False,
+        1e-10,
+        backend="nvidia-cutedsl",
+    )
+    expected = dispatch(
+        "kl_div",
+        y_pred_ref,
+        y_true,
+        "batchmean",
+        False,
+        1e-10,
+        backend="nvidia-triton",
+    )
+
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(y_pred.grad.float(), y_pred_ref.grad.float(), atol=2e-2, rtol=2e-2)
