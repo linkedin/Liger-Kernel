@@ -59,3 +59,21 @@ def test_embedding_correctness(num_embeddings, embedding_dim, padding_idx, dtype
     liger_output.backward(grad_output)
 
     assert torch.allclose(torch_embedding.weight.grad, liger_embedding.weight.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(device != "npu", reason="Exercises Ascend embedding backward")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("num_repeats, embedding_dim", [(1024, 128), (4096, 256)])
+def test_ascend_embedding_repeated_indices(dtype, num_repeats, embedding_dim):
+    embedding = LigerEmbedding(4, embedding_dim, padding_idx=0).to(device=device, dtype=dtype)
+    indices = torch.ones((2, num_repeats), device=device, dtype=torch.long)
+    indices[1, ::2] = 0
+    indices[1, 1::2] = 2
+
+    output = embedding(indices)
+    output.backward(torch.ones_like(output))
+
+    expected = torch.zeros_like(embedding.weight)
+    expected[1] = num_repeats
+    expected[2] = num_repeats // 2
+    torch.testing.assert_close(embedding.weight.grad, expected, rtol=0, atol=0)
