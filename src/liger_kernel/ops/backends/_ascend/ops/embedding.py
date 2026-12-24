@@ -397,14 +397,15 @@ def embedding_backward(embeddings, indices, grad_output):
     indices = indices.contiguous().view(-1)
     grad_output = grad_output.contiguous().view(-1, embeddings.shape[1])
 
-    grad_weight = torch.zeros_like(embeddings)
-
     n_elements = indices.numel()
     embedding_dim = embeddings.shape[1]
     if n_elements == 0:
-        return grad_weight
+        return torch.zeros_like(embeddings)
 
-    block_m, block_n = _select_backward_tile_sizes(n_elements, embedding_dim, embeddings.element_size())
+    # Repeated indices can round away updates when atomics accumulate in the weight dtype.
+    acc_dtype = torch.float32 if embeddings.dtype in (torch.float16, torch.bfloat16) else embeddings.dtype
+    grad_weight = torch.zeros_like(embeddings, dtype=acc_dtype)
+    block_m, block_n = _select_backward_tile_sizes(n_elements, embedding_dim, grad_weight.element_size())
     num_cores = get_npu_core_count()
     use_2d = embedding_dim >= _WIDE_EMBEDDING_THRESHOLD or n_elements >= 4096
 
@@ -434,7 +435,7 @@ def embedding_backward(embeddings, indices, grad_output):
             BLOCK_SIZE_N=block_n,
         )
 
-    return grad_weight
+    return grad_weight.to(embeddings.dtype)
 
 
 class LigerEmbeddingFunction(torch.autograd.Function):
