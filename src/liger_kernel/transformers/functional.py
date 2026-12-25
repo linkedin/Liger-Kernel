@@ -12,6 +12,8 @@ from liger_kernel.ops import LigerFusedLinearJSDFunction
 from liger_kernel.ops import LigerFusedLinearKLDivFunction
 from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyTPFunction
 from liger_kernel.ops import LigerFusedNeighborhoodAttentionFunction
+from liger_kernel.ops import LigerGatedResidualReadFunction
+from liger_kernel.ops import LigerGatedResidualWriteFunction
 from liger_kernel.ops import LigerGELUMulFunction
 from liger_kernel.ops import LigerGroupNormFunction
 from liger_kernel.ops import LigerJSDFunction
@@ -388,6 +390,14 @@ def liger_layer_norm(X, W, B, eps):
 
 def liger_qwen2vl_mrope(q, k, cos, sin, mrope_section, unsqueeze_dim=1):
     return LigerQwen2VLMRopeFunction.apply(q, k, cos, sin, mrope_section, unsqueeze_dim)
+
+
+def liger_gated_residual_write(block_output, residual, write_logits):
+    return LigerGatedResidualWriteFunction.apply(block_output, residual, write_logits)
+
+
+def liger_gated_residual_read(mix_logits, normalized_input, n_groups):
+    return LigerGatedResidualReadFunction.apply(mix_logits, normalized_input, n_groups)
 
 
 def liger_relu_squared(x):
