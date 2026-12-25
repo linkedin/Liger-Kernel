@@ -13,6 +13,7 @@ except Exception:
     IS_QWEN_AVAILABLE = False
 
 from liger_kernel.ops import LigerQwen2VLMRopeFunction
+from liger_kernel.ops.qwen2vl_mrope import _triton_qwen2vl_mrope
 from liger_kernel.transformers.functional import liger_qwen2vl_mrope
 from liger_kernel.transformers.qwen2vl_mrope import liger_multimodal_rotary_pos_emb
 from liger_kernel.utils import infer_device
@@ -137,3 +138,62 @@ def test_functional_correctness(bsz, seq_len, num_q_heads, num_kv_heads, head_di
 
     torch.testing.assert_close(q1_grad, q2_grad, atol=atol, rtol=rtol)
     torch.testing.assert_close(k1_grad, k2_grad, atol=atol, rtol=rtol)
+
+
+_NEEDS_SECTION_GPU = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_properties(0).total_memory < 6 * 1024**3,
+    reason="needs >=6 GiB to hold one cos/sin section past the int32 boundary",
+)
+
+
+@_NEEDS_SECTION_GPU
+def test_section_offset_past_int32():
+    """One cos/sin section is ``bs * sl * hd`` elements, which wraps int32 past 2**31.
+
+    Driving this through the public wrapper would launch ``bs * sl`` programs and need four
+    sections resident (~17 GiB on a T4). Only the section stride is under test, and ``pid=0``
+    already dereferences the h section, so launch a single program with a large ``sl``.
+    """
+    hd = 128
+    bs = 1
+    sl = 2**24 + 1  # bs * sl * hd == 2**31 + 128, which goes negative in int32
+    section = bs * sl * hd
+    assert section > 2**31
+
+    torch.manual_seed(0)
+    q = torch.randn(hd, device=device, dtype=torch.float16)
+    k = torch.randn(hd, device=device, dtype=torch.float16)
+    q_ref, k_ref = q.clone(), k.clone()
+
+    # The t and w sections are masked out, so only cos[section:section + hd // 2] is read.
+    # cos == sin here, which is fine: this checks the address computation, not the values.
+    cos = torch.zeros(section + hd // 2, device=device, dtype=torch.float16)
+    h_cos = torch.arange(hd // 2, device=device, dtype=torch.float16) / hd
+    cos[section : section + hd // 2] = h_cos
+
+    _triton_qwen2vl_mrope[(1,)](
+        q,
+        k,
+        cos,
+        cos,
+        sl,
+        bs,
+        1,  # n_qh
+        1,  # n_kh
+        hd,
+        1,  # pad_n_qh
+        1,  # pad_n_kh
+        hd,  # pad_hd
+        0,  # mrope_section_t
+        hd // 2,  # mrope_section_h
+        BLOCK_SIZE=1,
+        BACKWARD_PASS=False,
+    )
+
+    half = hd // 2
+    q1, q2 = q_ref[:half], q_ref[half:]
+    k1, k2 = k_ref[:half], k_ref[half:]
+    torch.testing.assert_close(q[:half], q1 * h_cos - q2 * h_cos, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(q[half:], q2 * h_cos + q1 * h_cos, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(k[:half], k1 * h_cos - k2 * h_cos, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(k[half:], k2 * h_cos + k1 * h_cos, atol=1e-3, rtol=1e-3)
