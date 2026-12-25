@@ -490,6 +490,22 @@ def get_qwen4_exp_mini_config(**overrides):
     return Qwen4ExpTextConfig(**config)
 
 
+def get_qwen4_exp_mini_multimodal_config(text_config, *, vision_config=None, **kwargs):
+    """Pair a text config with a one-block vision tower projecting to its hidden size."""
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+
+    vision = {
+        "depth": 1,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "out_hidden_size": text_config.hidden_size,
+        "num_heads": 2,
+        "num_position_embeddings": 16,
+        **(vision_config or {}),
+    }
+    return Qwen4ExpConfig(text_config=text_config.to_dict(), vision_config=vision, **kwargs)
+
+
 @dataclass
 class MiniModelConfig:
     liger_kernel_patch_func: callable
@@ -1084,6 +1100,14 @@ def revert_liger_kernel_to_falcon_h1(model_config: MiniModelConfig):
     importlib.reload(modeling_falcon_h1)
     model_config.model_class = modeling_falcon_h1.FalconH1ForCausalLM
     print("Liger kernel patches have been reverted.")
+
+
+def revert_liger_kernel_to_qwen4_exp(model_config: MiniModelConfig):
+    from transformers.models.qwen4_exp import modeling_qwen4_exp
+
+    # Reload to unpatch liger kernel code
+    importlib.reload(modeling_qwen4_exp)
+    model_config.model_class = getattr(modeling_qwen4_exp, model_config.model_class.__name__)
 
 
 def revert_liger_kernel_to_qwen3_next(model_config: MiniModelConfig):

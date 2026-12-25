@@ -3287,7 +3287,8 @@ def apply_liger_kernel_to_qwen4_exp(
             Whether to apply Liger's fused linear cross entropy loss. Default is True.
             `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
-            This option applies only to ``Qwen4ExpForCausalLM``.
+            This option applies to ``Qwen4ExpForCausalLM`` and ``Qwen4ExpForConditionalGeneration`` and is
+            ignored for ``Qwen4ExpTextModel`` and ``Qwen4ExpModel``, which have no LM head.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to enable guarded Liger SwiGLU MLP / fused MoE experts. SiLU/Swish
             uses Liger, while unsupported activations remain native. Explicit non-eager Hugging Face
@@ -3353,7 +3354,8 @@ def apply_liger_kernel_to_qwen4_exp(
         # HF's loss_function property checks _loss_function before the global loss registry.
         if model is None:
             Qwen4ExpForCausalLM._loss_function = staticmethod(qwen4_exp.qwen4_exp_causal_lm_loss)
-        elif isinstance(model, Qwen4ExpForCausalLM):
+            Qwen4ExpForConditionalGeneration._loss_function = staticmethod(qwen4_exp.qwen4_exp_causal_lm_loss)
+        elif isinstance(model, (Qwen4ExpForCausalLM, Qwen4ExpForConditionalGeneration)):
             model.loss_function = qwen4_exp.qwen4_exp_causal_lm_loss
 
     if rms_norm:
@@ -3381,8 +3383,11 @@ def apply_liger_kernel_to_qwen4_exp(
         if model is not None:
             if isinstance(model, Qwen4ExpForCausalLM):
                 _bind_forward_to_module(model, qwen4_exp.lce_forward)
+            elif isinstance(model, Qwen4ExpForConditionalGeneration):
+                _bind_forward_to_module(model, qwen4_exp.lce_forward_conditional_generation)
         else:
             modeling_qwen4_exp.Qwen4ExpForCausalLM.forward = qwen4_exp.lce_forward
+            modeling_qwen4_exp.Qwen4ExpForConditionalGeneration.forward = qwen4_exp.lce_forward_conditional_generation
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the

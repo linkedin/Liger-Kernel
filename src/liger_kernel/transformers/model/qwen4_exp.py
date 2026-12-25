@@ -4,8 +4,10 @@ import inspect
 import logging
 import sys
 
+from dataclasses import dataclass
 from functools import partial
 from functools import wraps
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -13,7 +15,9 @@ import torch.nn.functional as F
 from transformers import modeling_utils
 from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.models.qwen4_exp import modeling_qwen4_exp
+from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpCausalLMOutputWithPast
 from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
 from transformers.models.qwen4_exp.modeling_qwen4_exp import load_balancing_loss_func
 from transformers.utils.generic import can_return_tuple
 
@@ -50,6 +54,12 @@ _CHECKPOINTS_FORWARD = "__init_subclass__" in vars(GradientCheckpointingLayer)
 
 # Output fields computed here. Every other field is copied from the backbone output.
 _LCE_OUTPUT_FIELDS = frozenset(("loss", "aux_loss", "logits", "token_accuracy", "predicted_tokens"))
+
+
+@dataclass
+class LigerQwen4ExpCausalLMOutputWithPast(Qwen4ExpCausalLMOutputWithPast):
+    token_accuracy: Optional[torch.FloatTensor] = None
+    predicted_tokens: Optional[torch.LongTensor] = None
 
 
 def qwen4_exp_causal_lm_loss(
@@ -198,6 +208,9 @@ def _make_lce_forward(name, native_forward, output_cls):
 
 
 lce_forward = _make_lce_forward("lce_forward", Qwen4ExpForCausalLM.forward, LigerMoeCausalLMOutputWithPast)
+lce_forward_conditional_generation = _make_lce_forward(
+    "lce_forward_conditional_generation", Qwen4ExpForConditionalGeneration.forward, LigerQwen4ExpCausalLMOutputWithPast
+)
 
 
 def _has_liger_swiglu_activation(config):

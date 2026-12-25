@@ -21,6 +21,7 @@ def qwen4_exp_globals():
         "Qwen4ExpTextGatedResidual",
         "Qwen4ExpTextDecoderLayer",
         "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
     )
     native_rope = modeling_qwen4_exp.apply_rotary_pos_emb
     native_vision_rope = modeling_qwen4_exp.apply_rotary_pos_emb_vision

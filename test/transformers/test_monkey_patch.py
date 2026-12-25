@@ -14,6 +14,7 @@ import transformers
 from packaging import version
 from test.utils import get_mllama_rope_config
 from test.utils import get_qwen3_vl_rope_config
+from test.utils import get_qwen4_exp_mini_multimodal_config
 from transformers import AutoModelForCausalLM
 from transformers import PretrainedConfig
 from transformers import PreTrainedModel
@@ -44,6 +45,7 @@ from liger_kernel.transformers.model.smollm3 import lce_forward as smolllm3_lce_
 from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+from liger_kernel.transformers.rms_norm import LigerRMSNormForQwen4Exp
 
 # We only support transformers >= 5.0.0
 transformer_version = version.parse(transformers.__version__)
@@ -4023,6 +4025,32 @@ def test_qwen4_exp_local_ce(qwen4_exp_globals):
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(logits, reference, atol=0, rtol=0)
     torch.testing.assert_close(torch.autograd.grad(actual, logits), torch.autograd.grad(expected, reference))
+
+
+@pytest.mark.skipif(not is_qwen4_exp_available(), reason="qwen4_exp module not available")
+def test_apply_liger_kernel_to_instance_for_qwen4_exp_conditional_generation(qwen4_exp_globals):
+    from liger_kernel.transformers.model.qwen4_exp import lce_forward_conditional_generation
+    from liger_kernel.transformers.model.qwen4_exp import liger_qwen4_exp_experts_forward
+    from liger_kernel.transformers.model.qwen4_exp import liger_qwen4_exp_mlp_forward
+
+    config = get_qwen4_exp_mini_multimodal_config(_qwen4_exp_compat_config())
+    model = qwen4_exp_globals.Qwen4ExpForConditionalGeneration._from_config(config)
+    vision = {name: m.forward for name, m in model.model.visual.named_modules()}
+    assert model.forward.__func__ is not lce_forward_conditional_generation
+
+    expected_forwards = (
+        (qwen4_exp_globals.Qwen4ExpTextRMSNorm, LigerRMSNormForQwen4Exp.forward),
+        (qwen4_exp_globals.Qwen4ExpTextMLP, liger_qwen4_exp_mlp_forward),
+        (qwen4_exp_globals.Qwen4ExpTextExperts, liger_qwen4_exp_experts_forward),
+    )
+    _apply_liger_kernel_to_instance(model)
+
+    assert model.forward.__func__ is lce_forward_conditional_generation
+    for cls, forward in expected_forwards:
+        modules = [m for m in model.model.language_model.modules() if isinstance(m, cls)]
+        assert modules and all(m.forward.__func__ is forward for m in modules)
+    assert {name: m.forward for name, m in model.model.visual.named_modules()} == vision
+    assert repr(model)
 
 
 @pytest.mark.skipif(not is_qwen3_5_moe_available(), reason="qwen3_5_moe module not available")
