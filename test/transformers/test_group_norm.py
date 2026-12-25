@@ -109,3 +109,59 @@ def test_liger_group_norm_low_precision_statistics(shape, num_groups, offset, dt
 
     assert torch.isfinite(liger_output).all()
     assert torch.allclose(liger_output.float(), torch_output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "shape, num_groups, dy_val, dtype, dx_atol, dw_atol, db_atol, rtol",
+    [
+        # Regression for #1883: 65536 elements per channel with unit upstream grad
+        # overflows fp16 max (65504) if reduced in fp16, making c2=inf and dx=-inf/NaN.
+        ((1, 4, 256, 256), 2, 1.0, torch.float16, 2e-3, 5e-1, None, 2e-2),
+        # Multi-batch fp16 where per-batch dB fits fp16 (32768) and multi-batch dW/dB accumulate in fp32
+        ((2, 8, 64, 64), 4, 0.5, torch.float16, 2e-3, 2e-1, 1e-2, 1e-2),
+        # bf16: large block reductions saturate bf16 mantissa unless accumulated in fp32
+        pytest.param(
+            (2, 8, 64, 64),
+            4,
+            0.5,
+            torch.bfloat16,
+            2e-2,
+            1.0,
+            1e-1,
+            2e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+def test_liger_group_norm_low_precision_backward(shape, num_groups, dy_val, dtype, dx_atol, dw_atol, db_atol, rtol):
+    torch.manual_seed(0)
+    num_channels = shape[1]
+    x_init = torch.randn(*shape, device=device, dtype=dtype)
+    w_init = torch.linspace(0.5, 1.5, num_channels, device=device, dtype=dtype)
+    b_init = torch.zeros(num_channels, device=device, dtype=dtype)
+
+    liger_x = x_init.clone().detach().requires_grad_(True)
+    liger_gn = LigerGroupNorm(num_channels, num_groups, eps=1e-5).to(device=device, dtype=dtype)
+    with torch.no_grad():
+        liger_gn.weight.copy_(w_init)
+        liger_gn.bias.copy_(b_init)
+
+    ref_x = x_init.float().detach().requires_grad_(True)
+    ref_w = w_init.float().detach().requires_grad_(True)
+    ref_b = b_init.float().detach().requires_grad_(True)
+
+    dy = torch.full_like(liger_x, dy_val) + 0.05 * torch.randn(*shape, device=device, dtype=dtype)
+
+    liger_out = liger_gn(liger_x)
+    liger_out.backward(dy)
+
+    ref_out = torch.nn.functional.group_norm(ref_x, num_groups, ref_w, ref_b, eps=1e-5)
+    ref_out.backward(dy.float())
+
+    assert torch.isfinite(liger_x.grad).all()
+    assert torch.isfinite(liger_gn.weight.grad).all()
+    assert torch.allclose(liger_x.grad.float(), ref_x.grad, atol=dx_atol, rtol=rtol)
+    assert torch.allclose(liger_gn.weight.grad.float(), ref_w.grad, atol=dw_atol, rtol=rtol)
+    if db_atol is not None:
+        assert torch.isfinite(liger_gn.bias.grad).all()
+        assert torch.allclose(liger_gn.bias.grad.float(), ref_b.grad, atol=db_atol, rtol=rtol)
