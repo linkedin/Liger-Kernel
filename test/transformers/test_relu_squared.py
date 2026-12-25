@@ -112,3 +112,17 @@ def test_liger_relu_squared_functional(shape, dtype, atol, rtol):
     output1.backward(grad_output)
     output2.backward(grad_output)
     assert_verbose_allclose(x1.grad, x2.grad, rtol=rtol, atol=atol)
+
+
+def test_liger_relu_squared_fp16_loss_scale_no_overflow():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required to exercise the Triton kernel")
+    x_liger = torch.tensor([[-1.0, 0.0, 0.125, 0.5]], device=device, dtype=torch.float16, requires_grad=True)
+    x_ref = x_liger.detach().clone().requires_grad_(True)
+    dy = torch.full_like(x_liger, 32768.0)
+
+    (dx_liger,) = torch.autograd.grad(liger_relu_squared(x_liger), x_liger, dy)
+    (dx_ref,) = torch.autograd.grad(x_ref.relu().square(), x_ref, dy)
+
+    assert torch.isfinite(dx_liger).all(), f"Expected finite fp16 grads, got {dx_liger}"
+    assert_verbose_allclose(dx_liger, dx_ref, rtol=1e-3, atol=1e-3)
