@@ -1,8 +1,13 @@
+import copy
+import importlib.util
 import math
+
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from test.utils import get_qwen4_exp_mini_config
 from test.utils import infer_device
 from test.utils import set_seed
 
@@ -280,3 +285,63 @@ def test_ngram_hash_default_fullgraph_and_cuda_graph():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(captured, replay_expected)
+
+
+@pytest.mark.skipif(importlib.util.find_spec("transformers.models.qwen4_exp") is None, reason="Qwen4Exp unavailable")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("freeze_embedding", [False, True])
+def test_engram_layer(dtype, freeze_embedding, qwen4_exp_globals):
+    from liger_kernel.transformers import engram
+    from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_qwen4_exp
+
+    config = get_qwen4_exp_mini_config(
+        vocab_size=128,
+        num_hidden_layers=2,
+        ple_layer_ids=[2],
+        ple_embed_dim=256,
+        ngram_size=3,
+        heads_per_ngram=8,
+        ple_conv_kernel_size=4,
+        ngram_vocab_size_base=127,
+        make_ngram_vocab_size_divisible_by=512,
+    )
+    model = qwen4_exp_globals.Qwen4ExpForCausalLM(config)
+    layer = model.model.layers[1].ple.cuda().to(dtype)
+    if freeze_embedding:
+        layer.ple_embedding.ngram_embedding.weight.requires_grad_(False)
+    reference = copy.deepcopy(layer)
+    apply_liger_kernel_to_qwen4_exp(model=model)
+    ids = torch.tensor([[3, 5, 3, 5, 2, 3, 5, 3, 5]], device="cuda")
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    mask[:, -2:] = False
+    x = torch.randn(
+        1, ids.size(1), config.hc_count * config.hidden_size, device="cuda", dtype=dtype, requires_grad=True
+    )
+    expected = reference(x, ids, None, conv_mask=mask)
+    with patch.object(engram, "_engram_core", wraps=engram._engram_core) as core:
+        actual = layer(x, ids, None, conv_mask=mask, accum_dtype=torch.float32)
+    core.assert_called_once()
+    compiled = torch.compile(layer, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(x, ids, None, conv_mask=mask), expected)
+    if dtype == torch.bfloat16:
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(actual, expected)
+    grad = torch.randn_like(actual)
+
+    def gradients(output, module):
+        trainable = (p for p in module.parameters() if p.requires_grad)
+        return torch.autograd.grad(output, (x, *trainable), grad)
+
+    left = gradients(actual, layer)
+    right = gradients(expected, reference)
+    assert all(not g.is_sparse for g in left)
+    torch.testing.assert_close(left, right)
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        expected = reference(x, ids, None, conv_mask=mask)
+        with patch.object(engram, "_engram_core", wraps=engram._engram_core) as core:
+            actual = layer(x, ids, None, conv_mask=mask, accum_dtype=torch.float32)
+        core.assert_not_called()
+        torch.testing.assert_close(compiled(x, ids, None, conv_mask=mask), expected)
+        torch.testing.assert_close(actual, expected)
