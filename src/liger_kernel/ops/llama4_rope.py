@@ -133,15 +133,17 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: floa
     n_heads_max = max(n_q_heads, n_k_heads)
     grid = (batch_size * seq_len, n_heads_max)
 
-    # Launch kernel
+    # Launch kernel with logical contiguous row/head strides: PyTorch ignores size-1
+    # dimensions in is_contiguous(), so views like [B, H, 1, D].transpose(1, 2) keep
+    # stride(1) == D instead of H * D after .contiguous().
     _llama4_rope_kernel[grid](
         q,
         k,
         freqs_cis,
-        q.stride(1),
-        k.stride(1),
-        q.stride(2),
-        k.stride(2),
+        n_q_heads * head_dim,
+        n_k_heads * head_dim,
+        head_dim,
+        head_dim,
         freqs_cis.stride(0),
         seq_len,
         batch_size,

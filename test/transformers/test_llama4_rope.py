@@ -219,3 +219,73 @@ def test_row_offset_does_not_wrap_int32(bsz, seq_len, num_q_heads, num_kv_heads,
     ref_q, ref_k = apply_rotary_emb(q_last, k_last, freqs_cis[:, -1:])
     assert torch.allclose(q_out[:, -1:].float(), ref_q, atol=1e-1, rtol=1e-5)
     assert torch.allclose(k_out[:, -1:].float(), ref_k, atol=1e-1, rtol=1e-5)
+
+
+def _reference_complex_rope(q: torch.Tensor, k: torch.Tensor, freqs_cis: torch.Tensor):
+    q_c = torch.view_as_complex(q.float().reshape(*q.shape[:-1], -1, 2))
+    k_c = torch.view_as_complex(k.float().reshape(*k.shape[:-1], -1, 2))
+    f_c = freqs_cis.reshape(-1, freqs_cis.shape[-1])[: q.shape[1]].unsqueeze(0).unsqueeze(2)
+    q_out = torch.view_as_real(q_c * f_c).flatten(3).to(q.dtype)
+    k_out = torch.view_as_real(k_c * f_c).flatten(3).to(k.dtype)
+    return q_out, k_out
+
+
+@pytest.mark.parametrize(
+    "bsz, seq_len, num_q_heads, num_kv_heads, head_dim",
+    [
+        # Regression for #1773: batched seq_len=1 transposed [B, H, 1, D].transpose(1, 2)
+        # has is_contiguous() == True with stride(1) == D instead of H * D
+        (3, 1, 8, 4, 64),
+        (4, 1, 8, 1, 128),
+        # Singleton head dimension transposed from [B, 1, S, D] -> [B, S, 1, D]
+        (3, 5, 1, 1, 64),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            1e-1,
+            1e-5,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+def test_transposed_singleton_dim_views(bsz, seq_len, num_q_heads, num_kv_heads, head_dim, dtype, atol, rtol):
+    torch.manual_seed(42)
+    q_bh_base = torch.randn((bsz, num_q_heads, seq_len, head_dim), device=device, dtype=dtype)
+    k_bh_base = torch.randn((bsz, num_kv_heads, seq_len, head_dim), device=device, dtype=dtype)
+
+    angles = torch.randn((seq_len, head_dim // 2), device=device, dtype=torch.float32)
+    freqs_cis = torch.polar(torch.ones_like(angles), angles)
+
+    q_ref_in = q_bh_base.clone().requires_grad_(True)
+    k_ref_in = k_bh_base.clone().requires_grad_(True)
+    ref_q, ref_k = _reference_complex_rope(q_ref_in.transpose(1, 2), k_ref_in.transpose(1, 2), freqs_cis)
+
+    q_liger_in = q_bh_base.clone().requires_grad_(True)
+    k_liger_in = k_bh_base.clone().requires_grad_(True)
+    q_view = q_liger_in.transpose(1, 2)
+    k_view = k_liger_in.transpose(1, 2)
+    assert q_view.is_contiguous() or seq_len > 1
+
+    tt_q, tt_k = liger_llama4_text_rotary_pos_emb(q_view, k_view, freqs_cis)
+    assert torch.allclose(tt_q, ref_q, atol=atol, rtol=rtol)
+    assert torch.allclose(tt_k, ref_k, atol=atol, rtol=rtol)
+
+    # Simulate SDPA backward passing [B, H, S, D].transpose(1, 2) gradients into backward
+    dq_bh = torch.randn((bsz, num_q_heads, seq_len, head_dim), device=device, dtype=dtype)
+    dk_bh = torch.randn((bsz, num_kv_heads, seq_len, head_dim), device=device, dtype=dtype)
+
+    ref_dq, ref_dk = torch.autograd.grad(
+        (ref_q, ref_k), (q_ref_in, k_ref_in), (dq_bh.transpose(1, 2), dk_bh.transpose(1, 2))
+    )
+    tt_dq, tt_dk = torch.autograd.grad(
+        (tt_q, tt_k),
+        (q_liger_in, k_liger_in),
+        (dq_bh.clone().transpose(1, 2), dk_bh.clone().transpose(1, 2)),
+    )
+    assert torch.allclose(tt_dq, ref_dq, atol=atol, rtol=rtol)
+    assert torch.allclose(tt_dk, ref_dk, atol=atol, rtol=rtol)
