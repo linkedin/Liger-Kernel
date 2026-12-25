@@ -396,3 +396,53 @@ def test_torch_compile_backward_matches_eager(dtype):
     model(x1).sum().backward()
     compiled(x2).sum().backward()
     torch.testing.assert_close(x2.grad, x1.grad, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("sd", [8.0, 16.0])
+@pytest.mark.parametrize("row_mode", [True, False])
+def test_fp16_large_scale_casting_modes(sd, row_mode):
+    """Verify fp32-reduction modes ('llama', 'gemma') avoid fp16 sum-of-squares overflow while 'none' matches fp16 sum reduction."""
+    n_rows, n_cols, eps = 16, 4096, 1e-6
+    rng = torch.Generator(device=device).manual_seed(930601)
+    x = (torch.randn(n_rows, n_cols, device=device, generator=rng) * sd).to(torch.float16)
+    dy = torch.randn(n_rows, n_cols, device=device, generator=rng).to(torch.float16)
+    w = torch.linspace(0.75, 1.25, n_cols, device=device, dtype=torch.float16)
+
+    # Gold FP64 reference
+    x_ref = x.double().detach().requires_grad_(True)
+    w_ref = w.double().detach().requires_grad_(True)
+    y_ref = torch.nn.functional.rms_norm(x_ref, (n_cols,), w_ref, eps)
+    dx_ref, dw_ref = torch.autograd.grad(y_ref, (x_ref, w_ref), dy.double())
+
+    # Both 'llama' and 'gemma' (offset=0.0) compute the sum-of-squares reduction in fp32 and remain accurate
+    for mode in ("llama", "gemma"):
+        x_m = x.detach().requires_grad_(True)
+        w_m = w.detach().requires_grad_(True)
+        y_m = LigerRMSNormFunction.apply(x_m, w_m, eps, 0.0, mode, False, row_mode)
+        dx_m, dw_m = torch.autograd.grad(y_m, (x_m, w_m), dy)
+        for actual, gold in ((y_m, y_ref), (dx_m, dx_ref), (dw_m, dw_ref)):
+            assert actual.isfinite().all()
+            rel_l2 = (actual.double() - gold).norm() / gold.norm()
+            assert rel_l2 < 1e-3, f"mode={mode} sd={sd} row_mode={row_mode} rel_l2={rel_l2.item()}"
+
+    # At small scale (sd=1.0, E[sum(x^2)] = 4096 <= 65504), 'none' stays accurate in fp16
+    x_small = (x.float() / sd).to(torch.float16).detach().requires_grad_(True)
+    w_small = w.detach().requires_grad_(True)
+    y_small = LigerRMSNormFunction.apply(x_small, w_small, eps, 0.0, "none", False, row_mode)
+    dx_small, dw_small = torch.autograd.grad(y_small, (x_small, w_small), dy)
+    x_small_ref = x_small.double().detach().requires_grad_(True)
+    w_small_ref = w.double().detach().requires_grad_(True)
+    y_small_ref = torch.nn.functional.rms_norm(x_small_ref, (n_cols,), w_small_ref, eps)
+    dx_small_ref, dw_small_ref = torch.autograd.grad(y_small_ref, (x_small_ref, w_small_ref), dy.double())
+    for actual, gold in ((y_small, y_small_ref), (dx_small, dx_small_ref), (dw_small, dw_small_ref)):
+        assert actual.isfinite().all()
+        assert (actual.double() - gold).norm() / gold.norm() < 1e-3
+
+    # At large scale (sum(x^2) > 65504), 'none' keeps the unscaled sum(x^2) in fp16 -> +inf -> rstd=0 -> finite zeros
+    x_none = x.detach().requires_grad_(True)
+    w_none = w.detach().requires_grad_(True)
+    y_none = LigerRMSNormFunction.apply(x_none, w_none, eps, 0.0, "none", False, row_mode)
+    dx_none, dw_none = torch.autograd.grad(y_none, (x_none, w_none), dy)
+    for t in (y_none, dx_none, dw_none):
+        assert t.isfinite().all()
+        assert torch.count_nonzero(t) == 0
