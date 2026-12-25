@@ -35,6 +35,9 @@ from liger_kernel.transformers.relu_squared import LigerReLUSquared
 from liger_kernel.transformers.rms_norm import LigerRMSNorm
 from liger_kernel.transformers.rms_norm import LigerRMSNormForMuseGlimmer
 from liger_kernel.transformers.rms_norm import LigerRMSNormForMuseGlimmerTextCentered
+from liger_kernel.transformers.rms_norm import LigerRMSNormForQwen4Exp
+from liger_kernel.transformers.rms_norm import _liger_rms_norm_supports_grouped
+from liger_kernel.transformers.rms_norm import liger_qwen4_exp_rms_norm_forward
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 from liger_kernel.transformers.rope import liger_rotary_pos_emb_gpt_oss
 from liger_kernel.transformers.rope import liger_rotary_pos_emb_vision
@@ -60,6 +63,8 @@ if transformer_version < MIN_SUPPORTED_TRANSFORMERS_VERSION:
         f"liger-kernel requires transformers >= {MIN_SUPPORTED_TRANSFORMERS_VERSION}, got {transformers.__version__}. "
         "Please install an older version of liger-kernel that is compatible with your transformers version."
     )
+
+_QWEN4_EXP_NATIVE_RMS_NORM_CLASSES = ()
 
 
 def _bind_method_to_module(module, method_name: str, new_method: Callable):
@@ -3174,6 +3179,234 @@ def apply_liger_kernel_to_qwen3_next(
                         _patch_swiglu_module(experts, LigerExperts)
 
 
+def _forward_attribute(module):
+    # Accelerate calls _old_forward inside its public hook wrapper.
+    return "_old_forward" if hasattr(module, "_hf_hook") and hasattr(module, "_old_forward") else "forward"
+
+
+def _bind_forward_to_module(module, new_method: Callable):
+    _bind_method_to_module(module, _forward_attribute(module), new_method)
+
+
+def _patch_qwen4_exp_forward(target, forward):
+    """Keep the original method on the class or the bound fallback on the instance."""
+    attr = _forward_attribute(target)
+    current = getattr(target, attr)
+    if getattr(current, "__func__", current) is forward:
+        return
+    target._liger_qwen4_exp_native_forward = current
+    if isinstance(target, type):
+        target.forward = forward
+    else:
+        _bind_method_to_module(target, attr, forward)
+
+
+def patch_qwen4_exp_engram(layer):
+    """Hashing is independent of whether the enclosing PLE can be fused."""
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextNGramEmbedding
+
+    from liger_kernel.transformers.model import qwen4_exp
+
+    embedding = Qwen4ExpTextNGramEmbedding if isinstance(layer, type) else layer.ple_embedding
+    current = getattr(embedding, _forward_attribute(embedding))
+    if qwen4_exp._is_native_method(current, "Qwen4ExpTextNGramEmbedding.forward"):
+        _patch_qwen4_exp_forward(embedding, qwen4_exp.liger_qwen4_exp_ngram_embedding_forward)
+
+    if not isinstance(layer, type) and ("forward" in vars(layer) or hasattr(layer, "_hf_hook")):
+        return
+    if qwen4_exp._is_native_method(layer.forward, "Qwen4ExpTextPLELayer.forward"):
+        _patch_qwen4_exp_forward(layer, qwen4_exp.liger_qwen4_exp_engram_forward)
+
+
+def _patch_qwen4_exp_rms_norm_module(module):
+    """Preserve Accelerate's forward wrapper and Qwen4Exp's mutable eps and group_size."""
+    module.offset = 1.0
+    module.casting_mode = "gemma"
+    module.variance_epsilon = module.eps
+    module.in_place = False
+    module.row_mode = None
+    module._liger_rms_norm_supports_grouped = True
+    _bind_forward_to_module(module, LigerRMSNormForQwen4Exp.forward)
+    _bind_method_to_module(module, "extra_repr", LigerRMSNormForQwen4Exp.extra_repr)
+    _bind_method_to_module(module, "_get_name", lambda self: LigerRMSNormForQwen4Exp.__name__)
+
+
+def apply_liger_kernel_to_qwen4_exp_vision(rope: bool = True, model: PreTrainedModel = None) -> None:
+    """Apply the shared vision RoPE patch for standalone Qwen4Exp vision models."""
+    from transformers.models.qwen4_exp import modeling_qwen4_exp
+
+    from liger_kernel.transformers.model.qwen4_exp import patch_qwen4_exp_vision_rope
+
+    if model is not None and not isinstance(model, modeling_qwen4_exp.Qwen4ExpVisionModel):
+        raise TypeError(f"Unsupported qwen4_exp_vision model type. Got: {type(model)}")
+
+    if rope:
+        patch_qwen4_exp_vision_rope(modeling_qwen4_exp)
+
+
+def apply_liger_kernel_to_qwen4_exp(
+    rope: bool = True,
+    cross_entropy: bool = False,
+    fused_linear_cross_entropy: bool = True,
+    rms_norm: bool = True,
+    swiglu: bool = True,
+    engram: bool = True,
+    hyper_connection: bool = True,
+    model: PreTrainedModel = None,
+) -> None:
+    """
+    Apply Liger kernels to Qwen4Exp text and multimodal models. Standalone vision
+    models use only the shared vision RoPE patch.
+
+    Patched components:
+      - RMSNorm: ordinary norms use the selected Liger backend. Grouped norms used by Gated
+        Residual hyper-connections and the PLE layer use Liger only when that backend exposes
+        grouped support; otherwise they retain native Hugging Face execution. The gated DeltaNet
+        norm (``RMSNormGated``) is left untouched.
+      - SwiGLU: dense ``Qwen4ExpTextMLP`` (incl. MoE shared experts) uses the Liger SiLU-mul
+        kernel for SiLU/Swish configs. ``Qwen4ExpTextExperts`` additionally uses Liger only for
+        HF's eager/default-standalone expert mode. Unsupported activations and explicit non-eager
+        ExpertsInterface backends retain native Hugging Face dispatch.
+      - Engram: EOS-aware hashing and fused gating, normalization and short convolution
+        for eligible uncached four-stream N-gram embedding layers on NVIDIA CUDA.
+      - Hyper-connections: on NVIDIA CUDA, feature-wise pre-mixing and residual block injection use
+        Qwen4Exp-specific Liger kernels rather than the semantically different Sinkhorn-based generic
+        mHC kernels. Unsupported backends and non-CUDA runtime placements retain the native Hugging Face
+        hyper-connection and decoder forwards.
+      - Loss: fused linear cross entropy avoids materializing logits over the 248k vocab.
+      - RoPE: paired text attention Q/K rotation uses shared Liger RoPE on eligible CUDA tensors.
+        The shared kernel can overwrite normalized Q/K and their incoming gradients in place and supports first-order gradients only.
+        Vision attention uses shared vision RoPE. Frequency generation and single-tensor
+        indexer rotation use the native implementation.
+
+    Args:
+        rope (bool): Enable paired text and vision RoPE in eager execution. Default is True. This replaces the
+            applicable module-level helpers even with a model instance. False skips patching on this call.
+        cross_entropy (bool): Whether to apply Liger's cross entropy loss. Default is False.
+        fused_linear_cross_entropy (bool):
+            Whether to apply Liger's fused linear cross entropy loss. Default is True.
+            `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
+            If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
+            This option applies only to ``Qwen4ExpForCausalLM``.
+        rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
+        swiglu (bool): Whether to enable guarded Liger SwiGLU MLP / fused MoE experts. SiLU/Swish
+            uses Liger, while unsupported activations remain native. Explicit non-eager Hugging Face
+            expert implementations also remain native. Default is True.
+        engram (bool): Optimize N-gram embedding (PLE), including hashing. Defaults to True.
+        hyper_connection (bool): Whether to apply Qwen4Exp feature-wise hyper-connection kernels on NVIDIA CUDA.
+            Unsupported backends and non-CUDA runtime placements retain native Hugging Face behavior. Default is
+            True. Eager execution is supported, and specific isolated fixed-shape boundaries are compile-compatible.
+            Full training compilation remains limited because the Group RMSNorm training path intentionally returns
+            aliased outputs that AOTAutograd cannot currently functionalize. Independently, QSA's data-dependent
+            index selection limits fullgraph generation compilation.
+        model (PreTrainedModel): The model instance to apply Liger kernels to, if the model has already been
+        loaded. Default is None.
+    """
+    if cross_entropy and fused_linear_cross_entropy:
+        raise ValueError("cross_entropy and fused_linear_cross_entropy cannot both be True.")
+
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
+
+    if isinstance(model, Qwen4ExpVisionModel):
+        apply_liger_kernel_to_qwen4_exp_vision(rope=rope, model=model)
+        return
+
+    global _QWEN4_EXP_NATIVE_RMS_NORM_CLASSES
+
+    from transformers.models.qwen4_exp import modeling_qwen4_exp
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpModel
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextDecoderLayer
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextExperts
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextGatedResidual
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextMLP
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextModel
+
+    from liger_kernel.ops.utils import is_hip
+    from liger_kernel.transformers.model import qwen4_exp
+    from liger_kernel.utils import infer_device
+
+    norm_class = modeling_qwen4_exp.Qwen4ExpTextRMSNorm
+    if norm_class.__module__ == modeling_qwen4_exp.__name__ and norm_class.__name__ == "Qwen4ExpTextRMSNorm":
+        if norm_class not in _QWEN4_EXP_NATIVE_RMS_NORM_CLASSES:
+            _QWEN4_EXP_NATIVE_RMS_NORM_CLASSES += (norm_class,)
+    recognized_qwen4_exp_rms_norm_classes = _QWEN4_EXP_NATIVE_RMS_NORM_CLASSES + (LigerRMSNormForQwen4Exp,)
+
+    supports_qwen4_exp_cuda_kernels = infer_device() == "cuda" and not is_hip()
+    use_liger_engram = engram and supports_qwen4_exp_cuda_kernels
+    use_liger_hyper_connection = hyper_connection and supports_qwen4_exp_cuda_kernels
+
+    if model is not None and not isinstance(
+        model,
+        (Qwen4ExpForCausalLM, Qwen4ExpTextModel, Qwen4ExpForConditionalGeneration, Qwen4ExpModel),
+    ):
+        raise TypeError(f"Unsupported qwen4_exp model type. Got: {type(model)}")
+
+    config = None if model is None else model.config.get_text_config()
+    use_liger_swiglu = swiglu and (config is None or getattr(config, "hidden_act", None) in ("silu", "swish"))
+
+    if rope:
+        qwen4_exp.patch_qwen4_exp_rope(modeling_qwen4_exp)
+
+    if cross_entropy:
+        # HF's loss_function property checks _loss_function before the global loss registry.
+        if model is None:
+            Qwen4ExpForCausalLM._loss_function = staticmethod(qwen4_exp.qwen4_exp_causal_lm_loss)
+        elif isinstance(model, Qwen4ExpForCausalLM):
+            model.loss_function = qwen4_exp.qwen4_exp_causal_lm_loss
+
+    if rms_norm:
+        supports_group_rms_norm = _liger_rms_norm_supports_grouped()
+        if supports_group_rms_norm:
+            modeling_qwen4_exp.Qwen4ExpTextRMSNorm = LigerRMSNormForQwen4Exp
+        elif not hasattr(norm_class, "_liger_qwen4_exp_native_rms_norm_forward"):
+            norm_class._liger_qwen4_exp_native_rms_norm_forward = norm_class.forward
+            norm_class.forward = liger_qwen4_exp_rms_norm_forward
+
+    # Share the same forward selection for class and instance patching.
+    patches = []
+    if use_liger_swiglu:
+        patches.append((Qwen4ExpTextMLP, qwen4_exp.liger_qwen4_exp_mlp_forward))
+        patches.append((Qwen4ExpTextExperts, qwen4_exp.liger_qwen4_exp_experts_forward))
+    if use_liger_hyper_connection:
+        patches.append((Qwen4ExpTextGatedResidual, qwen4_exp.liger_qwen4_exp_gated_residual_forward))
+        patches.append((Qwen4ExpTextDecoderLayer, qwen4_exp.liger_qwen4_exp_decoder_layer_forward))
+    for cls, forward in patches:
+        _patch_qwen4_exp_forward(cls, forward)
+    if use_liger_engram and model is None:
+        patch_qwen4_exp_engram(modeling_qwen4_exp.Qwen4ExpTextPLELayer)
+
+    if fused_linear_cross_entropy:
+        if model is not None:
+            if isinstance(model, Qwen4ExpForCausalLM):
+                _bind_forward_to_module(model, qwen4_exp.lce_forward)
+        else:
+            modeling_qwen4_exp.Qwen4ExpForCausalLM.forward = qwen4_exp.lce_forward
+
+    if model is not None:
+        # The model instance already exists, so we need to additionally patch the
+        # instance variables that reference already-instantiated modules
+        base_model = getattr(model, model.base_model_prefix, model)
+        if isinstance(base_model, Qwen4ExpModel):
+            base_model = base_model.language_model
+
+        # Walk every submodule once so norms living inside non-standard containers (GatedResidual
+        # hyper-connections, PLELayer, QSA indexer) are all covered.
+        for module in base_model.modules():
+            if use_liger_engram and isinstance(module, modeling_qwen4_exp.Qwen4ExpTextPLELayer):
+                patch_qwen4_exp_engram(module)
+            if rms_norm and isinstance(module, recognized_qwen4_exp_rms_norm_classes):
+                if supports_group_rms_norm:
+                    _patch_qwen4_exp_rms_norm_module(module)
+                else:
+                    _bind_forward_to_module(module, liger_qwen4_exp_rms_norm_forward)
+            for cls, forward in patches:
+                if isinstance(module, cls):
+                    _patch_qwen4_exp_forward(module, forward)
+                    break
+
+
 def apply_liger_kernel_to_qwen3_5(
     rope: bool = True,
     cross_entropy: bool = False,
@@ -3886,6 +4119,9 @@ MODEL_TYPE_TO_APPLY_LIGER_FN = {
     "qwen3_vl_text": apply_liger_kernel_to_qwen3_vl,
     "qwen3_vl_moe": apply_liger_kernel_to_qwen3_vl_moe,
     "qwen3_vl_moe_text": apply_liger_kernel_to_qwen3_vl_moe,
+    "qwen4_exp": apply_liger_kernel_to_qwen4_exp,
+    "qwen4_exp_text": apply_liger_kernel_to_qwen4_exp,
+    "qwen4_exp_vision": apply_liger_kernel_to_qwen4_exp_vision,
     "smollm3": apply_liger_kernel_to_smollm3,
     "phi3": apply_liger_kernel_to_phi3,
     "paligemma": apply_liger_kernel_to_paligemma,

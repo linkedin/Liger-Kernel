@@ -1,4 +1,6 @@
 import inspect
+import subprocess
+import sys
 
 from inspect import signature
 from unittest.mock import MagicMock
@@ -281,6 +283,78 @@ def is_qwen3_next_available():
         return True
     except ImportError:
         return False
+
+
+def is_qwen4_exp_available():
+    try:
+        import transformers.models.qwen4_exp  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _qwen4_exp_compat_config(*, hidden_act="silu", experts_implementation="eager"):
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+
+    return Qwen4ExpTextConfig(
+        dtype=torch.float32,
+        rms_norm_eps=1e-5,
+        vocab_size=101,
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        num_experts_per_tok=1,
+        num_experts=4,
+        hc_count=4,
+        hc_lowrank=8,
+        indexer_n_heads=1,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=8,
+        indexer_compress_ratio=2,
+        ple_layer_ids=[],
+        ple_embed_dim=32,
+        ngram_size=2,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=31,
+        make_ngram_vocab_size_divisible_by=128,
+        eos_token_id=2,
+        layer_types=["qwen_sparse_attention"],
+        hidden_act=hidden_act,
+        output_gate_type="silu",
+        experts_implementation=experts_implementation,
+    )
+
+
+def test_monkey_patch_import_without_qwen4_exp():
+    script = """
+import importlib.abc
+import sys
+
+
+class BlockQwen4Exp(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "transformers.models.qwen4_exp" or fullname.startswith("transformers.models.qwen4_exp."):
+            raise ModuleNotFoundError("simulated Transformers without qwen4_exp", name=fullname)
+        return None
+
+
+sys.meta_path.insert(0, BlockQwen4Exp())
+from liger_kernel.transformers import apply_liger_kernel_to_llama  # noqa: F401
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 0, result.stderr
 
 
 def is_qwen3_5_available():
@@ -3927,6 +4001,28 @@ def test_apply_liger_kernel_to_instance_for_qwen3_next(base_model):
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.skipif(not is_qwen4_exp_available(), reason="qwen4_exp module not available")
+def test_qwen4_exp_local_ce(qwen4_exp_globals):
+    from liger_kernel.transformers.monkey_patch import apply_liger_kernel_to_qwen4_exp
+
+    model = qwen4_exp_globals.Qwen4ExpForCausalLM(_qwen4_exp_compat_config())
+    native_ce, native_loss = torch.nn.functional.cross_entropy, model.loss_function
+    apply_liger_kernel_to_qwen4_exp(model=model, cross_entropy=True, fused_linear_cross_entropy=False)
+    assert torch.nn.functional.cross_entropy is native_ce
+    assert model.loss_function is not native_loss
+    assert qwen4_exp_globals.Qwen4ExpForCausalLM(_qwen4_exp_compat_config()).loss_function is native_loss
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    logits = torch.randn(1, 4, model.config.vocab_size, device=device, requires_grad=True)
+    reference = logits.detach().clone().requires_grad_()
+    labels = torch.tensor([[3, 5, -100, 8]], device=device)
+    expected = native_loss(reference, labels, model.config.vocab_size)
+    actual = model.loss_function(logits, labels, model.config.vocab_size)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(logits, reference, atol=0, rtol=0)
+    torch.testing.assert_close(torch.autograd.grad(actual, logits), torch.autograd.grad(expected, reference))
 
 
 @pytest.mark.skipif(not is_qwen3_5_moe_available(), reason="qwen3_5_moe module not available")

@@ -233,3 +233,28 @@ def _group_count(weight, group_size):
     if weight.numel() % group_size:
         raise ValueError(f"hidden_size ({weight.numel()}) must be divisible by group_size ({group_size}).")
     return weight.numel() // group_size
+
+
+class LigerRMSNormForQwen4Exp(LigerGroupRMSNorm):
+    """Qwen4Exp uses a zero-initialized weight and computes (1 + weight) * norm in FP32."""
+
+    def __init__(self, dim=None, group_size=None, eps=1e-6, *, hidden_size=None):
+        # Transformers renamed dim to hidden_size. Support both keyword spellings.
+        if (dim is None) == (hidden_size is None):
+            raise TypeError("Specify exactly one of dim or hidden_size.")
+        super().__init__(
+            dim if dim is not None else hidden_size,
+            group_size,
+            eps=eps,
+            offset=1.0,
+            casting_mode="gemma",
+            init_fn="zeros",
+            in_place=False,
+        )
+
+
+def liger_qwen4_exp_rms_norm_forward(self, hidden_states):
+    """Dispatch on the current group size when the backend only supports ordinary RMSNorm."""
+    if self.group_size is not None:
+        return self._liger_qwen4_exp_native_rms_norm_forward(hidden_states)
+    return LigerRMSNormFunction.apply(hidden_states, self.weight, self.eps, 1.0, "gemma", False, None)
