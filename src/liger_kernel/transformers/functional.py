@@ -34,6 +34,7 @@ from liger_kernel.ops import LigerSoftmaxFunction
 from liger_kernel.ops import LigerSparsemaxFunction
 from liger_kernel.ops import LigerTVDLossFunction
 from liger_kernel.ops import fused_linear_score_centering
+from liger_kernel.ops.engram import ngram_hash
 
 
 @dataclass
@@ -398,6 +399,18 @@ def liger_gated_residual_write(block_output, residual, write_logits):
 
 def liger_gated_residual_read(mix_logits, normalized_input, n_groups):
     return LigerGatedResidualReadFunction.apply(mix_logits, normalized_input, n_groups)
+
+
+def liger_ngram_hash(previous_context, input_ids, multipliers, vocab_sizes, offsets, eos_token_id):
+    """Return EOS-aware, head-offset Qwen4Exp PLE embedding IDs."""
+    return ngram_hash(
+        previous_context,
+        input_ids,
+        multipliers,
+        vocab_sizes,
+        offsets,
+        eos_token_id,
+    )
 
 
 def liger_relu_squared(x):
