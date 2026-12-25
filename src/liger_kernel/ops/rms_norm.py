@@ -637,12 +637,23 @@ class LigerRMSNormFunction(torch.autograd.Function):
     `(X / RMS(X)) * W`. You can pass the offset value as an argument to the forward function.
 
     In addition, different models cast their inputs at different places during RMSNorm computation. For
-    example, Gemma casts everything to fp32 nefore starting the computation, while Llama casts only the
+    example, Gemma casts everything to fp32 before starting the computation, while Llama casts only the
     inverse RMS to fp32. You can specify the casting mode using the `casting_mode` argument. We currently
     support the following casting modes (they match HuggingFace Transformers' implementations):
-    - 'llama': matches the Llama implementation, where only the inverse RMS is computed on fp32.
-    - 'gemma': matches the Gemma implementation, where everything is cast to fp32, then computed, then cast back to the original dtype.
-    - 'none': no casting is done. The computation is done in the original dtype. This saves memory and is slightly faster, but has more error w.r.t. the original implementation.
+    - 'llama': matches the Llama implementation, where the sum-of-squares reduction, `rstd`, and `X * rstd`
+      normalization are computed in fp32, then cast back to `X.dtype` before multiplying by `(offset + W)`.
+      Use this default mode for fp16/bf16 inputs when you want an fp32 reduction without promoting the weight
+      multiply to fp32.
+    - 'gemma': matches the Gemma implementation, where `X` and `W` are cast to fp32, everything is computed
+      in fp32, and the output is cast back to `X.dtype` (matches `torch.nn.functional.rms_norm` when `offset=0.0`).
+    - 'none': no casting is done; all arithmetic—including the unscaled `sum(X_i^2)` reduction and cached `RSTD`—is
+      kept in `X.dtype` (unlike PyTorch's `X.pow(2).mean(-1)` and `F.rms_norm`, which internally accumulate fp16
+      reductions in fp32).
+      Warning (fp16): because `sum(X_i^2)` is accumulated in fp16 before dividing by `n_cols`, finite fp16 rows
+      with `sum(X_i^2) > 65504` (for example `n_cols=4096` with RMS `> 4.0`, where `E[sum(X_i^2)] > 65536`)
+      overflow `mean_square` to `+inf`, driving `rstd = rsqrt(+inf + eps)` to `0.0` and silently zeroing `Y`,
+      `dX`, and `dW` while keeping all outputs finite. Choose `casting_mode='llama'` (or `'gemma'`) whenever
+      fp16 rows are not guaranteed to keep `sum(X_i^2) <= 65504`.
 
     `in_place` option means whether to in_place modify dY to store dX. This is default to `True` to save memory. However, under certain cases, it can produce incorrect inputs.
         For example, gemma2 uses two rmsnorm sequentially with residual in between. The resesidual part needs dY so it cannot be modified in-place.

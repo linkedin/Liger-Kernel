@@ -379,9 +379,14 @@ class LigerFusedAddRMSNormFunction(torch.autograd.Function):
     example, Gemma casts everything to fp32 before starting the computation, while Llama casts only the
     inverse RMS to fp32. You can specify the casting mode using the `casting_mode` argument. We currently
     support the following casting modes (they match HuggingFace Transformers' implementations):
-    - 'llama': matches the Llama implementation, where only the inverse RMS is computed on fp32.
-    - 'gemma': matches the Gemma implementation, where everything is cast to fp32, then computed, then cast back to the original dtype.
-    - 'none': no casting is done. The computation is done in the original dtype. This saves memory and is slightly faster, but has more error w.r.t. the original implementation.
+    - 'llama': matches the Llama implementation, where the sum-of-squares reduction, `rstd`, and normalized
+      activation are computed in fp32 before scaling by `(offset + W)` in the input dtype.
+    - 'gemma': matches the Gemma implementation, where everything is cast to fp32, computed in fp32, and cast
+      back to the original dtype.
+    - 'none': no casting is done; all arithmetic—including the unscaled `sum(S_i^2)` reduction—is kept in the
+      original dtype. Warning (fp16): finite fp16 rows whose `sum(S_i^2)` exceeds `65504` (e.g. `n_cols=4096`
+      with RMS `> 4.0`) overflow `mean_square` to `+inf`, driving `rstd` to `0.0` and silently zeroing outputs
+      and gradients. Prefer `'llama'` or `'gemma'` for fp16 inputs that can exceed `sum(S_i^2) <= 65504`.
 
     The `in_place` option determines whether to modify dY in-place to store dX. This defaults to `True` to save memory.
     """

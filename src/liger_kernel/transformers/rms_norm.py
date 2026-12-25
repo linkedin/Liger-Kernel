@@ -5,6 +5,14 @@ from liger_kernel.ops import LigerRMSNormFunction
 
 
 class LigerRMSNorm(nn.Module):
+    """Root Mean Square Normalization with configurable `casting_mode` ('llama', 'gemma', or 'none').
+
+    Note: `casting_mode='none'` keeps the unscaled `sum(x_i^2)` reduction in the input dtype; for fp16 rows
+    where `sum(x_i^2) > 65504` (e.g. `hidden_size=4096` with RMS `> 4.0`), `mean_square` overflows to `+inf`
+    and `rstd` underflows to `0.0`, silently zeroing outputs and gradients. Use `'llama'` (default, fp32
+    reduction and normalization) or `'gemma'` (full fp32 compute) for fp16 inputs that may exceed that bound.
+    """
+
     def __init__(
         self,
         hidden_size,
