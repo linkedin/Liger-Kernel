@@ -2,6 +2,7 @@ import torch
 
 from liger_kernel.chunked_loss.fused_linear_ppo import LigerFusedLinearPPOBase
 from liger_kernel.chunked_loss.grpo_loss import get_gamma_weights
+from liger_kernel.chunked_loss.grpo_loss import vespo_token_mask
 from liger_kernel.ops import GrpoLossFunction
 from liger_kernel.ops.grpo_loss import fused_selective_log_softmax
 
@@ -109,7 +110,7 @@ def triton_grpo_loss(
         phi_seq = get_gamma_weights(
             advantages=advantages,
             log_ratio_per_token=log_ratio,
-            mask=mask,
+            mask=vespo_token_mask(mask, vllm_for_phi),
             importance_sampling_ratio=vllm_for_phi,
             k_pos=vespo_k_pos,
             lambda_pos=vespo_lambda_pos,
