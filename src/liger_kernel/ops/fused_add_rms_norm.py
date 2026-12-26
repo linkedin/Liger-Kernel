@@ -99,14 +99,20 @@ def _fused_add_rms_norm_forward_kernel(
         offset = tl.cast(offset, tl.float32)
 
     mean_square = tl.sum(S_row * S_row, axis=0) / n_cols
-    rstd = rsqrt(mean_square + eps)
-
-    # We can save time by caching rms with minimal memory overhead
-    # because rms is much smaller compared to X_row, as rms is for each row.
-    # However, on the computation side, it can save 4 operations (*, sum, /, sqrt).
-    tl.store(RSTD_ptr, rstd)
-
-    S_row = S_row * rstd
+    if mean_square < float("inf"):
+        rstd = rsqrt(mean_square + eps)
+        # We can save time by caching rms with minimal memory overhead
+        # because rms is much smaller compared to X_row, as rms is for each row.
+        # However, on the computation side, it can save 4 operations (*, sum, /, sqrt).
+        tl.store(RSTD_ptr, rstd)
+        S_row = S_row * rstd
+    else:
+        scale = tl.max(tl.abs(S_row), axis=0)
+        scaled = S_row / scale
+        scaled_eps = (eps / scale) / scale
+        scaled_rstd = rsqrt(tl.sum(scaled * scaled, axis=0) / n_cols + scaled_eps)
+        tl.store(RSTD_ptr, scaled_rstd / scale)
+        S_row = scaled * scaled_rstd
 
     # On Llama, the multiplication with the weight is done on the original dtype
     if casting_mode == _CASTING_MODE_LLAMA:
