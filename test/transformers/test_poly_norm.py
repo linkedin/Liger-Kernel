@@ -312,3 +312,32 @@ def test_multidimensional_input(shape):
 
     assert x.grad is not None, "Gradient should be computed for input"
     assert x.grad.shape == shape, f"Gradient shape {x.grad.shape} != input shape {shape}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("hidden", [513, 4096])
+def test_poly_norm_mixed_row_scales(dtype, hidden):
+    if dtype == torch.bfloat16 and not supports_bfloat16():
+        pytest.skip("bfloat16 not supported on this GPU")
+    torch.manual_seed(42)
+    scales = torch.tensor([0.0, 1e-6, 1.0, 1e6, 1e13, 1e25], device=device)
+    x = (torch.randn(len(scales), hidden, device=device) * scales[:, None]).to(dtype).requires_grad_()
+    w = torch.tensor([0.4, 0.3, 0.3], device=device, requires_grad=True)
+    b = torch.zeros((), device=device, requires_grad=True)
+    dy = torch.randn_like(x)
+    out = LigerPolyNormFunction.apply(x, w, b, 1e-6, False)
+    grads = torch.autograd.grad(out, (x, w, b), dy)
+    xd, wd, bd = [t.detach().double().requires_grad_() for t in (x, w, b)]
+    ref = bd
+    for weight, power in zip(wd, (3, 2, 1)):
+        u = xd.pow(power)
+        ref = ref + weight * u * torch.rsqrt(u.square().mean(-1, keepdim=True) + 1e-6)
+    ref_grads = torch.autograd.grad(ref, (xd, wd, bd), dy.double())
+    # The scalar bias reduction can nearly cancel. Allow FP32 summation noise.
+    torch.testing.assert_close(grads[2].double(), ref_grads[2], atol=1e-5, rtol=2e-5)
+    for actual, expected in zip((out, *grads[:2]), (ref, *ref_grads[:2])):
+        assert torch.isfinite(actual).all()
+        # Check each row separately so large gradients cannot hide small ones.
+        error = (actual.double() - expected).norm(dim=-1)
+        tolerance = 0.005 if actual.dtype == torch.bfloat16 else 2e-5
+        assert torch.all(error <= tolerance * expected.norm(dim=-1))
