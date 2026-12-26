@@ -550,3 +550,40 @@ def test_mhc_mm_norm_int32_offset_overflow():
             out[s:e] = (xc @ phif) * ivr
     torch.cuda.synchronize()
     assert (mix - out).abs().max().item() < 1e-1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("K", [256, 512])
+@pytest.mark.parametrize("scale", [0.0, 1e20])
+def test_mhc_mm_norm_large_magnitude_fp32(K, scale):
+    from liger_kernel.ops.mhc import mhc_mm_norm_bwd
+    from liger_kernel.ops.mhc import mhc_mm_norm_fwd
+
+    torch.manual_seed(0)
+    x = torch.randn(32, K, device="cuda", dtype=torch.float32) * scale
+    phi = torch.randn(K, 24, device="cuda", dtype=torch.float32) * 0.05
+    grad_mix = torch.randn(32, 24, device="cuda", dtype=torch.float32)
+    eps = 1e-6
+
+    mix, invr = mhc_mm_norm_fwd(x, phi, eps)
+    gx, gphi = mhc_mm_norm_bwd(x, phi, mix, invr, grad_mix)
+
+    assert torch.isfinite(mix).all()
+    assert torch.isfinite(invr).all()
+    assert torch.isfinite(gx).all()
+    assert torch.isfinite(gphi).all()
+
+    x64 = x.double().requires_grad_(True)
+    phi64 = phi.double().requires_grad_(True)
+    r64 = torch.rsqrt((x64 * x64).mean(dim=-1, keepdim=True) + eps)
+    mix64 = (x64 @ phi64) * r64
+    mix64.backward(grad_mix.double())
+
+    if scale > 0:
+        assert (mix.double() - mix64).norm() / mix64.norm() < 2e-3
+        assert (gx.double() - x64.grad).norm() / x64.grad.norm() < 2e-3
+        assert (gphi.double() - phi64.grad).norm() / phi64.grad.norm() < 2e-3
+    else:
+        assert torch.allclose(mix, torch.zeros_like(mix))
+        assert torch.allclose(gphi, torch.zeros_like(gphi))
+        assert (gx.double() - x64.grad).norm() / x64.grad.norm() < 2e-3
