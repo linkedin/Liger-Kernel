@@ -79,23 +79,34 @@ def _mhc_mm_norm_fwd_kernel(
     n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
+    # sqrt(eps) bounds the scaled epsilon on tiny and zero rows. With eps=0,
+    # start at the smallest normal FP32 scale in case the first tile is zero.
+    scale = tl.full((BLOCK_N,), eps**0.5 if eps > 0 else 2.0**-126, tl.float32)
+    inv_scale = tl.full((BLOCK_N,), 1.0, tl.float32)
     acc = tl.zeros((BLOCK_N, BLOCK_M), tl.float32)
     sumsq = tl.zeros((BLOCK_N,), tl.float32)
-
-    for k0 in tl.static_range(0, K, BLOCK_K):
+    for k0 in range(0, K, BLOCK_K):
         k_offs = k0 + tl.arange(0, BLOCK_K)
-
         x = tl.load(
             x_ptr + n_offs[:, None] * stride_xn + k_offs[None, :] * stride_xk,
             mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
             other=0.0,
         )
-        if CAST_FP32:
-            x = x.to(tl.float32)
-            sumsq += tl.sum(x * x, axis=1)
-        else:
-            x_f = x.to(tl.float32)
-            sumsq += tl.sum(x_f * x_f, axis=1)
+        x_f = x.to(tl.float32)
+        # FP16 squares fit in FP32. Rescaling before a half-precision dot
+        # could instead round small components of the row to zero.
+        if x.dtype != tl.float16:
+            new_scale = tl.maximum(scale, tl.max(tl.abs(x_f), axis=1))
+            # Round down to a power of two to preserve BF16 significands (|x / scale| < 2).
+            new_scale = (new_scale.to(tl.int32, bitcast=True) & 0x7F800000).to(tl.float32, bitcast=True)
+            inv_scale = 1.0 / new_scale
+            # Convert previous tiles to the new scale, once for the dot and twice for the norm.
+            ratio = scale * inv_scale
+            acc *= ratio[:, None]
+            sumsq = sumsq * ratio * ratio
+            scale = new_scale
+            x_f *= inv_scale[:, None]
+        sumsq += tl.sum(x_f * x_f, axis=1)
 
         phi = tl.load(
             phi_ptr + k_offs[:, None] * stride_phik + m_offs[None, :] * stride_phim,
@@ -104,11 +115,11 @@ def _mhc_mm_norm_fwd_kernel(
         )
         if CAST_FP32:
             phi = phi.to(tl.float32)
+        acc = tl.dot(x_f.to(phi.dtype), phi, acc)
 
-        acc += tl.dot(x, phi)
-
-    invr = tl.rsqrt(sumsq / K + eps)
-    out = acc * invr[:, None]
+    scaled_invr = tl.rsqrt(sumsq / K + (eps * inv_scale) * inv_scale)
+    invr = scaled_invr * inv_scale
+    out = acc * scaled_invr[:, None]
 
     tl.store(
         mix_ptr + n_offs[:, None] * stride_mn + m_offs[None, :] * stride_mm,
@@ -126,8 +137,8 @@ def mhc_mm_norm_fwd(
     *,
     out_mix: Optional[torch.Tensor] = None,
     out_invr: Optional[torch.Tensor] = None,
-    block_n: int = 32,
-    block_k: int = 256,
+    block_n: int = 16,
+    block_k: Optional[int] = None,
     block_m: int = 32,
     num_warps: int = 4,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -154,9 +165,11 @@ def mhc_mm_norm_fwd(
     if out_invr is None:
         out_invr = torch.empty((N,), device=x.device, dtype=torch.float32)
 
-    grid = (triton.cdiv(N, block_n), triton.cdiv(M, block_m))
-
     use_tc = (x.dtype == phi.dtype) and (x.dtype in (torch.float16, torch.bfloat16))
+    # Wider half-precision tiles amortize the per-tile rescaling without extra stages.
+    if block_k is None:
+        block_k = 512 if use_tc and K >= 512 else 256
+    grid = (triton.cdiv(N, block_n), triton.cdiv(M, block_m))
 
     _mhc_mm_norm_fwd_kernel[grid](
         x,
@@ -178,6 +191,7 @@ def mhc_mm_norm_fwd(
         BLOCK_M=block_m,
         CAST_FP32=not use_tc,
         num_warps=num_warps,
+        num_stages=1 if use_tc else 2,
     )
     return out_mix, out_invr
 
@@ -189,11 +203,10 @@ def mhc_mm_norm_fwd(
 # invr = rsqrt(mean(x^2) + eps)
 #
 # Given grad_mix, compute:
-#   grad_z   = grad_mix * invr
-#   g        = sum(grad_mix * (mix / invr)) = sum(grad_mix * mix) / invr
-#   factor   = -(g / K) * invr^3
-#   grad_x   = grad_z @ phi^T + factor * x
-#   grad_phi = x^T @ grad_z
+#   x_norm   = x * invr
+#   g        = sum(grad_mix * mix) / K
+#   grad_x   = (grad_mix @ phi^T - x_norm * g) * invr
+#   grad_phi = x_norm^T @ grad_mix
 #
 # grad_phi is accumulated into FP32 with atomic adds (split over N-chunks).
 # -------------------------------------------------------------------------------------------------
@@ -242,11 +255,7 @@ def _mhc_mm_norm_bwd_fused_kernel(
         mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
         other=0.0,
     )
-    if CAST_FP32:
-        x = x.to(tl.float32)
-        x_f = x
-    else:
-        x_f = x.to(tl.float32)
+    x_norm = x.to(tl.float32) * invr[:, None]
 
     acc = tl.zeros((BLOCK_N, BLOCK_K), tl.float32)
     g_acc = tl.zeros((BLOCK_N,), tl.float32)
@@ -275,37 +284,25 @@ def _mhc_mm_norm_bwd_fused_kernel(
         )
         if CAST_FP32:
             phi = phi.to(tl.float32)
-            grad_z = grad_mix * invr[:, None]
-        else:
-            grad_z = (grad_mix * invr[:, None]).to(phi.dtype)
+        grad = grad_mix.to(phi.dtype)
+        acc += tl.dot(grad, tl.trans(phi))
 
-        acc += tl.dot(grad_z, tl.trans(phi))
-
-        dphi = tl.dot(tl.trans(x), grad_z)
+        dphi = tl.dot(tl.trans(x_norm.to(phi.dtype)), grad)
+        # Only the sum is shared. No program reads grad_phi before the kernel ends.
         tl.atomic_add(
             grad_phi_ptr + k_offs[:, None] * stride_gpk + m_offs[None, :] * stride_gpm,
             dphi,
+            sem="relaxed",
             mask=(k_offs[:, None] < K) & (m_offs[None, :] < M),
         )
 
-    g = g_acc / invr
-    invr3 = invr * invr * invr
-    factor = (-g * invr3) / K
-
-    gx = acc + x_f * factor[:, None]
-
-    if CAST_FP32:
-        tl.store(
-            grad_x_ptr + n_offs[:, None] * stride_gxn + k_offs[None, :] * stride_gxk,
-            gx,
-            mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
-        )
-    else:
-        tl.store(
-            grad_x_ptr + n_offs[:, None] * stride_gxn + k_offs[None, :] * stride_gxk,
-            gx.to(x.dtype),
-            mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
-        )
+    # Keep the inverse RMS factors separate because even invr**2 can underflow.
+    gx = (acc - x_norm * (g_acc / K)[:, None]) * invr[:, None]
+    tl.store(
+        grad_x_ptr + n_offs[:, None] * stride_gxn + k_offs[None, :] * stride_gxk,
+        gx,
+        mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
+    )
 
 
 def mhc_mm_norm_bwd(
@@ -317,8 +314,8 @@ def mhc_mm_norm_bwd(
     *,
     out_grad_x: Optional[torch.Tensor] = None,
     out_grad_phi: Optional[torch.Tensor] = None,
-    block_n: int = 32,
-    block_k: int = 256,
+    block_n: int = 64,
+    block_k: int = 64,
     block_m: int = 32,
     num_warps: int = 4,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -355,7 +352,8 @@ def mhc_mm_norm_bwd(
     if out_grad_phi is None:
         out_grad_phi = torch.zeros((K, M), device=x.device, dtype=torch.float32)
 
-    use_tc = (x.dtype == phi.dtype) and (x.dtype in (torch.float16, torch.bfloat16))
+    # FP16 can underflow normalized entries or overflow grad_mix before the dot.
+    use_bf16 = x.dtype == phi.dtype == torch.bfloat16
 
     grid = (triton.cdiv(N, block_n), triton.cdiv(K, block_k))
     _mhc_mm_norm_bwd_fused_kernel[grid](
@@ -385,7 +383,7 @@ def mhc_mm_norm_bwd(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         BLOCK_M=block_m,
-        CAST_FP32=not use_tc,
+        CAST_FP32=not use_bf16,
         num_warps=num_warps,
     )
 
