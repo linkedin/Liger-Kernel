@@ -45,6 +45,7 @@ def _group_norm_forward_kernel(
     channels_per_group,  # the number of channels per group
     eps,
     BLOCK_SIZE: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr,
 ):
     """
     References:
@@ -58,22 +59,28 @@ def _group_norm_forward_kernel(
 
     block_range = tl.arange(0, BLOCK_SIZE)
 
-    # Compute mean and variance using the online algorithm
-    s = 0.0
-    squared_sum = 0.0
-    for i in tl.range(0, hidden_size, BLOCK_SIZE):
-        hidden_size_offsets = i + block_range
-        mask = hidden_size_offsets < hidden_size
-        # upcast before the sums: fp16 sum(X * X) overflows and bf16 E[X^2] - E[X]^2 cancels
-        X = tl.load(X_ptr + hidden_size_offsets, mask=mask, other=0.0).to(tl.float32)
-        s += tl.sum(X)
-        # X**2
-        squared_sum += tl.sum(X * X)
+    # Center before squaring: E[x^2] - E[x]^2 loses the variance for shifted inputs.
+    if SINGLE_BLOCK:
+        mask = block_range < hidden_size
+        x = tl.load(X_ptr + block_range, mask=mask, other=0.0).to(tl.float32)
+        m = tl.sum(x, axis=0) / hidden_size
+        centered = tl.where(mask, x - m, 0.0)
+        squared_sum = tl.sum(centered * centered, axis=0)
+    else:
+        total = 0.0
+        for i in tl.range(0, hidden_size, BLOCK_SIZE):
+            offsets = i + block_range
+            x = tl.load(X_ptr + offsets, mask=offsets < hidden_size, other=0.0).to(tl.float32)
+            total += tl.sum(x, axis=0)
+        m = total / hidden_size
 
-    m = s / hidden_size
-
-    # variance = E[X**2] - E[X]**2
-    variance = (squared_sum / hidden_size) - (m * m)
+        squared_sum = 0.0
+        for i in tl.range(0, hidden_size, BLOCK_SIZE):
+            offsets = i + block_range
+            x = tl.load(X_ptr + offsets, mask=offsets < hidden_size, other=0.0).to(tl.float32)
+            centered = tl.where(offsets < hidden_size, x - m, 0.0)
+            squared_sum += tl.sum(centered * centered, axis=0)
+    variance = squared_sum / hidden_size
 
     # 1/std
     rstd = rsqrt(variance + tl.cast(eps, tl.float32))
@@ -211,10 +218,10 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
     # Reshape X so that the mean and std are computed across the groups
     X = X.view(batch_size, num_groups, -1).contiguous()
     hidden_size = X.shape[-1]
-    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(hidden_size))
+    BLOCK_SIZE = min(4096, triton.next_power_of_2(hidden_size))
     Y = torch.empty((batch_size, num_groups, hidden_size), dtype=X.dtype, device=X.device)
-    Mean = torch.zeros((batch_size, num_groups), dtype=X.dtype, device=X.device)
-    RSTD = torch.zeros((batch_size, num_groups), dtype=X.dtype, device=X.device)
+    Mean = torch.empty((batch_size, num_groups), dtype=X.dtype, device=X.device)
+    RSTD = torch.empty((batch_size, num_groups), dtype=X.dtype, device=X.device)
 
     _group_norm_forward_kernel[(batch_size, num_groups)](
         Y,
@@ -235,6 +242,7 @@ def group_norm_forward(X, num_channels, num_groups, W, B, eps):
         channels_per_group,
         eps,
         BLOCK_SIZE=BLOCK_SIZE,
+        SINGLE_BLOCK=hidden_size <= BLOCK_SIZE,
     )
     # Return tensors in the original shape
     return Y.view(*shape), X.view(*shape), Mean, RSTD, BLOCK_SIZE
