@@ -92,10 +92,17 @@ def _modulated_rms_norm_forward_kernel(
         offset = tl.cast(offset, tl.float32)
 
     mean_square = tl.sum(X_row * X_row, axis=0) / n_cols
-    rstd = rsqrt(mean_square + eps)
-    tl.store(rstd_base, rstd)
-
-    X_row = X_row * rstd
+    if mean_square < float("inf"):
+        rstd = rsqrt(mean_square + eps)
+        tl.store(rstd_base, rstd)
+        X_row = X_row * rstd
+    else:
+        scale = tl.max(tl.abs(X_row), axis=0)
+        scaled = X_row / scale
+        scaled_eps = (eps / scale) / scale
+        scaled_rstd = rsqrt(tl.sum(scaled * scaled, axis=0) / n_cols + scaled_eps)
+        tl.store(rstd_base, scaled_rstd / scale)
+        X_row = scaled * scaled_rstd
 
     if casting_mode == _CASTING_MODE_LLAMA:
         X_row = X_row.to(X_row_dtype)
