@@ -522,6 +522,75 @@ def test_mhc_mini_lm_output_match(vocab_size, hc, c, tmax):
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and FP64 reference")
+@pytest.mark.parametrize(
+    "dtype, large, tiny, tol",
+    [
+        (torch.float32, 1e20, 1e-20, 3e-3),
+        (torch.float16, 1e4, 1e-6, 5e-3),
+        pytest.param(
+            torch.bfloat16,
+            1e20,
+            1e-20,
+            1e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("case", ["large", "tiny", "zero", "normal", "mixed", "zero_prefix"])
+def test_mhc_mm_norm_extreme_scales(dtype, large, tiny, tol, case):
+    from liger_kernel.ops.mhc import mhc_mm_norm_bwd
+    from liger_kernel.ops.mhc import mhc_mm_norm_fwd
+
+    set_seed(0)
+    # Include partial N/K/M tiles and put the largest values in different K tiles.
+    n, k, m = (35, 513, 80) if case in ("mixed", "zero_prefix") else (32, 256, 24)
+    x = torch.randn(n, k, device=device)
+    phi = (torch.randn(k, m, device=device) * 0.05).to(dtype)
+    grad_mix = torch.randn(n, m, device=device)
+    # A small epsilon exposes overflow of the old invr**3 term on tiny inputs.
+    eps = 1e-36 if case == "tiny" and dtype != torch.float16 else 1e-6
+    if case == "zero_prefix":
+        x[:, :-1] = 0
+        eps = 0.0
+    elif case == "mixed":
+        peak = 1e30 if dtype != torch.float16 else large
+        x[::4, :256] *= peak
+        x[1::4, -1] = peak
+        x[2::4] *= tiny
+        x[3::4] = 0
+        if dtype == torch.float16:
+            # A half-precision cast of the scaled row would erase both the projection
+            # and the only contribution to grad_phi[1], which is representable after the dot.
+            x[0, 0], x[0, 1:] = 65504, 2**-14
+            x[1:, 1] = 0
+            phi[0] = 0
+            grad_mix[0] = 512
+        else:
+            # The unnormalized projection itself overflows in FP32.
+            x[0] = 1e37
+            phi[:, 0] = 0.25
+    else:
+        x *= {"large": large, "tiny": tiny, "zero": 0.0, "normal": 1.0}[case]
+    x = x.to(dtype)
+
+    x_ref = x.double().requires_grad_()
+    phi_ref = phi.double().requires_grad_()
+    invr_ref = torch.rsqrt(x_ref.square().mean(dim=1) + eps)
+    mix_ref = (x_ref @ phi_ref) * invr_ref[:, None]
+    mix_ref.backward(grad_mix.double())
+
+    mix, invr = mhc_mm_norm_fwd(x, phi, eps)
+    gx, gphi = mhc_mm_norm_bwd(x, phi, mix, invr, grad_mix)
+
+    torch.testing.assert_close(invr.double(), invr_ref, rtol=1e-6, atol=0)
+    # A fixed absolute tolerance would silently accept zero gradients for large rows.
+    for name, actual, expected in (("mix", mix, mix_ref), ("grad_x", gx, x_ref.grad), ("grad_phi", gphi, phi_ref.grad)):
+        assert torch.isfinite(actual).all(), name
+        error = (actual.double() - expected).norm(dim=1)
+        assert torch.all(error <= tol * expected.norm(dim=1)), name
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
 def test_mhc_mm_norm_int32_offset_overflow():
     # Regression: MHC kernels index [N, K]/[N, M] activations with an int32 row
