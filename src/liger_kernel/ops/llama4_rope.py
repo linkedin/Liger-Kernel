@@ -33,77 +33,80 @@ def _llama4_rope_kernel(
     n_q_heads: tl.constexpr,
     n_k_heads: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_H: tl.constexpr,
 ):
     """
-    H100-optimized RoPE kernel with improved parallelization across heads and dimensions.
-    Grid: (batch*seq, head)
+    Coalesced, head-packed complex RoPE kernel with disjoint Q/K blocks.
+    Grid: (batch*seq, cdiv(n_q_heads, BLOCK_H) + cdiv(n_k_heads, BLOCK_H))
     """
-    # 2D grid
-    pid_bs = tl.program_id(0).to(tl.int64)  # over batch*seq
-    pid_h = tl.program_id(1)  # over heads
+    pid_bs = tl.program_id(0).to(tl.int64)
+    pid_hb = tl.program_id(1)
+    q_h_blocks = tl.cdiv(n_q_heads, BLOCK_H)
 
     batch_idx = pid_bs // seq_len
     seq_idx = pid_bs % seq_len
 
-    # Bounds check
     if batch_idx >= batch_size or seq_idx >= seq_len:
         return
 
-    # Base pointers for this (batch, seq) position
     base_offset = batch_idx * seq_len + seq_idx
-    q_base = q_ptr + base_offset * q_row_stride
-    k_base = k_ptr + base_offset * k_row_stride
     freq_base = seq_idx * freqs_row_stride
 
-    # Tiling over dim/2
     for d_start in tl.static_range(0, head_dim_half, BLOCK_SIZE):
         d_indices = d_start + tl.arange(0, BLOCK_SIZE)
         mask_d = d_indices < head_dim_half
 
-        # Compute offsets for the block
         freq_offsets = d_indices[:, None] * 2 + tl.arange(0, 2)[None, :]
-        # Load the block
         freqs_complex = tl.load(freqs_complex_ptr + freq_base + freq_offsets, mask=mask_d[:, None], other=0.0)
         freqs_real, freqs_imag = tl.split(freqs_complex)
         freqs_imag = freqs_imag * imag_sign
 
-        # Process one query head per program in pid_h
-        if pid_h < n_q_heads:
-            q_head_ptr = q_base + pid_h * q_head_stride
-            q_real = tl.load(q_head_ptr + d_indices * 2, mask=mask_d, other=0.0)
-            q_imag = tl.load(q_head_ptr + d_indices * 2 + 1, mask=mask_d, other=0.0)
+        if pid_hb < q_h_blocks:
+            h_offs = pid_hb * BLOCK_H + tl.arange(0, BLOCK_H)
+            h_mask = h_offs < n_q_heads
+            q_base = q_ptr + base_offset * q_row_stride
+            offs_3d = (
+                h_offs[:, None, None] * q_head_stride
+                + d_indices[None, :, None] * 2
+                + tl.arange(0, 2)[None, None, :]
+            )
+            mask_3d = h_mask[:, None, None] & mask_d[None, :, None]
+            q_complex = tl.load(q_base + offs_3d, mask=mask_3d, other=0.0)
+            q_real, q_imag = tl.split(q_complex)
 
-            # Complex multiply with FMAs: (a+ib)*(c+i d) = (a*c - b*d) + i(a*d + b*c)
-            new_q_real = tl.math.fma(q_real, freqs_real, -(q_imag * freqs_imag))
-            new_q_imag = tl.math.fma(q_real, freqs_imag, q_imag * freqs_real)
+            new_q_real = tl.math.fma(q_real, freqs_real[None, :], -(q_imag * freqs_imag[None, :]))
+            new_q_imag = tl.math.fma(q_real, freqs_imag[None, :], q_imag * freqs_real[None, :])
+            tl.store(q_base + offs_3d, tl.join(new_q_real, new_q_imag), mask=mask_3d)
+        else:
+            k_hb = pid_hb - q_h_blocks
+            h_offs = k_hb * BLOCK_H + tl.arange(0, BLOCK_H)
+            h_mask = h_offs < n_k_heads
+            k_base = k_ptr + base_offset * k_row_stride
+            offs_3d = (
+                h_offs[:, None, None] * k_head_stride
+                + d_indices[None, :, None] * 2
+                + tl.arange(0, 2)[None, None, :]
+            )
+            mask_3d = h_mask[:, None, None] & mask_d[None, :, None]
+            k_complex = tl.load(k_base + offs_3d, mask=mask_3d, other=0.0)
+            k_real, k_imag = tl.split(k_complex)
 
-            tl.store(q_head_ptr + d_indices * 2, new_q_real, mask=mask_d)
-            tl.store(q_head_ptr + d_indices * 2 + 1, new_q_imag, mask=mask_d)
-
-        # Process one key head per program in pid_h
-        if pid_h < n_k_heads:
-            k_head_ptr = k_base + pid_h * k_head_stride
-            k_real = tl.load(k_head_ptr + d_indices * 2, mask=mask_d, other=0.0)
-            k_imag = tl.load(k_head_ptr + d_indices * 2 + 1, mask=mask_d, other=0.0)
-
-            new_k_real = tl.math.fma(k_real, freqs_real, -(k_imag * freqs_imag))
-            new_k_imag = tl.math.fma(k_real, freqs_imag, k_imag * freqs_real)
-
-            tl.store(k_head_ptr + d_indices * 2, new_k_real, mask=mask_d)
-            tl.store(k_head_ptr + d_indices * 2 + 1, new_k_imag, mask=mask_d)
+            new_k_real = tl.math.fma(k_real, freqs_real[None, :], -(k_imag * freqs_imag[None, :]))
+            new_k_imag = tl.math.fma(k_real, freqs_imag[None, :], k_imag * freqs_real[None, :])
+            tl.store(k_base + offs_3d, tl.join(new_k_real, new_k_imag), mask=mask_3d)
 
 
 def _select_kernel_meta(head_dim_half: int):
-    # Heuristic tuning for block size and num_warps
+    # Heuristic tuning for block size, packed heads per CTA, and num_warps
     if head_dim_half >= 256:
-        return 128, 8
+        return 128, 4, 4
     if head_dim_half >= 96:
-        return 128, 4
+        return 128, 4, 4
     if head_dim_half >= 48:
-        return 64, 4
+        return 64, 8, 4
     if head_dim_half >= 24:
-        return 32, 2
-    return 16, 2
+        return 32, 8, 4
+    return 16, 8, 2
 
 
 def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: float = 1.0):
@@ -122,16 +125,17 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: floa
     # Cast to appropriate dtype and make contiguous only when needed
     q, k, freqs_cis = _cast_and_contiguous(q, k, freqs_cis)
 
-    # H100-optimized meta-params
-    if BLOCK_SIZE is None:
-        BLOCK_SIZE, num_warps = _select_kernel_meta(head_dim_half)
-    else:
-        # Provide a default num_warps if caller pins BLOCK_SIZE
-        _, num_warps = _select_kernel_meta(head_dim_half)
+    if batch_size == 0 or seq_len == 0:
+        return q, k
 
-    # 2D grid: one program per (batch, seq, head)
-    n_heads_max = max(n_q_heads, n_k_heads)
-    grid = (batch_size * seq_len, n_heads_max)
+    default_block_size, block_h, num_warps = _select_kernel_meta(head_dim_half)
+    if BLOCK_SIZE is None:
+        BLOCK_SIZE = default_block_size
+    elif BLOCK_SIZE > 64:
+        block_h = 4
+
+    # 2D grid: (batch * seq, disjoint Q head blocks + K head blocks)
+    grid = (batch_size * seq_len, triton.cdiv(n_q_heads, block_h) + triton.cdiv(n_k_heads, block_h))
 
     # Launch kernel
     _llama4_rope_kernel[grid](
@@ -150,6 +154,7 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: floa
         n_q_heads,
         n_k_heads,
         BLOCK_SIZE,
+        block_h,
         num_warps=num_warps,
         num_stages=2,
     )
