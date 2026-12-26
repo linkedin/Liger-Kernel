@@ -649,3 +649,52 @@ def test_seqlen1_packed_layout_is_not_copied():
     q_out, k_out = liger_rotary_pos_emb(qv, kv, cos, sin)
     assert q_out.data_ptr() == q_base.data_ptr()
     assert k_out.data_ptr() == k_base.data_ptr()
+
+
+@pytest.mark.parametrize("rotary_dim", [None, 64])
+@pytest.mark.parametrize("cos_bs", [1, 2])
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            1e-1,
+            1e-5,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        (torch.float16, 1e-2, 1e-5),
+    ],
+)
+def test_bhsd_contiguous_fast_path(rotary_dim, cos_bs, dtype, atol, rtol):
+    """Contiguous [B, H, S, D] inputs with S > 1 use the coalesced BHSD kernel and return contiguous outputs."""
+    torch.manual_seed(0)
+    bsz, n_qh, n_kh, seq_len, head_dim = 2, 16, 4, 128, 128
+    rd = head_dim if rotary_dim is None else rotary_dim
+    q = torch.randn(bsz, n_qh, seq_len, head_dim, device=device, dtype=dtype)
+    k = torch.randn(bsz, n_kh, seq_len, head_dim, device=device, dtype=dtype)
+    cos = torch.randn(cos_bs, seq_len, rd, device=device, dtype=dtype)
+    sin = torch.randn(cos_bs, seq_len, rd, device=device, dtype=dtype)
+
+    q1, k1 = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+    q2, k2 = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+
+    # Reference via non-contiguous BSHD view (existing path)
+    q_ref_in = q1.transpose(1, 2).contiguous().transpose(1, 2)
+    k_ref_in = k1.transpose(1, 2).contiguous().transpose(1, 2)
+    q_ref, k_ref = LigerRopeFunction.apply(q_ref_in, k_ref_in, cos, sin, None, 1, rotary_dim)
+
+    q_out, k_out = LigerRopeFunction.apply(q2, k2, cos, sin, None, 1, rotary_dim)
+    assert q_out.is_contiguous()
+    assert k_out.is_contiguous()
+    assert torch.allclose(q_out, q_ref, atol=atol, rtol=rtol)
+    assert torch.allclose(k_out, k_ref, atol=atol, rtol=rtol)
+
+    dq = torch.randn_like(q_out)
+    dk = torch.randn_like(k_out)
+    dq_ref, dk_ref = torch.autograd.grad((q_ref, k_ref), (q1, k1), (dq, dk))
+    dq_out, dk_out = torch.autograd.grad((q_out, k_out), (q2, k2), (dq, dk))
+    assert dq_out.is_contiguous()
+    assert dk_out.is_contiguous()
+    assert torch.allclose(dq_out, dq_ref, atol=atol, rtol=rtol)
+    assert torch.allclose(dk_out, dk_ref, atol=atol, rtol=rtol)
