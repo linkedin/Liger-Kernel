@@ -26,10 +26,14 @@ trie is a *segment*, a contiguous run of packed tokens, and segments are numbere
 Gathering each segment's root-to-segment path and calling a varlen attention kernel duplicates a shared prefix once per
 descendant segment, and that gathered K/V is what the attention kernel saves for backward. Here nothing is gathered:
 
-- Forward / dQ: a query tile walks the parent pointers of its segment and streams each ancestor's contiguous K/V range.
-- dK / dV: in pre-order, the descendants of a segment occupy one contiguous token range, so a K/V tile streams its own
-  segment's later queries (causally) and then that range (unmasked). Each K/V head reduces its query-head group in
-  registers, so the backward is deterministic and needs no atomics and no per-query-head dK/dV buffers.
+- Chains: a segment laid out right after its parent continues it, so a run of such segments is one contiguous causal
+  sequence. Tiles span the cuts inside a chain, which keeps them full on trees that fork every few tokens.
+- Forward / dQ: a query tile streams its chain's K/V up to itself, then walks the chains it hangs off and streams the
+  contiguous K/V range of each up to the fork.
+- dK / dV: in pre-order, the descendants of a token end at one later token (its reach), so a K/V tile streams its own
+  chain's later queries (causally) and then the queries after the chain, each key up to its reach. Each K/V head reduces
+  its query-head group in registers, so the backward is deterministic and needs no atomics and no per-query-head dK/dV
+  buffers.
 
 Activations saved for backward are Q, K, V, O and the log-sum-exp, all sized by the *unique* tokens of the row.
 
@@ -92,10 +96,12 @@ class TreeAttentionMetadata(NamedTuple):
     """Per-row launch metadata, shared by every attention layer of one forward. Built without a host sync."""
 
     cu_seqlens: torch.Tensor  # (S + 1,) int32, segment boundaries in the packed row
-    parents: torch.Tensor  # (S,) int32, parent segment, -1 for a root; parents[s] < s (pre-order)
-    subtree_end: torch.Tensor  # (S,) int32, end token (exclusive) of the pre-order range of s and its descendants
+    chains: torch.Tensor  # (S, 3) int32, of the chain holding s: first token, end token, segment it hangs off (or -1)
+    reach: torch.Tensor  # (N,) int32, end token (exclusive) of the pre-order range of each token's descendants
     positions: torch.Tensor  # (N,) int32, depth of each token in the tree (its position in its samples)
-    tiles: tuple  # per size in BLOCK_T_SIZES: (T, 2) int32, (segment, first token) of each tile, segment -1 for padding
+    tiles: (
+        tuple  # per size in BLOCK_T_SIZES: (T, 2) int32, (chain's first segment, first token), segment -1 for padding
+    )
     # context / sequence parallelism (see the module docstring); the fields above always describe the whole row
     query_start: int = 0  # first token of this rank's query shard
     query_tiles: Optional[tuple] = None  # `tiles` of this rank's query shard (None: `tiles`)
@@ -143,14 +149,28 @@ def _tree_segment_info_kernel(
     tl.store(POS_START + s, pos)
 
 
-def _segment_tiles(cu_seqlens: torch.Tensor, block: int, lo: int, hi: int) -> torch.Tensor:
+def _segment_chains(cu_seqlens: torch.Tensor, parents: torch.Tensor) -> torch.Tensor:
+    """`TreeAttentionMetadata.chains`: a segment whose parent is the one laid out just before it continues its chain."""
+    n_segments = parents.numel()
+    segments = torch.arange(n_segments, device=parents.device)
+    is_first = (parents < 0) | (parents != segments - 1)
+    first = torch.where(is_first, segments, 0).cummax(0).values
+    # the first segment of the next chain: the nearest later one
+    later = torch.cat([torch.where(is_first, segments, n_segments)[1:], segments.new_tensor([n_segments])])
+    following = later.flip(0).cummin(0).values.flip(0)
+    return torch.stack([cu_seqlens[first], cu_seqlens[following], parents[first]], dim=1).contiguous()
+
+
+def _chain_tiles(chains: torch.Tensor, cu_seqlens: torch.Tensor, block: int, lo: int, hi: int) -> torch.Tensor:
     """
-    (segment, first token) of every `block`-token tile of every segment's part in tokens `[lo, hi)`, padded with
+    (first segment, first token) of every `block`-token tile of every chain's part in tokens `[lo, hi)`, padded with
     segment -1 to a static count.
     """
-    n_segments = cu_seqlens.numel() - 1
-    starts = cu_seqlens[:-1].long().clamp(lo, hi)
-    lengths = cu_seqlens[1:].long().clamp(lo, hi) - starts
+    n_segments = chains.shape[0]
+    starts = chains[:, 0].long().clamp(lo, hi)
+    # a chain's tiles are listed under its first segment, and its other segments have none
+    is_first = chains[:, 0] == cu_seqlens[:-1]
+    lengths = torch.where(is_first, chains[:, 1].long().clamp(lo, hi) - starts, 0)
     chunks = (lengths + block - 1) // block
     ends = chunks.cumsum(0)
     n_tiles = triton.cdiv(hi - lo, block) + n_segments  # upper bound on sum(ceil(len / block)), no sync
@@ -200,7 +220,8 @@ def build_tree_attention_metadata(
     segment = torch.searchsorted(cu_seqlens, tokens, right=True) - 1
     positions = (pos_start[segment] + tokens - cu_seqlens[segment]).to(torch.int32)
 
-    tiles = tuple(_segment_tiles(cu_seqlens, block, 0, n_tokens) for block in BLOCK_T_SIZES)
+    chains = _segment_chains(cu_seqlens, parents)
+    tiles = tuple(_chain_tiles(chains, cu_seqlens, block, 0, n_tokens) for block in BLOCK_T_SIZES)
     query_start, query_tiles = 0, None
     group = cp_group if cp_group is not None else sp_group
     if group is not None:
@@ -211,12 +232,12 @@ def build_tree_attention_metadata(
             shard = n_tokens // world
             query_start = rank * shard
             query_tiles = tuple(
-                _segment_tiles(cu_seqlens, block, query_start, query_start + shard) for block in BLOCK_T_SIZES
+                _chain_tiles(chains, cu_seqlens, block, query_start, query_start + shard) for block in BLOCK_T_SIZES
             )
     return TreeAttentionMetadata(
         cu_seqlens=cu_seqlens,
-        parents=parents,
-        subtree_end=subtree_end,
+        chains=chains,
+        reach=subtree_end[segment],
         positions=positions,
         tiles=tiles,
         query_start=query_start,
@@ -391,7 +412,7 @@ def _tree_attn_fwd_kernel(
     Out,
     LSE,
     CU,
-    PARENTS,
+    CHAINS,
     POS,
     TILES32,
     TILES64,
@@ -434,10 +455,10 @@ def _tree_attn_fwd_kernel(
     if seg < 0:
         return
     q_start = tl.load(TILES + 2 * tile + 1)
-    seg_start = tl.load(CU + seg)
-    seg_end = tl.load(CU + seg + 1)
+    chain_start = tl.load(CHAINS + 3 * seg)
+    chain_end = tl.load(CHAINS + 3 * seg + 1)
 
-    q_hi = tl.minimum(seg_end, q_end)
+    q_hi = tl.minimum(chain_end, q_end)
     offs_m = q_start + tl.arange(0, BLOCK_M)
     m_mask = offs_m < q_hi
     rows = (offs_m - q_off).to(tl.int64)
@@ -460,21 +481,21 @@ def _tree_attn_fwd_kernel(
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
 
-    # own segment, causal
-    lo = seg_start
+    # own chain, causal
+    lo = chain_start
     if USE_WINDOW:
-        # positions are consecutive within a segment, so keys before q_start - window + 1 are never visible
-        lo = tl.maximum(seg_start, q_start - window + 1)
+        # positions are consecutive within a chain, so keys before q_start - window + 1 are never visible
+        lo = tl.maximum(chain_start, q_start - window + 1)
     hi = tl.minimum(q_start + BLOCK_M, q_hi)
     acc, l_i, m_i = _fwd_inner(
         acc, l_i, m_i, q, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn, stride_vn, k_lo, k_hi, kv_off, lo, hi, qk_scale,
         window, offs_d, d_mask, True, USE_WINDOW, USE_DESC, BLOCK_S, BLOCK_D, DOT_PRECISION,
     )  # fmt: skip
 
-    # ancestors, fully visible
-    a = tl.load(PARENTS + seg)
+    # the chains it hangs off, fully visible up to the fork
+    a = tl.load(CHAINS + 3 * seg + 2)
     while a >= 0:
-        a_start = tl.load(CU + a)
+        a_start = tl.load(CHAINS + 3 * a)
         a_end = tl.load(CU + a + 1)
         if USE_WINDOW:
             # the nearest query of the tile is q_start; once an ancestor ends out of its window, all further ones do
@@ -486,14 +507,14 @@ def _tree_attn_fwd_kernel(
                     qk_scale, window, offs_d, d_mask, False, USE_WINDOW, USE_DESC, BLOCK_S, BLOCK_D,
                     DOT_PRECISION,
                 )  # fmt: skip
-                a = tl.load(PARENTS + a)
+                a = tl.load(CHAINS + 3 * a + 2)
         else:
             acc, l_i, m_i = _fwd_inner(
                 acc, l_i, m_i, q, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn, stride_vn, k_lo, k_hi, kv_off, a_start, a_end,
                 qk_scale, window, offs_d, d_mask, False, USE_WINDOW, USE_DESC, BLOCK_S, BLOCK_D,
                 DOT_PRECISION,
             )  # fmt: skip
-            a = tl.load(PARENTS + a)
+            a = tl.load(CHAINS + 3 * a + 2)
 
     # a query with no key in [k_lo, k_hi) gets a zero output and a -inf log-sum-exp, so it merges as an empty part
     acc = acc / tl.where(l_i == 0.0, 1.0, l_i)[:, None]
@@ -619,7 +640,7 @@ def _tree_attn_bwd_dq_kernel(
     RHO,
     RSUM,
     CU,
-    PARENTS,
+    CHAINS,
     POS,
     TILES32,
     TILES64,
@@ -671,10 +692,10 @@ def _tree_attn_bwd_dq_kernel(
     if seg < 0:
         return
     q_start = tl.load(TILES + 2 * tile + 1)
-    seg_start = tl.load(CU + seg)
-    seg_end = tl.load(CU + seg + 1)
+    chain_start = tl.load(CHAINS + 3 * seg)
+    chain_end = tl.load(CHAINS + 3 * seg + 1)
 
-    q_hi = tl.minimum(seg_end, q_end)
+    q_hi = tl.minimum(chain_end, q_end)
     offs_m = q_start + tl.arange(0, BLOCK_M)
     m_mask = offs_m < q_hi
     rows = (offs_m - q_off).to(tl.int64)
@@ -707,9 +728,9 @@ def _tree_attn_bwd_dq_kernel(
             rho = tl.load(RHO + hq * stride_lse_h + rows, mask=m_mask, other=0.0)
             r_sum = tl.load(RSUM + hq * stride_lse_h + rows, mask=m_mask, other=0.0)
 
-    lo = seg_start
+    lo = chain_start
     if USE_WINDOW:
-        lo = tl.maximum(seg_start, q_start - window + 1)
+        lo = tl.maximum(chain_start, q_start - window + 1)
     hi = tl.minimum(q_start + BLOCK_M, q_hi)
     dq, b, rho, r_sum = _bwd_dq_inner(
         dq, b, rho, r_sum, q, do, lse, delta, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn, stride_vn, k_lo, k_hi, kv_off, lo, hi,
@@ -717,9 +738,9 @@ def _tree_attn_bwd_dq_kernel(
         DOT_PRECISION,
     )  # fmt: skip
 
-    a = tl.load(PARENTS + seg)
+    a = tl.load(CHAINS + 3 * seg + 2)
     while a >= 0:
-        a_start = tl.load(CU + a)
+        a_start = tl.load(CHAINS + 3 * a)
         a_end = tl.load(CU + a + 1)
         if USE_WINDOW:
             if tl.load(POS + q_start) - tl.load(POS + a_end - 1) >= window:
@@ -730,14 +751,14 @@ def _tree_attn_bwd_dq_kernel(
                     stride_vn, k_lo, k_hi, kv_off, a_start, a_end, qk_scale, window, offs_d, d_mask, False, USE_WINDOW, ZERO_SUM, USE_DESC,
                     BLOCK_S, BLOCK_D, DOT_PRECISION,
                 )  # fmt: skip
-                a = tl.load(PARENTS + a)
+                a = tl.load(CHAINS + 3 * a + 2)
         else:
             dq, b, rho, r_sum = _bwd_dq_inner(
                 dq, b, rho, r_sum, q, do, lse, delta, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn,
                 stride_vn, k_lo, k_hi, kv_off, a_start, a_end, qk_scale, window, offs_d, d_mask, False, USE_WINDOW, ZERO_SUM, USE_DESC,
                 BLOCK_S, BLOCK_D, DOT_PRECISION,
             )  # fmt: skip
-            a = tl.load(PARENTS + a)
+            a = tl.load(CHAINS + 3 * a + 2)
 
     if ACC_OUT:
         tl.store(DQ_ACC + acc_offs, dq, mask=qd_mask)
@@ -766,6 +787,7 @@ def _bwd_dkv_inner(
     v,
     pos_k,
     offs_n,
+    reach,
     n_mask,
     Q,
     DO,
@@ -808,6 +830,8 @@ def _bwd_dkv_inner(
         valid = n_mask[:, None] & m_mask[None, :]
         if CAUSAL:
             valid = valid & (offs_m[None, :] >= offs_n[:, None])
+        else:
+            valid = valid & (offs_m[None, :] < reach[:, None])
         if USE_WINDOW:
             pos_q = tl.load(POS + offs_m, mask=m_mask, other=0)
             valid = valid & ((pos_q[None, :] - pos_k[:, None]) < window)
@@ -838,8 +862,8 @@ def _tree_attn_bwd_dkv_kernel(
     LSE,
     DELTA,
     LAMBDA,
-    CU,
-    SUBTREE_END,
+    CHAINS,
+    REACH,
     POS,
     TILES32,
     TILES64,
@@ -882,11 +906,11 @@ def _tree_attn_bwd_dkv_kernel(
     if seg < 0:
         return
     k_start = tl.load(TILES + 2 * tile + 1)
-    seg_end = tl.load(CU + seg + 1)
-    sub_end = tl.load(SUBTREE_END + seg)
+    chain_end = tl.load(CHAINS + 3 * seg + 1)
+    sub_end = tl.load(REACH + k_start)  # the furthest of the tile: reach only shrinks along a chain
 
     offs_n = k_start + tl.arange(0, BLOCK_N)
-    n_mask = offs_n < seg_end
+    n_mask = offs_n < chain_end
     offs_d = tl.arange(0, BLOCK_D)
     d_mask = offs_d < HEAD_DIM
     kd_mask = n_mask[:, None] & d_mask[None, :]
@@ -895,14 +919,15 @@ def _tree_attn_bwd_dkv_kernel(
     v = tl.load(V + offs_n[:, None].to(tl.int64) * stride_vn + h * stride_vh + offs_d[None, :], mask=kd_mask, other=0.0)
     if USE_WINDOW:
         pos_k = tl.load(POS + offs_n, mask=n_mask, other=0)
-        # within the segment positions are consecutive: queries past the last key + window see none of the tile
-        own_hi = tl.minimum(seg_end, k_start + BLOCK_N - 1 + window)
+        # within the chain positions are consecutive: queries past the last key + window see none of the tile
+        own_hi = tl.minimum(chain_end, k_start + BLOCK_N - 1 + window)
     else:
         pos_k = offs_n
-        own_hi = seg_end
+        own_hi = chain_end
+    reach = tl.load(REACH + offs_n, mask=n_mask, other=0)
     own_lo = tl.maximum(k_start, q_off)
     own_hi = tl.minimum(own_hi, q_end)
-    sub_lo = tl.maximum(seg_end, q_off)
+    sub_lo = tl.maximum(chain_end, q_off)
     sub_end = tl.minimum(sub_end, q_end)
 
     dk = tl.zeros([BLOCK_N, BLOCK_D], dtype=tl.float32)
@@ -916,15 +941,15 @@ def _tree_attn_bwd_dkv_kernel(
         LSEh = LSE + hq * stride_lse_h
         DELTAh = DELTA + hq * stride_lse_h
         LAMBDAh = LAMBDA + hq * stride_lse_h
-        # own segment, causal: queries from the tile start on
+        # own chain, causal: queries from the tile start on
         dk, dv, c = _bwd_dkv_inner(
-            dk, dv, c, k, v, pos_k, offs_n, n_mask, Qh, DOh, Q_desc, DO_desc, hq, LSEh, DELTAh, LAMBDAh, POS, stride_qn,
+            dk, dv, c, k, v, pos_k, offs_n, reach, n_mask, Qh, DOh, Q_desc, DO_desc, hq, LSEh, DELTAh, LAMBDAh, POS, stride_qn,
             stride_don, own_lo, own_hi, q_off, qk_scale, window, offs_d, d_mask, True, USE_WINDOW, ZERO_SUM, USE_DESC,
             BLOCK_S, BLOCK_D, DOT_PRECISION,
         )  # fmt: skip
-        # descendants: one contiguous pre-order range, every query sees the whole segment
+        # descendants off the chain: one contiguous pre-order range, seeing the keys up to their fork
         dk, dv, c = _bwd_dkv_inner(
-            dk, dv, c, k, v, pos_k, offs_n, n_mask, Qh, DOh, Q_desc, DO_desc, hq, LSEh, DELTAh, LAMBDAh, POS, stride_qn,
+            dk, dv, c, k, v, pos_k, offs_n, reach, n_mask, Qh, DOh, Q_desc, DO_desc, hq, LSEh, DELTAh, LAMBDAh, POS, stride_qn,
             stride_don, sub_lo, sub_end, q_off, qk_scale, window, offs_d, d_mask, False, USE_WINDOW, ZERO_SUM, USE_DESC,
             BLOCK_S, BLOCK_D, DOT_PRECISION,
         )  # fmt: skip
@@ -961,23 +986,18 @@ def _tma_compatible(x: torch.Tensor) -> bool:
 
 
 @functools.cache
-def _has_tma(device_index: int) -> bool:
+def _has_tma(device: torch.device) -> bool:
     # Triton also runs descriptor loads on GPUs without TMA, but as plain loads that are slower than masked pointer loads
-    return not is_hip() and torch.cuda.get_device_capability(device_index)[0] >= 9
+    return device.type == "cuda" and not is_hip() and torch.cuda.get_device_capability(device)[0] >= 9
 
 
 def _descriptors(*tensors):
     """
     Host descriptors over `(N, H, D)` tensors where they become TMA loads, else the tensors themselves: no
-    `triton.tools.tensor_descriptor`, a GPU without TMA (or ROCm), or a tensor a descriptor cannot address. The block
+    `triton.tools.tensor_descriptor`, a GPU without TMA (as on ROCm and XPU), or a tensor a descriptor cannot address. The block
     shape is set per autotune config by `_set_descriptor_blocks`.
     """
-    device = tensors[0].device
-    use = (
-        TensorDescriptor is not None
-        and _has_tma(device.index if device.index is not None else torch.cuda.current_device())
-        and all(_tma_compatible(x) for x in tensors)
-    )
+    use = TensorDescriptor is not None and _has_tma(tensors[0].device) and all(_tma_compatible(x) for x in tensors)
     if not use:
         return False, tensors
     return True, tuple(
@@ -1005,7 +1025,7 @@ def _fwd_pass(q, k, v, meta, sm_scale, window, output_dtype, k_lo, k_hi, kv_off)
     tiles = _query_tiles(meta)
     with device_context(q.device):
         _launcher(_tree_attn_fwd_kernel)[_grid(tiles, hq)](
-            q, k, v, k_desc, v_desc, o, lse, meta.cu_seqlens, meta.parents, meta.positions, *tiles,
+            q, k, v, k_desc, v_desc, o, lse, meta.cu_seqlens, meta.chains, meta.positions, *tiles,
             q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0), v.stride(1), o.stride(0), o.stride(1),
             lse.stride(0), sm_scale * LOG2E, window or 0, meta.query_start, meta.query_start + n, k_lo, k_hi, kv_off,
             triton.next_power_of_2(meta.positions.shape[0]), G=hq // h, HEAD_DIM=d, BLOCK_D=triton.next_power_of_2(d),
@@ -1079,7 +1099,7 @@ class _Backward:
         with device_context(q.device):
             _launcher(_tree_attn_bwd_dq_kernel, "ZERO_SUM")[_grid(tiles, hq)](
                 q, k, v, k_desc, v_desc, do, dq, lse, self.delta, self.lam, dq_acc, b_acc, rho, r_sum,
-                meta.cu_seqlens, meta.parents, meta.positions, *tiles, q.stride(0), q.stride(1), k.stride(0),
+                meta.cu_seqlens, meta.chains, meta.positions, *tiles, q.stride(0), q.stride(1), k.stride(0),
                 k.stride(1), v.stride(0), v.stride(1), do.stride(0), do.stride(1), dq.stride(0), dq.stride(1),
                 lse.stride(0), dq_acc.stride(0), dq_acc.stride(1), self.sm_scale, self.sm_scale * LOG2E,
                 self.window or 0, self.q_off, self.q_end, k_lo, k_hi, kv_off, self.n_bucket, ACC_IN=acc_in,
@@ -1097,7 +1117,7 @@ class _Backward:
         use_desc, (q_desc, do_desc) = _descriptors(q, do)
         with device_context(q.device):
             _launcher(_tree_attn_bwd_dkv_kernel, "ZERO_SUM")[_grid(meta.tiles, k.shape[1])](
-                q, k, v, do, q_desc, do_desc, dk, dv, lse, self.delta, self.lam, meta.cu_seqlens, meta.subtree_end,
+                q, k, v, do, q_desc, do_desc, dk, dv, lse, self.delta, self.lam, meta.chains, meta.reach,
                 meta.positions, *meta.tiles, q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0),
                 v.stride(1), do.stride(0), do.stride(1), dk.stride(0), dk.stride(1), dv.stride(0), dv.stride(1),
                 lse.stride(0), self.sm_scale, self.sm_scale * LOG2E, self.window or 0, self.q_off, self.q_end,

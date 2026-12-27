@@ -40,20 +40,37 @@ _PADDED_BATCH_ERROR = (
 )
 
 
+_last_row = None  # (cu_seqlens, parents, (their versions, n_tokens), metadata) of the last packed row
+
+
+def _shared_metadata(cu_seqlens, parents, n_tokens):
+    """The row's metadata, built by the first layer of a forward and shared by the others, which get the same tensors."""
+    global _last_row
+    versions = (cu_seqlens._version, None if parents is None else parents._version, n_tokens)
+    last = _last_row
+    if last is not None and last[0] is cu_seqlens and last[1] is parents and last[2] == versions:
+        return last[3]
+    roots = parents
+    if roots is None:
+        roots = torch.full((cu_seqlens.numel() - 1,), -1, dtype=torch.int32, device=cu_seqlens.device)
+    meta = build_tree_attention_metadata(cu_seqlens, roots, n_tokens)
+    _last_row = (cu_seqlens, parents, versions, meta)
+    return meta
+
+
 def _row_metadata(query, kwargs, tree_attention_metadata):
     """The packed row's tree, or `None` for a batch that is not one packed row."""
     if tree_attention_metadata is not None:
         return tree_attention_metadata
     n_tokens = query.shape[2]
     if kwargs.get("tree_cu_seqlens_q") is not None:
-        return build_tree_attention_metadata(kwargs["tree_cu_seqlens_q"], kwargs["tree_segment_parents"], n_tokens)
+        return _shared_metadata(kwargs["tree_cu_seqlens_q"], kwargs["tree_segment_parents"], n_tokens)
     cu_seqlens = kwargs.get("cu_seq_lens_q")
     if cu_seqlens is not None:
         cu_seqlens_k = kwargs.get("cu_seq_lens_k")
         if cu_seqlens_k is not None and cu_seqlens_k is not cu_seqlens and not torch.equal(cu_seqlens, cu_seqlens_k):
             raise NotImplementedError("liger tree attention needs the same query and key sequences")
-        roots = torch.full((cu_seqlens.numel() - 1,), -1, dtype=torch.int32, device=cu_seqlens.device)
-        return build_tree_attention_metadata(cu_seqlens, roots, n_tokens)
+        return _shared_metadata(cu_seqlens, None, n_tokens)
     return None
 
 
@@ -79,9 +96,9 @@ def liger_tree_attention_forward(
 
     Args:
         query, key, value: `(B, H, L, D)`; a packed row is one batch element.
-        tree_attention_metadata: a packed row's [`TreeAttentionMetadata`], to build once and share across layers, and
-            needed to split the row over a `cp_group` / `sp_group`. Without it, it is built per layer from
-            `tree_cu_seqlens_q` and `tree_segment_parents` (or `cu_seq_lens_q`), on the GPU and without a host sync.
+        tree_attention_metadata: a packed row's [`TreeAttentionMetadata`], needed to split the row over a `cp_group` /
+            `sp_group`. Without it, the first layer builds it from `tree_cu_seqlens_q` and `tree_segment_parents` (or
+            `cu_seq_lens_q`), on the GPU and without a host sync, and the other layers reuse it.
         scaling: softmax scale, `1 / sqrt(D)` when `None`.
         sliding_window: window in positions, as transformers passes it to FlashAttention.
         is_causal: `module.is_causal` when `None`, as in transformers.
