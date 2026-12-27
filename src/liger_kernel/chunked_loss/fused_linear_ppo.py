@@ -423,6 +423,12 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
             _vllm_is_ratio_chunks,
         ):
             # Allow torch.compile to generalize sequence length without forcing it to be dynamic.
+            # attention_mask_chunk is a view of attention_mask, which compute_loss also receives as full_attention_mask. Handing torch.compile a
+            # tensor and a view of it makes the recompile for a new batch size fail inside Dynamo
+            # (InternalTorchDynamoError: IndexError in produce_guards, seen on torch 2.10 and 2.11).
+            # Copying the small chunk removes the alias.
+            if compiled:
+                attention_mask_chunk = attention_mask_chunk.clone()
             _maybe_mark_dynamic_dim1(input_chunk)
             _maybe_mark_dynamic_dim1(selected_token_ids_chunk)
             _maybe_mark_dynamic_dim1(attention_mask_chunk)

@@ -1356,3 +1356,23 @@ def test_k3_kl_near_reference():
     ref = torch.where(r.abs() < 1e-3, r * r * (0.5 + r / 6 + r * r / 24), torch.expm1(r) - r)
     torch.testing.assert_close(k3_loss_fn(lp.detach(), lq.detach()).double(), ref, rtol=1e-5, atol=0)
     torch.testing.assert_close(lq.grad.double(), -torch.expm1(r), rtol=1e-5, atol=0)
+
+
+def test_compiled_recompile_for_new_batch_size():
+    # attention_mask chunks are views of the mask that is also passed whole into the compiled loss;
+    # the recompile for a second batch size used to raise InternalTorchDynamoError.
+    torch._dynamo.reset()
+    H, V, T = 64, 128, 16
+    lin = torch.nn.Linear(H, V, bias=False, device=device)
+    loss_fn = LigerFusedLinearGRPOLoss(compiled=True, beta=0.1, use_ref_model=True)
+    with torch._inductor.config.patch(fx_graph_cache=False), torch._functorch.config.patch(enable_autograd_cache=False):
+        for B in (2, 4):
+            x = torch.randn(B, T, H, device=device, requires_grad=True)
+            ids = torch.randint(0, V, (B, T), device=device)
+            mask = torch.ones(B, T, device=device)
+            advantages = torch.randn(B, device=device)
+            ref_input = torch.randn(B, T, H, device=device)
+            loss = loss_fn(x, lin.weight, ids, mask, advantages, ref_input=ref_input, ref_weight=lin.weight)[0]
+            loss.backward()
+            assert torch.isfinite(loss)
+            assert x.grad is not None and torch.isfinite(x.grad).all()
