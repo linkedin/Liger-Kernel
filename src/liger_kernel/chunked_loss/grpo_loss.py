@@ -141,6 +141,12 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
 
         # Compute policy gradient loss with importance sampling ratio
         old_per_token_logps = old_per_token_logps if old_per_token_logps is not None else per_token_logps.detach()
+
+        # Padding can hold -inf log-probs, which would become NaNs that multiplying the loss by the mask does not remove.
+        # Use the policy's own there: a ratio of 1 and no KL.
+        padding, policy_logps = attention_mask == 0, per_token_logps.detach()
+        old_per_token_logps = torch.where(padding & ~old_per_token_logps.isfinite(), policy_logps, old_per_token_logps)
+        ref_per_token_logps = torch.where(padding & ~ref_per_token_logps.isfinite(), policy_logps, ref_per_token_logps)
         log_ratio = per_token_logps - old_per_token_logps
 
         if importance_sampling_level == "token":

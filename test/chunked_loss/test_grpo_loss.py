@@ -607,6 +607,12 @@ def test_correctness(
         old_per_token_logps=old_per_token_logps,
         ref_input=ref_input,
     )
+    # Padding can hold -inf, which must not reach the loss or the gradients (LUSPO's KL counts padding, so it keeps it)
+    padding = attention_mask == 0
+    if old_per_token_logps is not None:
+        old_per_token_logps = old_per_token_logps.masked_fill(padding, float("-inf"))
+    if ref_per_token_logps is not None and loss_type != "luspo":
+        ref_per_token_logps = ref_per_token_logps.masked_fill(padding, float("-inf"))
     loss2, aux2 = liger_lm_head_grpo(
         input2,
         selected_token_ids,
