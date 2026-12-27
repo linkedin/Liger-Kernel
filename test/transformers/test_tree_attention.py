@@ -324,7 +324,10 @@ def test_hf_drop_in_matches_each_sample_forwarded_alone(packing):
         return out
 
     model.set_attn_implementation(register_liger_tree_attention())
+    with torch.inference_mode():  # first, so that nothing it leaves behind can reach the training forward
+        inferred = model(input_ids, **{k: v.clone() if torch.is_tensor(v) else v for k, v in kwargs.items()}).logits
     logits = model(input_ids, **kwargs).logits
+    torch.testing.assert_close(inferred, logits)
     sum(logits[row, tokens].square().mean() for row, tokens in samples).backward()
     liger_grads = grads()
 

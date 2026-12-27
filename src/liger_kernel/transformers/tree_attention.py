@@ -48,15 +48,19 @@ _last_row = None  # (cu_seqlens, parents, (their versions, n_tokens), metadata) 
 def _shared_metadata(cu_seqlens, parents, n_tokens):
     """The row's metadata, built by the first layer of a forward and shared by the others, which get the same tensors."""
     global _last_row
-    versions = (cu_seqlens._version, None if parents is None else parents._version, n_tokens)
+    # inference tensors have no version to tell whether they changed in place, so their metadata is not cached
+    cacheable = not (cu_seqlens.is_inference() or (parents is not None and parents.is_inference()))
+    if cacheable:
+        versions = (cu_seqlens._version, None if parents is None else parents._version, n_tokens)
     last = _last_row
-    if last is not None and last[0] is cu_seqlens and last[1] is parents and last[2] == versions:
+    if cacheable and last is not None and last[0] is cu_seqlens and last[1] is parents and last[2] == versions:
         return last[3]
     roots = parents
     if roots is None:
         roots = torch.full((cu_seqlens.numel() - 1,), -1, dtype=torch.int32, device=cu_seqlens.device)
     meta = build_tree_attention_metadata(cu_seqlens, roots, n_tokens)
-    _last_row = (cu_seqlens, parents, versions, meta)
+    if cacheable:
+        _last_row = (cu_seqlens, parents, versions, meta)
     return meta
 
 
