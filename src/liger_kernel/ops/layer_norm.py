@@ -72,15 +72,45 @@ def _layer_norm_forward_kernel(
     # Apply mask to variance calculation to exclude contributions from masked elements
     X_centered_masked = tl.where(mask, X_centered, 0.0)
     var = tl.sum(X_centered_masked * X_centered_masked, axis=0) / n_cols
-    rstd = rsqrt(var + tl.cast(eps, tl.float32))
+    eps_f32 = tl.cast(eps, tl.float32)
+    var_eps = var + eps_f32
+    rstd = rsqrt(var_eps)
+    X_hat = X_centered * rstd
+
+    if X_row.dtype != tl.float16 and not (var_eps < float("inf")):
+        # Leave enough headroom for both centering and the sum of squares
+        # of up to 65536 finite FP32 elements.
+        SCALE: tl.constexpr = 2.0**-76
+        X_scaled = X_f32 * SCALE
+        # Center the mean reduction around the first value so even a
+        # constant row near the dtype limit retains its exact mean.
+        offset = tl.load(row_X_ptr).to(tl.float32) * SCALE
+        mean_scaled = offset + tl.sum(tl.where(mask, X_scaled - offset, 0.0), axis=0) / n_cols
+        if tl.abs(mean_scaled) < float("inf"):
+            # Rounding in the mean reduction can overshoot the finite range.
+            bound: tl.constexpr = 3.4028234663852886e38 * SCALE
+            mean_scaled = tl.maximum(-bound, tl.minimum(mean_scaled, bound))
+            centered_scaled = X_scaled - mean_scaled
+            centered_masked = tl.where(mask, centered_scaled, 0.0)
+            var_scaled = tl.sum(centered_masked * centered_masked, axis=0) / n_cols
+            mean = mean_scaled * (1.0 / SCALE)
+            if var_scaled > 0.0:
+                # Round each scale operation independently. The square of
+                # SCALE alone is too small to represent in FP32.
+                eps_scaled = tl.div_rn(tl.div_rn(eps_f32, 1.0 / SCALE), 1.0 / SCALE)
+                rstd_scaled = rsqrt(var_scaled + eps_scaled)
+                rstd = rstd_scaled * SCALE
+                X_hat = centered_scaled * rstd_scaled
+            else:
+                rstd = rsqrt(eps_f32)
+                X_hat = (X_f32 - mean) * rstd
 
     # Preserve the fp32 statistics used by forward for the backward pass.
     tl.store(row_Mean_ptr, mean)
     tl.store(row_RSTD_ptr, rstd)
 
     # Fused normalization and affine transformation
-    # Y = (X - mean) * rstd * W + B = X_centered * rstd * W + B
-    Y_f32 = X_centered * rstd * W_f32 + B_f32
+    Y_f32 = X_hat * W_f32 + B_f32
 
     # Store output (single conversion back to original dtype)
     tl.store(row_Y_ptr + col_offsets, Y_f32.to(X_row.dtype), mask=mask)
@@ -151,7 +181,13 @@ def _layer_norm_backward_kernel(
         rstd_f32 = rstd.to(tl.float32)
 
         # Compute backward pass for this row
-        x_hat = (x_f32 - mean_f32) * rstd_f32
+        if x.dtype != tl.float16 and rstd_f32 < 1e-30:
+            # A finite centered value can exceed the FP32 range. Such a
+            # deviation implies rstd <= sqrt(65536) / FP32_MAX (< 1e-30).
+            x_hat = (x_f32 * 0.5 - mean_f32 * 0.5) * (rstd_f32 * 2.0)
+        else:
+            x_hat = (x_f32 - mean_f32) * rstd_f32
+        x_hat = tl.where(mask, x_hat, 0.0)
         wdy = w_f32 * dy_f32
         c1 = tl.sum(x_hat * wdy, axis=0) / n_cols
         c2 = tl.sum(wdy, axis=0) / n_cols
