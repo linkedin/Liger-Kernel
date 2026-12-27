@@ -12,6 +12,7 @@ import torch
 
 from liger_kernel.transformers import apply_liger_kernel_to_qwen4_moe
 from liger_kernel.utils import infer_device
+from liger_kernel.utils import is_peft_available
 
 try:
     from transformers.models.qwen4_moe import modeling_qwen4_moe
@@ -130,3 +131,56 @@ def test_aux_loss_matches_native(kind, output_router_logits):
     if native.aux_loss is not None:
         torch.testing.assert_close(liger.aux_loss, native.aux_loss, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(liger.loss, native.loss, rtol=1e-4, atol=1e-4)
+
+
+def test_head_only_training_gets_lm_head_grad():
+    native_model = _model(output_router_logits=False)
+    liger_model = _liger(native_model)
+    for model in (native_model, liger_model):
+        model.requires_grad_(False)
+        model.lm_head.weight.requires_grad_(True)
+        model(**_batch()).loss.backward()
+
+    assert liger_model.lm_head.weight.grad is not None
+    torch.testing.assert_close(liger_model.lm_head.weight.grad, native_model.lm_head.weight.grad, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("lm_head_device", ["cpu", "disk"])
+def test_lm_head_placed_off_gpu(tmp_path, lm_head_device):
+    pytest.importorskip("accelerate")
+    _model(output_router_logits=False).save_pretrained(tmp_path / "model")
+    losses = []
+    for liger in (False, True):
+        model = modeling_qwen4_moe.Qwen4MoeForCausalLM.from_pretrained(
+            tmp_path / "model",
+            dtype=torch.float32,
+            device_map={"model": 0, "lm_head": lm_head_device},
+            offload_folder=tmp_path / "offload",
+        ).train()
+        if liger:
+            apply_liger_kernel_to_qwen4_moe(model=model)
+        loss = model(**_batch()).loss
+        loss.backward()
+        losses.append(loss.detach().cpu())
+
+    torch.testing.assert_close(losses[1], losses[0], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not is_peft_available(), reason="peft not installed")
+def test_lora_on_lm_head():
+    from peft import LoraConfig
+    from peft import get_peft_model
+
+    native_model = _model(output_router_logits=False)
+    liger_model = _liger(native_model)
+    lora_grads = []
+    for model in (native_model, liger_model):
+        torch.manual_seed(2)
+        model = get_peft_model(model, LoraConfig(r=8, target_modules=["lm_head"], init_lora_weights=False))
+        model(**_batch()).loss.backward()
+        lora_grads.append({n: p.grad for n, p in model.named_parameters() if "lora_" in n})
+
+    native, liger = lora_grads
+    assert native.keys() == liger.keys() and native
+    for name in native:
+        torch.testing.assert_close(liger[name], native[name], rtol=1e-3, atol=1e-4)

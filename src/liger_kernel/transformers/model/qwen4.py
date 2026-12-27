@@ -14,6 +14,16 @@ except ImportError:
     LigerMultimodalCausalLMOutputWithPast = None
 
 
+def _can_fuse_lm_head(lm_head, hidden_states):
+    """Whether the fused loss can read `lm_head.weight` directly instead of calling `lm_head`."""
+    # A wrapped head (e.g. LoRA) adds to the weight in its forward. A head that device_map placed on another
+    # device, or offloaded (meta), gets its weight and input moved only when its forward runs.
+    if not isinstance(lm_head, torch.nn.Linear) or lm_head.weight.device != hidden_states.device:
+        return False
+    # The fused loss computes the head's gradient only when its input needs one (head-only training).
+    return not (torch.is_grad_enabled() and lm_head.weight.requires_grad and not hidden_states.requires_grad)
+
+
 def _causal_lm_loss(self, hidden_states, labels, logits_to_keep, skip_logits, text_config, kwargs):
     """(loss, logits, token_accuracy, predicted_tokens) with the lm_head fused into the loss when training."""
     slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
@@ -25,7 +35,7 @@ def _causal_lm_loss(self, hidden_states, labels, logits_to_keep, skip_logits, te
     if skip_logits is None:
         skip_logits = self.training and (labels is not None or shift_labels is not None)
 
-    if skip_logits:
+    if skip_logits and _can_fuse_lm_head(self.lm_head, kept_hidden_states):
         result = LigerForCausalLMLoss(
             hidden_states=kept_hidden_states,
             lm_head_weight=self.lm_head.weight,
