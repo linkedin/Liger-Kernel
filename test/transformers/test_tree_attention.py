@@ -98,11 +98,13 @@ def leaf_paths(cu, parents):
     return paths
 
 
-def masked_attention(q, k, v, mask, scale):
+def masked_attention(q, k, v, mask, scale, softcap=None):
     """Reference attention in (N, H, D) layout; K/V heads are repeated for GQA."""
     group = q.shape[1] // k.shape[1]
     k, v = k.repeat_interleave(group, dim=1), v.repeat_interleave(group, dim=1)
     scores = torch.einsum("nhd,mhd->hnm", q, k) * scale
+    if softcap is not None:
+        scores = softcap * torch.tanh(scores / softcap)
     return torch.einsum("hnm,mhd->nhd", scores.masked_fill(~mask, float("-inf")).softmax(-1), v)
 
 
@@ -123,11 +125,11 @@ def relative_error(x, reference):
     return ((x.double() - reference).norm() / reference.norm().clamp_min(0.1 * reference.numel() ** 0.5)).item()
 
 
-def fp64_reference(cu, parents, q, k, v, do, scale, window=None):
+def fp64_reference(cu, parents, q, k, v, do, scale, window=None, softcap=None):
     """Output and input gradients of fp64 dense-mask attention over the tree."""
     mask, _ = tree_mask(cu, parents, window)
     reference = [x.detach().double().requires_grad_() for x in (q, k, v)]
-    out = masked_attention(*reference, mask.to(device), scale)
+    out = masked_attention(*reference, mask.to(device), scale, softcap)
     out.backward(do.double())
     return [out.detach()] + [x.grad for x in reference]
 
@@ -140,7 +142,7 @@ def assert_matches_fp64(actual, expected, dtype, tolerance=TOLERANCE):
 
 
 def check_against_fp64(
-    cu, parents, hq, hkv, head_dim, dtype, window=None, hf_layout=False, key_offset=2.0, output_dtype=None
+    cu, parents, hq, hkv, head_dim, dtype, window=None, hf_layout=False, key_offset=2.0, output_dtype=None, softcap=None
 ):
     """Liger tree attention forward and backward vs fp64 dense-mask attention on the same inputs."""
     n_tokens = cu[-1]
@@ -152,10 +154,10 @@ def check_against_fp64(
     assert meta.positions.tolist() == tree_mask(cu, parents)[1].tolist()
 
     inputs = [x.detach().requires_grad_() for x in (q, k, v)]
-    actual = LigerTreeAttentionFunction.apply(*inputs, meta, scale, window, output_dtype)
+    actual = LigerTreeAttentionFunction.apply(*inputs, meta, scale, window, output_dtype, softcap)
     assert actual.dtype == (output_dtype or dtype)
     actual.backward(do.to(actual.dtype))
-    expected = fp64_reference(cu, parents, q, k, v, do, scale, window)
+    expected = fp64_reference(cu, parents, q, k, v, do, scale, window, softcap)
     assert_matches_fp64([actual] + [x.grad for x in inputs], expected, dtype)
 
 
@@ -192,14 +194,21 @@ def test_correctness_sliding_window(window, dtype):
     check_against_fp64(*random_tree(16, 80, seed=window), hq=4, hkv=2, head_dim=64, dtype=dtype, window=window)
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_correctness_softcap(dtype):
+    # a cap low enough to bend most scores, over a window, as in Gemma 2's sliding layers
+    check_against_fp64(*random_tree(16, 80, seed=5), hq=4, hkv=2, head_dim=64, dtype=dtype, window=64, softcap=2.0)
+
+
 @pytest.mark.parametrize("dtype", DTYPES[1:])
 def test_correctness_fp32_output(dtype):
     check_against_fp64(*random_tree(12, 90, seed=4), hq=8, hkv=2, head_dim=64, dtype=dtype, output_dtype=torch.float32)
 
 
+@pytest.mark.parametrize("head_dim", [64, 256])  # 256: Gemma 3
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_correctness_hf_layout(dtype):
-    check_against_fp64(*random_tree(10, 70, seed=3), hq=4, hkv=2, head_dim=64, dtype=dtype, hf_layout=True)
+def test_correctness_hf_layout(dtype, head_dim):
+    check_against_fp64(*random_tree(10, 70, seed=3), hq=4, hkv=2, head_dim=head_dim, dtype=dtype, hf_layout=True)
 
 
 def test_each_leaf_matches_its_sample_forwarded_alone():

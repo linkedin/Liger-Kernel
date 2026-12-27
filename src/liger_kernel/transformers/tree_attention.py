@@ -21,11 +21,13 @@ row's tree, feed each rank its contiguous ``n_tokens / P`` tokens (``input_ids``
 the metadata to the model as ``tree_attention_metadata``.
 """
 
+from typing import Callable
 from typing import Optional
 
 import torch
 
 from transformers import AttentionInterface
+from transformers.integrations.flash_attention import get_target_dtype
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import AttentionMaskInterface
 
@@ -106,8 +108,6 @@ def liger_tree_attention_forward(
     Returns:
         `(B, L, H, D)` attention output, and `None` attention weights.
     """
-    if softcap:
-        raise NotImplementedError("liger tree attention does not support attention logit softcapping")
     if s_aux is not None:
         raise NotImplementedError("liger tree attention does not support attention sinks")
     if indices is not None:
@@ -131,20 +131,26 @@ def liger_tree_attention_forward(
             return sdpa_attention_forward(module, query, key, value, None, scaling=scaling, is_causal=False)
         raise NotImplementedError("liger tree attention does not support chunked prefill over a KV cache")
 
+    # under autocast the heads can come in different dtypes
+    dtype = get_target_dtype(query, module) or query.dtype
+    query, key, value = (x.to(dtype) for x in (query, key, value))
+
     meta = _row_metadata(query, kwargs, tree_attention_metadata)
     if meta is not None:
         if batch != 1:
             raise ValueError(f"a packed row is one batch element, got a batch of {batch}")
         # (1, H, N, D) -> (N, H, D) views; the kernels take the strides as they are
         q, k, v = (x[0].transpose(0, 1) for x in (query, key, value))
-        return LigerTreeAttentionFunction.apply(q, k, v, meta, scaling, sliding_window).unsqueeze(0), None
+        return LigerTreeAttentionFunction.apply(q, k, v, meta, scaling, sliding_window, None, softcap).unsqueeze(
+            0
+        ), None
 
     # an unpadded batch: every row is its own root
     q, k, v = (x.transpose(1, 2).reshape(batch * q_len, x.shape[1], x.shape[3]) for x in (query, key, value))
     cu_seqlens = torch.arange(0, (batch + 1) * q_len, q_len, dtype=torch.int32, device=query.device)
     roots = torch.full((batch,), -1, dtype=torch.int32, device=query.device)
     meta = build_tree_attention_metadata(cu_seqlens, roots, batch * q_len)
-    out = LigerTreeAttentionFunction.apply(q, k, v, meta, scaling, sliding_window)
+    out = LigerTreeAttentionFunction.apply(q, k, v, meta, scaling, sliding_window, None, softcap)
     return out.view(batch, q_len, *out.shape[1:]), None
 
 
@@ -155,8 +161,20 @@ def _no_mask(attention_mask: Optional[torch.Tensor] = None, **kwargs) -> None:
     return None
 
 
-def register_liger_tree_attention(name: str = LIGER_TREE_ATTENTION) -> str:
-    """Register [`liger_tree_attention_forward`] with transformers under `name`; returns `name`."""
-    AttentionInterface.register(name, liger_tree_attention_forward)
+def register_liger_tree_attention(name: str = LIGER_TREE_ATTENTION, fallback: Optional[Callable] = None) -> str:
+    """
+    Register [`liger_tree_attention_forward`] with transformers under `name`; returns `name`.
+
+    `fallback`, an attention function of the same signature, takes the layers that pass `indices` or a `position_bias`,
+    which are refused without it. To run TRL's `AsyncGRPOTrainer` on this kernel, once the trainer is created:
+    `register_liger_tree_attention(TREE_ATTENTION, fallback=tree_attention)`, both from `trl.trainer.async_grpo_trainer`.
+    """
+
+    def forward(module, query, key, value, attention_mask, **kwargs):
+        if fallback is not None and (kwargs.get("indices") is not None or kwargs.get("position_bias") is not None):
+            return fallback(module, query, key, value, attention_mask, **kwargs)
+        return liger_tree_attention_forward(module, query, key, value, attention_mask, **kwargs)
+
+    AttentionInterface.register(name, forward)
     AttentionMaskInterface.register(name, _no_mask)
     return name

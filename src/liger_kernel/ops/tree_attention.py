@@ -270,11 +270,12 @@ def _set_descriptor_blocks(nargs):
             desc.block_shape = [nargs["BLOCK_S"], 1, nargs["BLOCK_D"]]
 
 
-# LIGER_TREE_ATTENTION_AUTOTUNE=0 pins every kernel to `_DEFAULT_CONFIG`, skipping Triton's benchmarking of each
+# LIGER_TREE_ATTENTION_AUTOTUNE=0 pins every kernel to one of the two configs below, skipping Triton's benchmarking of each
 # config (as LIGER_FUSED_MOE_AUTOTUNE does for the fused MoE). Read at launch, so it can be set at any time.
 _AUTOTUNE_ENV = "LIGER_TREE_ATTENTION_AUTOTUNE"
-# (BLOCK_T, BLOCK_S, num_warps, num_stages) small enough for the shared memory of any backend, fp32 included
+# (BLOCK_T, BLOCK_S, num_warps, num_stages) small enough for the shared memory of the supported GPUs
 _DEFAULT_CONFIG = (32, 32, 4, 1)
+_WIDE_HEAD_CONFIG = (32, 16, 4, 1)  # for heads of 512 bytes or more, e.g. Gemma 3's 256
 
 
 def _get_autotune_configs(candidates):
@@ -301,9 +302,9 @@ def _autotune_space():
     )
 
 
-def _candidates():
+def _candidates(head_bytes: int):
     if os.environ.get(_AUTOTUNE_ENV, "1").lower() in ("0", "false", "no"):
-        return (_DEFAULT_CONFIG,)
+        return (_WIDE_HEAD_CONFIG if head_bytes >= 512 else _DEFAULT_CONFIG,)
     return _autotune_space()
 
 
@@ -312,9 +313,11 @@ def _autotuned(kernel, candidates, key):
     return triton.autotune(configs=_get_autotune_configs(candidates), key=list(key))(kernel)
 
 
-def _launcher(kernel, *key):
+def _launcher(kernel, q, *key):
     """The kernel autotuned over the current candidates (one autotuner, and one cache, per candidate set)."""
-    return _autotuned(kernel, _candidates(), ("HEAD_DIM", "G", "USE_WINDOW", "N_BUCKET", *key))
+    return _autotuned(
+        kernel, _candidates(q.shape[-1] * q.element_size()), ("HEAD_DIM", "G", "USE_WINDOW", "N_BUCKET", *key)
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -342,6 +345,12 @@ def _load_rows2(
 
 
 @triton.jit
+def _soft_cap(s, cap):
+    # cap * tanh(s / cap), through exp: tl.math has no tanh, and the libdevice one is CUDA only
+    return cap * (1.0 - 2.0 / (1.0 + tl.math.exp(2.0 * s / cap)))
+
+
+@triton.jit
 def _fwd_inner(
     acc,
     l_i,
@@ -364,10 +373,12 @@ def _fwd_inner(
     hi,
     qk_scale,
     window,
+    cap,
     offs_d,
     d_mask,
     CAUSAL: tl.constexpr,
     USE_WINDOW: tl.constexpr,
+    USE_CAP: tl.constexpr,
     USE_DESC: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -383,6 +394,8 @@ def _fwd_inner(
                            stride_kn, stride_vn, USE_DESC, BLOCK_N, BLOCK_D)  # fmt: skip
         # raw scores; the scale is applied after subtracting the max (subtract-before-scale)
         s = tl.dot(q, tl.trans(k), input_precision=DOT_PRECISION)
+        if USE_CAP:
+            s = _soft_cap(s, cap)
         valid = n_mask[None, :]
         if CAUSAL:
             valid = valid & (offs_m[:, None] >= offs_n[None, :])
@@ -428,6 +441,7 @@ def _tree_attn_fwd_kernel(
     stride_lse_h,
     qk_scale,
     window,
+    cap,
     q_off,
     q_end,
     k_lo,
@@ -438,6 +452,7 @@ def _tree_attn_fwd_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
     USE_WINDOW: tl.constexpr,
+    USE_CAP: tl.constexpr,
     USE_DESC: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -489,7 +504,7 @@ def _tree_attn_fwd_kernel(
     hi = tl.minimum(q_start + BLOCK_M, q_hi)
     acc, l_i, m_i = _fwd_inner(
         acc, l_i, m_i, q, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn, stride_vn, k_lo, k_hi, kv_off, lo, hi, qk_scale,
-        window, offs_d, d_mask, True, USE_WINDOW, USE_DESC, BLOCK_S, BLOCK_D, DOT_PRECISION,
+        window, cap, offs_d, d_mask, True, USE_WINDOW, USE_CAP, USE_DESC, BLOCK_S, BLOCK_D, DOT_PRECISION,
     )  # fmt: skip
 
     # the chains it hangs off, fully visible up to the fork
@@ -504,14 +519,14 @@ def _tree_attn_fwd_kernel(
             else:
                 acc, l_i, m_i = _fwd_inner(
                     acc, l_i, m_i, q, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn, stride_vn, k_lo, k_hi, kv_off, a_start, a_end,
-                    qk_scale, window, offs_d, d_mask, False, USE_WINDOW, USE_DESC, BLOCK_S, BLOCK_D,
+                    qk_scale, window, cap, offs_d, d_mask, False, USE_WINDOW, USE_CAP, USE_DESC, BLOCK_S, BLOCK_D,
                     DOT_PRECISION,
                 )  # fmt: skip
                 a = tl.load(CHAINS + 3 * a + 2)
         else:
             acc, l_i, m_i = _fwd_inner(
                 acc, l_i, m_i, q, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn, stride_vn, k_lo, k_hi, kv_off, a_start, a_end,
-                qk_scale, window, offs_d, d_mask, False, USE_WINDOW, USE_DESC, BLOCK_S, BLOCK_D,
+                qk_scale, window, cap, offs_d, d_mask, False, USE_WINDOW, USE_CAP, USE_DESC, BLOCK_S, BLOCK_D,
                 DOT_PRECISION,
             )  # fmt: skip
             a = tl.load(CHAINS + 3 * a + 2)
@@ -586,10 +601,12 @@ def _bwd_dq_inner(
     hi,
     qk_scale,
     window,
+    cap,
     offs_d,
     d_mask,
     CAUSAL: tl.constexpr,
     USE_WINDOW: tl.constexpr,
+    USE_CAP: tl.constexpr,
     ZERO_SUM: tl.constexpr,
     USE_DESC: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -605,6 +622,8 @@ def _bwd_dq_inner(
         k, v = _load_rows2(K, V, K_desc, V_desc, start_n - kv_off, offs_n - kv_off, n_mask, h, offs_d, d_mask,
                            stride_kn, stride_vn, USE_DESC, BLOCK_N, BLOCK_D)  # fmt: skip
         s = tl.dot(q, tl.trans(k), input_precision=DOT_PRECISION)
+        if USE_CAP:
+            s = _soft_cap(s, cap)
         valid = n_mask[None, :]
         if CAUSAL:
             valid = valid & (offs_m[:, None] >= offs_n[None, :])
@@ -613,7 +632,10 @@ def _bwd_dq_inner(
             valid = valid & ((pos_q[:, None] - pos_k[None, :]) < window)
         p = tl.where(valid, tl.math.exp2((s - lse[:, None]) * qk_scale), 0.0)
         dp = tl.dot(do, tl.trans(v), input_precision=DOT_PRECISION)
-        t = (p * (dp - delta[:, None])).to(k.dtype)
+        t = p * (dp - delta[:, None])
+        if USE_CAP:
+            t = t * (1.0 - (s / cap) * (s / cap))
+        t = t.to(k.dtype)
         dq = tl.dot(t, k, dq, input_precision=DOT_PRECISION)
         if ZERO_SUM:
             r = p.to(k.dtype)
@@ -661,6 +683,7 @@ def _tree_attn_bwd_dq_kernel(
     sm_scale,
     qk_scale,
     window,
+    cap,
     q_off,
     q_end,
     k_lo,
@@ -671,6 +694,7 @@ def _tree_attn_bwd_dq_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
     USE_WINDOW: tl.constexpr,
+    USE_CAP: tl.constexpr,
     ZERO_SUM: tl.constexpr,
     ACC_IN: tl.constexpr,
     ACC_OUT: tl.constexpr,
@@ -734,7 +758,7 @@ def _tree_attn_bwd_dq_kernel(
     hi = tl.minimum(q_start + BLOCK_M, q_hi)
     dq, b, rho, r_sum = _bwd_dq_inner(
         dq, b, rho, r_sum, q, do, lse, delta, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn, stride_vn, k_lo, k_hi, kv_off, lo, hi,
-        qk_scale, window, offs_d, d_mask, True, USE_WINDOW, ZERO_SUM, USE_DESC, BLOCK_S, BLOCK_D,
+        qk_scale, window, cap, offs_d, d_mask, True, USE_WINDOW, USE_CAP, ZERO_SUM, USE_DESC, BLOCK_S, BLOCK_D,
         DOT_PRECISION,
     )  # fmt: skip
 
@@ -748,14 +772,14 @@ def _tree_attn_bwd_dq_kernel(
             else:
                 dq, b, rho, r_sum = _bwd_dq_inner(
                     dq, b, rho, r_sum, q, do, lse, delta, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn,
-                    stride_vn, k_lo, k_hi, kv_off, a_start, a_end, qk_scale, window, offs_d, d_mask, False, USE_WINDOW, ZERO_SUM, USE_DESC,
+                    stride_vn, k_lo, k_hi, kv_off, a_start, a_end, qk_scale, window, cap, offs_d, d_mask, False, USE_WINDOW, USE_CAP, ZERO_SUM, USE_DESC,
                     BLOCK_S, BLOCK_D, DOT_PRECISION,
                 )  # fmt: skip
                 a = tl.load(CHAINS + 3 * a + 2)
         else:
             dq, b, rho, r_sum = _bwd_dq_inner(
                 dq, b, rho, r_sum, q, do, lse, delta, pos_q, offs_m, K, V, K_desc, V_desc, h, POS, stride_kn,
-                stride_vn, k_lo, k_hi, kv_off, a_start, a_end, qk_scale, window, offs_d, d_mask, False, USE_WINDOW, ZERO_SUM, USE_DESC,
+                stride_vn, k_lo, k_hi, kv_off, a_start, a_end, qk_scale, window, cap, offs_d, d_mask, False, USE_WINDOW, USE_CAP, ZERO_SUM, USE_DESC,
                 BLOCK_S, BLOCK_D, DOT_PRECISION,
             )  # fmt: skip
             a = tl.load(CHAINS + 3 * a + 2)
@@ -805,10 +829,12 @@ def _bwd_dkv_inner(
     q_off,
     qk_scale,
     window,
+    cap,
     offs_d,
     d_mask,
     CAUSAL: tl.constexpr,
     USE_WINDOW: tl.constexpr,
+    USE_CAP: tl.constexpr,
     ZERO_SUM: tl.constexpr,
     USE_DESC: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -827,6 +853,8 @@ def _bwd_dkv_inner(
 
         # transposed scores, [BLOCK_N, BLOCK_M]
         s = tl.dot(k, tl.trans(q), input_precision=DOT_PRECISION)
+        if USE_CAP:
+            s = _soft_cap(s, cap)
         valid = n_mask[:, None] & m_mask[None, :]
         if CAUSAL:
             valid = valid & (offs_m[None, :] >= offs_n[:, None])
@@ -839,7 +867,10 @@ def _bwd_dkv_inner(
         r = p.to(do.dtype)
         dv = tl.dot(r, do, dv, input_precision=DOT_PRECISION)
         dp = tl.dot(v, tl.trans(do), input_precision=DOT_PRECISION)
-        t = (p * (dp - delta[None, :])).to(q.dtype)
+        t = p * (dp - delta[None, :])
+        if USE_CAP:
+            t = t * (1.0 - (s / cap) * (s / cap))
+        t = t.to(q.dtype)
         dk = tl.dot(t, q, dk, input_precision=DOT_PRECISION)
         if ZERO_SUM:
             # C += r^T z with z = cast(lambda * Q), lambda as computed by the dQ pass
@@ -884,6 +915,7 @@ def _tree_attn_bwd_dkv_kernel(
     sm_scale,
     qk_scale,
     window,
+    cap,
     q_off,
     q_end,
     N_BUCKET,
@@ -891,6 +923,7 @@ def _tree_attn_bwd_dkv_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
     USE_WINDOW: tl.constexpr,
+    USE_CAP: tl.constexpr,
     ZERO_SUM: tl.constexpr,
     USE_DESC: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
@@ -944,13 +977,13 @@ def _tree_attn_bwd_dkv_kernel(
         # own chain, causal: queries from the tile start on
         dk, dv, c = _bwd_dkv_inner(
             dk, dv, c, k, v, pos_k, offs_n, reach, n_mask, Qh, DOh, Q_desc, DO_desc, hq, LSEh, DELTAh, LAMBDAh, POS, stride_qn,
-            stride_don, own_lo, own_hi, q_off, qk_scale, window, offs_d, d_mask, True, USE_WINDOW, ZERO_SUM, USE_DESC,
+            stride_don, own_lo, own_hi, q_off, qk_scale, window, cap, offs_d, d_mask, True, USE_WINDOW, USE_CAP, ZERO_SUM, USE_DESC,
             BLOCK_S, BLOCK_D, DOT_PRECISION,
         )  # fmt: skip
         # descendants off the chain: one contiguous pre-order range, seeing the keys up to their fork
         dk, dv, c = _bwd_dkv_inner(
             dk, dv, c, k, v, pos_k, offs_n, reach, n_mask, Qh, DOh, Q_desc, DO_desc, hq, LSEh, DELTAh, LAMBDAh, POS, stride_qn,
-            stride_don, sub_lo, sub_end, q_off, qk_scale, window, offs_d, d_mask, False, USE_WINDOW, ZERO_SUM, USE_DESC,
+            stride_don, sub_lo, sub_end, q_off, qk_scale, window, cap, offs_d, d_mask, False, USE_WINDOW, USE_CAP, ZERO_SUM, USE_DESC,
             BLOCK_S, BLOCK_D, DOT_PRECISION,
         )  # fmt: skip
 
@@ -1018,7 +1051,12 @@ def _query_tiles(meta: TreeAttentionMetadata) -> tuple:
     return meta.tiles if meta.query_tiles is None else meta.query_tiles
 
 
-def _fwd_pass(q, k, v, meta, sm_scale, window, output_dtype, k_lo, k_hi, kv_off):
+def _raw_cap(softcap: Optional[float], sm_scale: float) -> float:
+    """The softcap in the kernels' raw score units, before the softmax scale; unread (`USE_CAP`) without one."""
+    return softcap / sm_scale if softcap else 1.0
+
+
+def _fwd_pass(q, k, v, meta, sm_scale, window, output_dtype, k_lo, k_hi, kv_off, softcap=None):
     """Output and log-sum-exp of the queries `q` over the keys in `[k_lo, k_hi)`; `k`, `v` hold keys `kv_off` on."""
     n, hq, d = q.shape
     h = k.shape[1]
@@ -1027,12 +1065,13 @@ def _fwd_pass(q, k, v, meta, sm_scale, window, output_dtype, k_lo, k_hi, kv_off)
     use_desc, (k_desc, v_desc) = _descriptors(k, v)
     tiles = _query_tiles(meta)
     with device_context(q.device):
-        _launcher(_tree_attn_fwd_kernel)[_grid(tiles, hq)](
+        _launcher(_tree_attn_fwd_kernel, q)[_grid(tiles, hq)](
             q, k, v, k_desc, v_desc, o, lse, meta.cu_seqlens, meta.chains, meta.positions, *tiles,
             q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0), v.stride(1), o.stride(0), o.stride(1),
-            lse.stride(0), sm_scale * LOG2E, window or 0, meta.query_start, meta.query_start + n, k_lo, k_hi, kv_off,
+            lse.stride(0), sm_scale * LOG2E, window or 0,
+            _raw_cap(softcap, sm_scale), meta.query_start, meta.query_start + n, k_lo, k_hi, kv_off,
             triton.next_power_of_2(meta.positions.shape[0]), G=hq // h, HEAD_DIM=d, BLOCK_D=_block_d(d),
-            USE_WINDOW=window is not None, USE_DESC=use_desc, DOT_PRECISION=_dot_precision(q.dtype),
+            USE_WINDOW=window is not None, USE_CAP=bool(softcap), USE_DESC=use_desc, DOT_PRECISION=_dot_precision(q.dtype),
         )  # fmt: skip
     return o, lse
 
@@ -1045,13 +1084,14 @@ def tree_attention_forward(
     sm_scale: float,
     window: Optional[int],
     output_dtype: Optional[torch.dtype] = None,
+    softcap: Optional[float] = None,
 ):
     """
     `q`: the queries of tokens `[meta.query_start, meta.query_start + len(q))` of the row; `k`, `v`: the whole row.
     Returns `o` and the log-sum-exp `(H_q, len(q))` of those queries.
     """
     # in pre-order a query sees no later key, so keys past the last query are never visible
-    return _fwd_pass(q, k, v, meta, sm_scale, window, output_dtype, 0, meta.query_start + q.shape[0], 0)
+    return _fwd_pass(q, k, v, meta, sm_scale, window, output_dtype, 0, meta.query_start + q.shape[0], 0, softcap)
 
 
 class _Backward:
@@ -1060,15 +1100,18 @@ class _Backward:
     then `dq` over the keys in one or more passes, then `dkv`.
     """
 
-    def __init__(self, do, q, o, lse, meta, sm_scale, window, h, zero_sum_correction=True):
+    def __init__(self, do, q, o, lse, meta, sm_scale, window, h, zero_sum_correction=True, softcap=None):
         self.do, self.q, self.lse, self.meta, self.sm_scale, self.window = do, q, lse, meta, sm_scale, window
         n, hq, d = q.shape
-        self.zero_sum = zero_sum_correction and q.dtype != torch.float32
+        # a softcap's derivative scales every score gradient, so a query's no longer sum to zero
+        self.zero_sum = zero_sum_correction and q.dtype != torch.float32 and not softcap
+        self.cap = _raw_cap(softcap, sm_scale)
         self.common = dict(
             G=hq // h,
             HEAD_DIM=d,
             BLOCK_D=_block_d(d),
             USE_WINDOW=window is not None,
+            USE_CAP=bool(softcap),
             ZERO_SUM=self.zero_sum,
             DOT_PRECISION=_dot_precision(q.dtype),
         )
@@ -1100,12 +1143,12 @@ class _Backward:
         use_desc, (k_desc, v_desc) = _descriptors(k, v)
         tiles = _query_tiles(meta)
         with device_context(q.device):
-            _launcher(_tree_attn_bwd_dq_kernel, "ZERO_SUM")[_grid(tiles, hq)](
+            _launcher(_tree_attn_bwd_dq_kernel, q, "ZERO_SUM")[_grid(tiles, hq)](
                 q, k, v, k_desc, v_desc, do, dq, lse, self.delta, self.lam, dq_acc, b_acc, rho, r_sum,
                 meta.cu_seqlens, meta.chains, meta.positions, *tiles, q.stride(0), q.stride(1), k.stride(0),
                 k.stride(1), v.stride(0), v.stride(1), do.stride(0), do.stride(1), dq.stride(0), dq.stride(1),
                 lse.stride(0), dq_acc.stride(0), dq_acc.stride(1), self.sm_scale, self.sm_scale * LOG2E,
-                self.window or 0, self.q_off, self.q_end, k_lo, k_hi, kv_off, self.n_bucket, ACC_IN=acc_in,
+                self.window or 0, self.cap, self.q_off, self.q_end, k_lo, k_hi, kv_off, self.n_bucket, ACC_IN=acc_in,
                 ACC_OUT=not last, USE_DESC=use_desc, **self.common,
             )  # fmt: skip
         if last:
@@ -1119,11 +1162,11 @@ class _Backward:
         dv = torch.empty(v.shape, dtype=dkv_dtype or v.dtype, device=v.device)
         use_desc, (q_desc, do_desc) = _descriptors(q, do)
         with device_context(q.device):
-            _launcher(_tree_attn_bwd_dkv_kernel, "ZERO_SUM")[_grid(meta.tiles, k.shape[1])](
+            _launcher(_tree_attn_bwd_dkv_kernel, q, "ZERO_SUM")[_grid(meta.tiles, k.shape[1])](
                 q, k, v, do, q_desc, do_desc, dk, dv, lse, self.delta, self.lam, meta.chains, meta.reach,
                 meta.positions, *meta.tiles, q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0),
                 v.stride(1), do.stride(0), do.stride(1), dk.stride(0), dk.stride(1), dv.stride(0), dv.stride(1),
-                lse.stride(0), self.sm_scale, self.sm_scale * LOG2E, self.window or 0, self.q_off, self.q_end,
+                lse.stride(0), self.sm_scale, self.sm_scale * LOG2E, self.window or 0, self.cap, self.q_off, self.q_end,
                 self.n_bucket, USE_DESC=use_desc, **self.common,
             )  # fmt: skip
         return dk, dv
@@ -1141,12 +1184,13 @@ def tree_attention_backward(
     window: Optional[int],
     zero_sum_correction: bool = True,
     dkv_dtype: Optional[torch.dtype] = None,
+    softcap: Optional[float] = None,
 ):
     """
     Gradients for the queries of [`tree_attention_forward`]: `dq` of those queries, and `dk`, `dv` of the whole row from
     those queries alone (in `dkv_dtype`, default `k.dtype`).
     """
-    bwd = _Backward(do, q, o, lse, meta, sm_scale, window, k.shape[1], zero_sum_correction)
+    bwd = _Backward(do, q, o, lse, meta, sm_scale, window, k.shape[1], zero_sum_correction, softcap)
     # dQ first: it computes the zero-sum lambda that dK/dV reads
     dq = bwd.dq_pass(k, v, 0, bwd.q_end, 0)
     return (dq, *bwd.dkv(k, v, dkv_dtype))
@@ -1200,25 +1244,25 @@ def _merge_parts(o1, lse1, o2, lse2, sm_scale, dtype):
     return o.to(dtype), lse / sm_scale
 
 
-def _cp_forward(q, k, v, meta, sm_scale, window, output_dtype):
+def _cp_forward(q, k, v, meta, sm_scale, window, output_dtype, softcap):
     group = meta.cp_group
     if not _CP_OVERLAP:
         k_row, v_row = (_all_gather_tokens(x, group) for x in (k, v))
-        return tree_attention_forward(q, k_row, v_row, meta, sm_scale, window, output_dtype)
+        return tree_attention_forward(q, k_row, v_row, meta, sm_scale, window, output_dtype, softcap)
     q_off, q_end = meta.query_start, meta.query_start + q.shape[0]
     k_row, v_row, wait = _gather_kv(k, v, group)
-    o_own, lse_own = _fwd_pass(q, k, v, meta, sm_scale, window, torch.float32, q_off, q_end, q_off)
+    o_own, lse_own = _fwd_pass(q, k, v, meta, sm_scale, window, torch.float32, q_off, q_end, q_off, softcap)
     wait()
     if q_off == 0:  # the first rank's queries see only its own keys
         return o_own.to(output_dtype or q.dtype), lse_own
-    o_early, lse_early = _fwd_pass(q, k_row, v_row, meta, sm_scale, window, torch.float32, 0, q_off, 0)
+    o_early, lse_early = _fwd_pass(q, k_row, v_row, meta, sm_scale, window, torch.float32, 0, q_off, 0, softcap)
     return _merge_parts(o_own, lse_own, o_early, lse_early, sm_scale, output_dtype or q.dtype)
 
 
-def _cp_backward(do, q, k, v, o, lse, meta, sm_scale, window):
+def _cp_backward(do, q, k, v, o, lse, meta, sm_scale, window, softcap):
     group = meta.cp_group
     q_off, q_end = meta.query_start, meta.query_start + q.shape[0]
-    bwd = _Backward(do, q, o, lse, meta, sm_scale, window, k.shape[1])
+    bwd = _Backward(do, q, o, lse, meta, sm_scale, window, k.shape[1], softcap=softcap)
     if _CP_OVERLAP:
         k_row, v_row, wait = _gather_kv(k, v, group)
         dq = bwd.dq_pass(k, v, q_off, q_end, q_off, last=q_off == 0)
@@ -1270,6 +1314,7 @@ class LigerTreeAttentionFunction(torch.autograd.Function):
         window: sliding window in tree positions (a key at depth `j` is visible from depth `i` when `i - j < window`).
         output_dtype: `q.dtype` (default) or `torch.float32`. An fp32 output is saved as is, so backward's
             `delta = rowsum(dO * O)` sees no rounding of `O`, at twice the memory for the saved output.
+        softcap: cap the scaled scores `s` at `softcap * tanh(s / softcap)` before the softmax, as Gemma 2 does.
 
     Returns:
         `(N, H_q, D)` attention output.
@@ -1277,7 +1322,7 @@ class LigerTreeAttentionFunction(torch.autograd.Function):
 
     @staticmethod
     @amp_custom_fwd
-    def forward(ctx, q, k, v, meta: TreeAttentionMetadata, sm_scale=None, window=None, output_dtype=None):
+    def forward(ctx, q, k, v, meta: TreeAttentionMetadata, sm_scale=None, window=None, output_dtype=None, softcap=None):
         if q.shape[1] % k.shape[1] != 0:
             raise ValueError(f"query heads ({q.shape[1]}) must be a multiple of key/value heads ({k.shape[1]})")
         if output_dtype not in (None, q.dtype, torch.float32):
@@ -1285,7 +1330,7 @@ class LigerTreeAttentionFunction(torch.autograd.Function):
         if sm_scale is None:
             sm_scale = 1.0 / math.sqrt(q.shape[-1])
         q, k, v = (_require_unit_inner_stride(x) for x in (q, k, v))
-        ctx.meta, ctx.sm_scale, ctx.window, ctx.kv_repeat = meta, sm_scale, window, 1
+        ctx.meta, ctx.sm_scale, ctx.window, ctx.softcap, ctx.kv_repeat = meta, sm_scale, window, softcap, 1
 
         if meta.sp_group is not None:
             world = torch.distributed.get_world_size(meta.sp_group)
@@ -1298,15 +1343,15 @@ class LigerTreeAttentionFunction(torch.autograd.Function):
                 ctx.kv_repeat = world // k.shape[1]
                 k, v = (x.repeat_interleave(ctx.kv_repeat, dim=1) for x in (k, v))
             q, k, v = (_tokens_to_heads(x, meta.sp_group) for x in (q, k, v))
-            o, lse = tree_attention_forward(q, k, v, meta, sm_scale, window, output_dtype)
+            o, lse = tree_attention_forward(q, k, v, meta, sm_scale, window, output_dtype, softcap)
             ctx.save_for_backward(q, k, v, o, lse)
             return _heads_to_tokens(o, meta.sp_group)
 
         if meta.cp_group is not None:
             # save the local shards only; backward gathers K/V again
-            o, lse = _cp_forward(q, k, v, meta, sm_scale, window, output_dtype)
+            o, lse = _cp_forward(q, k, v, meta, sm_scale, window, output_dtype, softcap)
         else:
-            o, lse = tree_attention_forward(q, k, v, meta, sm_scale, window, output_dtype)
+            o, lse = tree_attention_forward(q, k, v, meta, sm_scale, window, output_dtype, softcap)
         ctx.save_for_backward(q, k, v, o, lse)
         return o
 
@@ -1318,12 +1363,16 @@ class LigerTreeAttentionFunction(torch.autograd.Function):
         do = _require_unit_inner_stride(do)
         if meta.sp_group is not None:
             do = _tokens_to_heads(do, meta.sp_group)
-            dq, dk, dv = tree_attention_backward(do, q, k, v, o, lse, meta, ctx.sm_scale, ctx.window)
+            dq, dk, dv = tree_attention_backward(
+                do, q, k, v, o, lse, meta, ctx.sm_scale, ctx.window, softcap=ctx.softcap
+            )
             dq, dk, dv = (_heads_to_tokens(x, meta.sp_group) for x in (dq, dk, dv))
             if ctx.kv_repeat > 1:
                 dk, dv = (x.unflatten(1, (-1, ctx.kv_repeat)).sum(2) for x in (dk, dv))
         elif meta.cp_group is not None:
-            dq, dk, dv = _cp_backward(do, q, k, v, o, lse, meta, ctx.sm_scale, ctx.window)
+            dq, dk, dv = _cp_backward(do, q, k, v, o, lse, meta, ctx.sm_scale, ctx.window, ctx.softcap)
         else:
-            dq, dk, dv = tree_attention_backward(do, q, k, v, o, lse, meta, ctx.sm_scale, ctx.window)
-        return dq, dk, dv, None, None, None, None
+            dq, dk, dv = tree_attention_backward(
+                do, q, k, v, o, lse, meta, ctx.sm_scale, ctx.window, softcap=ctx.softcap
+            )
+        return dq, dk, dv, None, None, None, None, None
