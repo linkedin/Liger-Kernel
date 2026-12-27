@@ -357,6 +357,40 @@ def test_hf_drop_in_refuses_padded_batches():
         model(input_ids, attention_mask=attention_mask)
 
 
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"indices": torch.zeros(1, 16, 4, dtype=torch.long)}, "indexed"),  # Qwen4
+        ({"position_bias": torch.zeros(1, 4, 16, 16)}, "position bias"),  # Inkling 2
+        ({"is_causal": False, "cu_seq_lens_q": torch.tensor([0, 7, 16])}, "packed non-causal"),
+    ],
+    ids=["indices", "position_bias", "packed_non_causal"],
+)
+def test_hf_drop_in_refuses_what_it_would_ignore(kwargs, match):
+    from liger_kernel.transformers.tree_attention import liger_tree_attention_forward
+
+    x = torch.randn(1, 4, 16, 32, device=device)
+    with pytest.raises(NotImplementedError, match=match):
+        liger_tree_attention_forward(torch.nn.Identity(), x, x, x, None, **kwargs)
+
+
+@pytest.mark.parametrize("from_module", [True, False], ids=["module", "argument"])
+def test_hf_drop_in_non_causal_attends_to_every_token(from_module):
+    """Vision towers pass `is_causal=False`; Inkling 2's attention over layer outputs only sets it on the module."""
+    from liger_kernel.transformers.tree_attention import liger_tree_attention_forward
+
+    q, k, v = (torch.randn(2, 4, 16, 32, device=device) for _ in range(3))
+    module = torch.nn.Identity()
+    kwargs = {}
+    if from_module:
+        module.is_causal = False
+    else:
+        kwargs["is_causal"] = False
+    out, _ = liger_tree_attention_forward(module, q, k, v, None, scaling=0.1, **kwargs)
+    expected = ((q @ k.transpose(2, 3)) * 0.1).softmax(-1) @ v
+    torch.testing.assert_close(out, expected.transpose(1, 2), atol=1e-5, rtol=1e-4)
+
+
 @pytest.mark.parametrize("config", tree_attention_ops._autotune_space(), ids=lambda c: "T{}-S{}-w{}-s{}".format(*c))
 def test_every_autotune_config_matches_fp64(config, monkeypatch):
     """Whichever config the autotuner picks on a GPU computes the same attention and gradients."""

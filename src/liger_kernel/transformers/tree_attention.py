@@ -10,7 +10,8 @@ it in for every attention layer of the model. It runs, from what the forward is 
 - a padding-free packed batch (transformers' ``cu_seq_lens_q`` / ``cu_seq_lens_k``, as ``DataCollatorWithFlattening``
   produces them): causal attention within each sequence;
 - an unpadded batch: causal attention within each row;
-- a decoding step with a KV cache (one query token per row): plain attention over the cache, through SDPA.
+- a decoding step with a KV cache (one query token per row): plain attention over the cache, through SDPA;
+- non-causal attention (``is_causal=False``, e.g. a vision tower): through SDPA, unless it is packed, which is refused.
 
 Padded batches are refused: pack them instead, as above.
 
@@ -68,6 +69,9 @@ def liger_tree_attention_forward(
     sliding_window: Optional[int] = None,
     softcap: Optional[float] = None,
     s_aux: Optional[torch.Tensor] = None,
+    is_causal: Optional[bool] = None,
+    indices: Optional[torch.Tensor] = None,
+    position_bias: Optional[torch.Tensor] = None,
     **kwargs,
 ):
     """
@@ -80,6 +84,7 @@ def liger_tree_attention_forward(
             `tree_cu_seqlens_q` and `tree_segment_parents` (or `cu_seq_lens_q`), on the GPU and without a host sync.
         scaling: softmax scale, `1 / sqrt(D)` when `None`.
         sliding_window: window in positions, as transformers passes it to FlashAttention.
+        is_causal: `module.is_causal` when `None`, as in transformers.
 
     Returns:
         `(B, L, H, D)` attention output, and `None` attention weights.
@@ -88,9 +93,21 @@ def liger_tree_attention_forward(
         raise NotImplementedError("liger tree attention does not support attention logit softcapping")
     if s_aux is not None:
         raise NotImplementedError("liger tree attention does not support attention sinks")
+    if indices is not None:
+        raise NotImplementedError("liger tree attention does not support indexed (sparse) attention")
+    if position_bias is not None:
+        raise NotImplementedError("liger tree attention does not support a position bias")
     if attention_mask is not None and attention_mask.dim() == 2:
         # registered with a flash-attention style mask interface instead of ours, a 2D mask means padded rows
         raise NotImplementedError(_PADDED_BATCH_ERROR)
+    if is_causal is None:
+        is_causal = getattr(module, "is_causal", True)
+    if not is_causal:
+        if tree_attention_metadata is not None or any(
+            kwargs.get(name) is not None for name in ("tree_cu_seqlens_q", "cu_seq_lens_q")
+        ):
+            raise NotImplementedError("liger tree attention does not support packed non-causal attention")
+        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, is_causal=False)
     batch, _, q_len, _ = query.shape
     if q_len != key.shape[2]:
         if q_len == 1:  # a decoding step over a KV cache: the query sees every cached key
