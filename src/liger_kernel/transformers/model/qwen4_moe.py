@@ -11,6 +11,12 @@ from liger_kernel.transformers.model.output_classes import base_model_output_kwa
 from liger_kernel.transformers.model.qwen4 import _causal_lm_loss
 
 
+def _router_logits_kwargs(output_router_logits):
+    """Forward `output_router_logits` only when it was given. transformers looks the flag up in the kwargs before
+    the config, so an explicit None would turn off the router logits that `config.output_router_logits` asks for."""
+    return {} if output_router_logits is None else {"output_router_logits": output_router_logits}
+
+
 def _add_aux_loss(loss, router_logits, attention_mask, text_config):
     aux_loss = load_balancing_loss_func(
         router_logits, text_config.num_experts, text_config.num_experts_per_tok, attention_mask
@@ -48,7 +54,7 @@ def lce_forward(
         cache=cache,
         inputs_embeds=inputs_embeds,
         use_cache=use_cache,
-        output_router_logits=output_router_logits,
+        **_router_logits_kwargs(output_router_logits),
         **kwargs,
     )
     loss, logits, token_accuracy, predicted_tokens = _causal_lm_loss(
@@ -100,7 +106,7 @@ def lce_forward_for_multimodal(
         attention_mask=attention_mask,
         cache=cache,
         inputs_embeds=inputs_embeds,
-        output_router_logits=output_router_logits,
+        **_router_logits_kwargs(output_router_logits),
         **kwargs,
     )
     text_config = self.config.text_config
@@ -108,7 +114,7 @@ def lce_forward_for_multimodal(
         self, outputs.last_hidden_state, labels, logits_to_keep, skip_logits, text_config, kwargs
     )
     aux_loss = None
-    if output_router_logits:
+    if outputs.router_logits is not None:
         loss, aux_loss = _add_aux_loss(loss, outputs.router_logits, attention_mask, text_config)
     return LigerQwen4MoeCausalLMOutputWithPast(
         loss=loss,
