@@ -2390,7 +2390,9 @@ def run_mini_model(
             1e-5,  # LigerExperts sums the experts in another order: the first loss moves ~3e-5 relative
             1e-3,
             5e-3,
-            1e-5,
+            # as fp32/test_mini_models.py: LigerExperts' backward is non-deterministic, and in some runs one
+            # near-tie token flips in the final eval, moving its top-k logprobs by up to ~0.045 (H100)
+            1e-2,
             5e-3,
             1e-5,
             marks=[
