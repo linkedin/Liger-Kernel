@@ -116,6 +116,8 @@ from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dt
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduce import row_reduce
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduction_base import ReductionBase
 from liger_kernel.ops.backends._cutedsl._cute_lib.rmsnorm_fwd import layernorm_fwd as _cutedsl_layernorm_fwd
+from liger_kernel.ops.backends._cutedsl._smem import check_layer_norm_bwd_smem
+from liger_kernel.ops.backends._cutedsl._smem import enforce_norm_bwd_smem
 
 # Beyond this hidden dim the backward kernel enters its multi-cluster
 # (``cluster_n >= 2``) path AND switches ``reload_wdy`` to smem staging. On
@@ -673,6 +675,8 @@ def _layer_norm_cutedsl_backward(
     dw_partial = torch.empty((sm_count, N), dtype=torch.float32, device=x_flat.device)
     db_partial = torch.empty((sm_count, N), dtype=torch.float32, device=x_flat.device) if has_bias else None
 
+    enforce_norm_bwd_smem("layer_norm", x_flat, weight_f32)
+
     compiled = _get_bwd_kernel(
         x_dtype=x_flat.dtype,
         weight_dtype=weight_f32.dtype,
@@ -831,6 +835,8 @@ def layer_norm_cutedsl(
         elif limit == _FWD_NO_GRAD_MAX_TILE_CUTEDSL:
             # No-grad band call: forward only, no autograd graph, no bwd fault.
             return _layer_norm_cutedsl_forward(x, weight, bias, eps)[0]
+        else:
+            fallback_reason = check_layer_norm_bwd_smem(x, weight, bias)
     if fallback_reason is not None:
         from liger_kernel.ops.backends._triton.layer_norm import layer_norm_triton
 

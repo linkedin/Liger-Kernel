@@ -65,6 +65,8 @@ from liger_kernel.ops.backends._cutedsl._cute_lib.compile_utils import make_fake
 from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dtype_map
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduce import row_reduce
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduction_base import ReductionBase
+from liger_kernel.ops.backends._cutedsl._smem import check_kl_div_fwd_smem
+from liger_kernel.ops.backends._cutedsl._smem import enforce_kl_div_fwd_smem
 
 # log2(e) for the exp2-based exp (native HW instruction).
 _LOG2_E = math.log2(math.e)
@@ -421,6 +423,7 @@ def _kl_div_cutedsl_forward(
             f"cuTeDSL kl_div forward only supports V <= {fwd_limit} for "
             f"4-byte-pair inputs; got {V}. Use impl='nvidia-triton' for wider rows."
         )
+    enforce_kl_div_fwd_smem(y_pred, y_true)
 
     y_flat = y_pred.contiguous()
     t_flat = y_true.contiguous()
@@ -573,13 +576,17 @@ def kl_div_cutedsl(
     both_fp32 = y_pred.element_size() > 2 and y_true.element_size() > 2
     fwd_limit = _FWD_MAX_TILE_CUTEDSL_FP32 if both_fp32 else _FWD_MAX_TILE_CUTEDSL
     if y_pred.shape[-1] > fwd_limit:
+        smem_reason = f"vocab size {y_pred.shape[-1]} exceeds CuTe DSL fwd limit {fwd_limit} for 4-byte-pair inputs"
+    else:
+        smem_reason = check_kl_div_fwd_smem(y_pred, y_true)
+    if smem_reason is not None:
         from liger_kernel.ops.backends._triton.kl_div import kl_div_triton
 
         emit_fallback_warning(
             "kl_div",
             "nvidia-cutedsl",
             "nvidia-triton",
-            f"vocab size {y_pred.shape[-1]} exceeds CuTe DSL fwd limit {fwd_limit} for 4-byte-pair inputs",
+            smem_reason,
         )
         return kl_div_triton(
             y_pred,

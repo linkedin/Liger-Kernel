@@ -119,6 +119,9 @@ from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dt
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduce import row_reduce
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduction_base import ReductionBase
 from liger_kernel.ops.backends._cutedsl._cute_lib.rmsnorm_fwd import rmsnorm_fwd as _cutedsl_rmsnorm_fwd
+from liger_kernel.ops.backends._cutedsl._smem import check_rms_norm_bwd_smem
+from liger_kernel.ops.backends._cutedsl._smem import enforce_norm_bwd_smem
+from liger_kernel.ops.backends._cutedsl._smem import should_promote_gemma_fp32
 
 # Same ceiling as the LayerNorm sibling — beyond this the kernel triggers
 # the cluster-reduce path which uses ``cute.arch.ProxyKind`` (missing on
@@ -602,11 +605,7 @@ def _rms_norm_cutedsl_forward(
     # ``casting_mode="none"`` already runs exactly this no-promotion path.
     # Keep the host promotion ONLY for mixed-dtype gemma calls (e.g. bf16 x
     # with an fp32 weight), matching Triton's forced-fp32 gemma math.
-    _promote_gemma_fp32 = (
-        casting_mode == _CASTING_MODE_GEMMA
-        and x.dtype != torch.float32
-        and not (x.dtype in (torch.float16, torch.bfloat16) and (weight is None or weight.dtype == x.dtype))
-    )
+    _promote_gemma_fp32 = should_promote_gemma_fp32(casting_mode, x, weight)
 
     # Casting-mode handling: only mixed-dtype gemma calls pre-cast x to fp32
     # host-side. llama / none / uniform-dtype gemma pass straight through —
@@ -718,6 +717,8 @@ def _rms_norm_cutedsl_backward(
         # bridge defensively the same way dy is bridged above.
         if ds_flat.dtype != x_flat.dtype:
             ds_flat = ds_flat.to(x_flat.dtype)
+
+    enforce_norm_bwd_smem("rms_norm", x_flat, w_kernel)
 
     compiled = _get_bwd_kernel(
         x_dtype=x_flat.dtype,
@@ -873,6 +874,8 @@ def rms_norm_cutedsl(
         fallback_reason = f"hidden size {x.shape[-1]} is not divisible by vector width {vector_width}"
     elif x.shape[-1] > _BWD_MAX_TILE_CUTEDSL:
         fallback_reason = f"hidden size {x.shape[-1]} exceeds CuTe DSL limit {_BWD_MAX_TILE_CUTEDSL}"
+    else:
+        fallback_reason = check_rms_norm_bwd_smem(x, weight, casting_mode)
     if fallback_reason is not None:
         from liger_kernel.ops.backends._triton.rms_norm import rms_norm_triton
 
