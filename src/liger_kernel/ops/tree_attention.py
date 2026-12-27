@@ -979,6 +979,10 @@ def _dot_precision(dtype: torch.dtype) -> Optional[str]:
     return "ieee" if dtype == torch.float32 else None
 
 
+def _block_d(head_dim: int) -> int:
+    return max(triton.next_power_of_2(head_dim), 16)  # `tl.dot` needs at least 16 columns; the extra ones are masked
+
+
 def _tma_compatible(x: torch.Tensor) -> bool:
     """A descriptor needs a unit last stride and 16-byte aligned base and strides (as `mlp.py` checks)."""
     size = x.element_size()
@@ -1001,8 +1005,7 @@ def _descriptors(*tensors):
     if not use:
         return False, tensors
     return True, tuple(
-        TensorDescriptor(x, list(x.shape), list(x.stride()), [1, 1, triton.next_power_of_2(x.shape[-1])])
-        for x in tensors
+        TensorDescriptor(x, list(x.shape), list(x.stride()), [1, 1, _block_d(x.shape[-1])]) for x in tensors
     )
 
 
@@ -1028,7 +1031,7 @@ def _fwd_pass(q, k, v, meta, sm_scale, window, output_dtype, k_lo, k_hi, kv_off)
             q, k, v, k_desc, v_desc, o, lse, meta.cu_seqlens, meta.chains, meta.positions, *tiles,
             q.stride(0), q.stride(1), k.stride(0), k.stride(1), v.stride(0), v.stride(1), o.stride(0), o.stride(1),
             lse.stride(0), sm_scale * LOG2E, window or 0, meta.query_start, meta.query_start + n, k_lo, k_hi, kv_off,
-            triton.next_power_of_2(meta.positions.shape[0]), G=hq // h, HEAD_DIM=d, BLOCK_D=triton.next_power_of_2(d),
+            triton.next_power_of_2(meta.positions.shape[0]), G=hq // h, HEAD_DIM=d, BLOCK_D=_block_d(d),
             USE_WINDOW=window is not None, USE_DESC=use_desc, DOT_PRECISION=_dot_precision(q.dtype),
         )  # fmt: skip
     return o, lse
@@ -1064,7 +1067,7 @@ class _Backward:
         self.common = dict(
             G=hq // h,
             HEAD_DIM=d,
-            BLOCK_D=triton.next_power_of_2(d),
+            BLOCK_D=_block_d(d),
             USE_WINDOW=window is not None,
             ZERO_SUM=self.zero_sum,
             DOT_PRECISION=_dot_precision(q.dtype),

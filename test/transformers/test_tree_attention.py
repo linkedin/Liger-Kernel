@@ -259,8 +259,8 @@ def tiny_llama():
 
     config = LlamaConfig(
         vocab_size=128,
-        hidden_size=128,
-        intermediate_size=256,
+        hidden_size=32,  # heads of 8, narrower than the 16 columns `tl.dot` needs
+        intermediate_size=64,
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
