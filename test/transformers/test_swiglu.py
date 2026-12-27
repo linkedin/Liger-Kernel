@@ -741,6 +741,24 @@ def test_swiglu_blackwell_tiled_matches_original(monkeypatch, n_rows, n_cols, ga
     torch.testing.assert_close(db_tiled, db_ref, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "arch, expected",
+    [
+        ("blackwell", True),  # B200, sm_100
+        ("blackwell_ultra", True),  # B300, sm_103
+        ("blackwell_consumer", False),  # RTX 50xx, sm_120: tiled path is slower there
+        ("hopper", False),
+        ("ampere_ada", False),
+    ],
+)
+def test_swiglu_tiling_gate_by_arch(monkeypatch, arch, expected):
+    """Only data-center Blackwell takes the column-tiled path, and only for wide rows."""
+    monkeypatch.setattr(swiglu_ops, "infer_device_arch", lambda: arch)
+    assert swiglu_ops._should_tile(14336) is expected
+    # Narrow rows keep the one-row kernel on every arch.
+    assert swiglu_ops._should_tile(8192) is False
+
+
 # ---------------------------------------------------------------------------
 # Harmonized plain SiLU-Mul tests (parallel across triton/cutedsl/cutile).
 # These exercise the Triton LigerSiLUMulFunction directly against the fp32
