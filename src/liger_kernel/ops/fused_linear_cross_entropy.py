@@ -158,7 +158,7 @@ def fused_linear_cross_entropy_forward(
 
     skip_loss_thresh = None
     if skip_grad_norm_eps > 0.0 and input_requires_grad:
-        tau = -math.log(1.0 - 0.5 * skip_grad_norm_eps)
+        tau = -math.log1p(-0.5 * skip_grad_norm_eps)
         skip_loss_thresh = (tau / total_n_non_ignore) if (reduction == "mean" and total_n_non_ignore > 0) else tau
 
     use_mm_out = _can_use_mm_out(_input, weight)
@@ -338,11 +338,12 @@ def fused_linear_cross_entropy_forward(
         grad_logits_proj = grad_logits_chunk
         input_proj = _input_chunk
         if skip_loss_thresh is not None and input_requires_grad:
-            active_mask = (target_chunk != ignore_index) & (loss_1d_slice >= skip_loss_thresh)
+            # Only skip proven-small losses; NaNs must propagate, not disappear.
+            active_mask = (target_chunk != ignore_index) & ~(loss_1d_slice < skip_loss_thresh)
             active_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
             n_active = int(active_idx.numel())
             if n_active == 0:
-                del grad_logits_chunk, _input_chunk, target_chunk
+                del grad_logits_proj, input_proj, grad_logits_chunk, _input_chunk, target_chunk
                 continue
             if n_active < (end_idx - start_idx):
                 grad_logits_proj = grad_logits_chunk.index_select(0, active_idx)
@@ -410,7 +411,7 @@ def fused_linear_cross_entropy_forward(
 
         # In particular, no transposed/scaled gradient or CE argument tuple may
         # keep the previous chunk alive when the fallback allocates new logits.
-        del grad_logits_chunk, _input_chunk, target_chunk
+        del grad_logits_proj, input_proj, grad_logits_chunk, _input_chunk, target_chunk
 
     # Release even the persistent buffer before allocating a dtype-converted dW.
     del logits_storage
@@ -540,6 +541,14 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
             Default: False.
         return_token_accuracy (bool): When `return_token_accuracy` is `True`, computes and returns per-token accuracy without materializing logits. Default: `False`
         return_predicted_tokens (bool): When `return_predicted_tokens` is `True`, returns per-token predicted class indices (argmax) without materializing logits. Default: `False`
+        skip_grad_norm_eps (float): opt-in approximation to backward only. Drops rows whose
+            unweighted per-token CE implies ||p - one_hot(target)||_1 < eps, before
+            reduction/upstream-gradient scaling. This is not a bound on parameter-gradient
+            error. Softcapping contracts the raw-logit gradient, so the same criterion is
+            conservative there. Floating-point losses make this a numerical criterion,
+            not a rigorous real-arithmetic certificate. Forward losses are unchanged.
+            Requires standard CE (no class weights, smoothing, z-loss, or token scaling).
+            Default: 0.0 (disabled).
         chunk_mem_const (int): transient-logits budget multiplier. Defaults to
             `1`; larger values trade memory for fewer chunk reductions.
         """
@@ -572,7 +581,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
                 return_predicted_tokens=return_predicted_tokens,
                 ce_impl=ce_impl,
                 ce_mode=ce_mode,
-                compute_gradients=False if ctx.defer_grads else None,
+                compute_gradients=False if ctx.defer_grads else needs_grad,
                 chunk_mem_const=chunk_mem_const,
                 skip_grad_norm_eps=skip_grad_norm_eps,
             )

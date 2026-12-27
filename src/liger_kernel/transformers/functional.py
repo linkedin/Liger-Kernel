@@ -123,6 +123,8 @@ def liger_fused_linear_cross_entropy(
     )
     if getattr(LigerFusedLinearCrossEntropyFunction, "supports_inner_impl_dispatch", False):
         apply_args += (None, None, chunk_mem_const, skip_grad_norm_eps)
+    elif skip_grad_norm_eps != 0.0:
+        raise NotImplementedError("skip_grad_norm_eps is not supported by the selected FLCE backend")
     loss, z_loss, token_accuracy, predicted_tokens = LigerFusedLinearCrossEntropyFunction.apply(*apply_args)
 
     if not return_z_loss and not return_token_accuracy and not return_predicted_tokens:
