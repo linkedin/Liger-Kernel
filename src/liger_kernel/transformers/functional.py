@@ -102,6 +102,7 @@ def liger_fused_linear_cross_entropy(
     return_token_accuracy: bool = False,
     return_predicted_tokens: bool = False,
     chunk_mem_const: int = 1,
+    skip_grad_norm_eps: float = 0.0,
 ):
     apply_args = (
         input,
@@ -121,7 +122,7 @@ def liger_fused_linear_cross_entropy(
         return_predicted_tokens,
     )
     if getattr(LigerFusedLinearCrossEntropyFunction, "supports_inner_impl_dispatch", False):
-        apply_args += (None, None, chunk_mem_const)
+        apply_args += (None, None, chunk_mem_const, skip_grad_norm_eps)
     loss, z_loss, token_accuracy, predicted_tokens = LigerFusedLinearCrossEntropyFunction.apply(*apply_args)
 
     if not return_z_loss and not return_token_accuracy and not return_predicted_tokens:
