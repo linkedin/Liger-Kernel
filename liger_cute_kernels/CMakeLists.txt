@@ -189,7 +189,7 @@ if(LIGER_CUTE_CORE_IMPORTED_DIR)
     set_target_properties(liger_cute_kernels PROPERTIES
         IMPORTED_LOCATION "${_imported_core}"
         # Allow dependents to resolve the core's NVSHMEM/CUDA deps.
-        INTERFACE_LINK_LIBRARIES "NVSHMEM::nvshmem_host;CUDA::cudart;CUDA::cuda_driver"
+        INTERFACE_LINK_LIBRARIES "NVSHMEM::nvshmem_host;CUDA::cuda_driver"
     )
     target_include_directories(liger_cute_kernels INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/core/include")

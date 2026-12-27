@@ -14,7 +14,11 @@
 #endif
 
 extern "C" {
+#if NVSHMEM_VENDOR_MAJOR_VERSION > 3 || \
+	(NVSHMEM_VENDOR_MAJOR_VERSION == 3 && NVSHMEM_VENDOR_MINOR_VERSION >= 6)
+// Older NVSHMEM headers define this state for non-RDC compilation themselves.
 __device__ __constant__ nvshmemi_device_host_state_t nvshmemi_device_state_d;
+#endif
 __device__ __constant__ nvshmemi_ibgda_device_state_t
 	nvshmemi_ibgda_device_state_d;
 __device__ __constant__ nvshmemi_version_t nvshmemi_device_lib_version_d = {

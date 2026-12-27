@@ -15,7 +15,7 @@ Each N160 accumulator is staged as two N80 slices through two padded FP16 SMEM
 buffers, producing four online-softmax folds per logical N320 tile. Vocabulary
 tiles are split over cluster pairs; each CTA writes compact FP32
 ``(max, sum, target[, weighted])`` statistics to HBM and a small finalizer
-reduces the splits into per-token NLL/LSE and optional BF16 entropy. Entropy
+reduces the splits into per-token NLL/LSE and optional FP32 entropy. Entropy
 uses the same online max rescaling as the softmax sum and is compiled out when
 not requested.
 """
@@ -866,13 +866,13 @@ class _ScaledCEForwardFragmentFinalizeSM90:
             if target[row] == ignore_index:
                 token_loss[row] = Float32(0.0)
                 if cutlass.const_expr(self.return_entropy):
-                    entropy[row] = BFloat16(0.0)
+                    entropy[row] = Float32(0.0)
                 for k in cutlass.range_constexpr(self.num_selected):
                     selected_log_probs[row, k] = Float32(0.0)
             else:
                 token_loss[row] = row_lse - row_target
                 if cutlass.const_expr(self.return_entropy):
-                    entropy[row] = BFloat16(row_lse - row_weighted / row_sum)
+                    entropy[row] = row_lse - row_weighted / row_sum
                 for k in cutlass.range_constexpr(self.num_selected):
                     selected_log_probs[row, k] = selected_log_probs[row, k] - row_lse
 
@@ -971,7 +971,7 @@ def scaled_ce_forward_fragment(
     entropy = torch.empty(
         tokens if return_entropy else 1,
         device=_input.device,
-        dtype=torch.bfloat16,
+        dtype=torch.float32,
     )
 
     x_cute = to_cute_tensor(x_padded.unsqueeze(-1), leading_dim=1, assumed_align=16)
@@ -987,7 +987,7 @@ def scaled_ce_forward_fragment(
     )
     lse_cute = to_cute_tensor(lse, assumed_align=4)
     token_loss_cute = to_cute_tensor(token_loss, assumed_align=4)
-    entropy_cute = to_cute_tensor(entropy, assumed_align=2)
+    entropy_cute = to_cute_tensor(entropy, assumed_align=4)
     selected_ids_cute = to_cute_tensor(selected_token_ids if num_selected else target, assumed_align=8)
     selected_cute = to_cute_tensor(
         selected if num_selected else token_loss.view(tokens, 1), leading_dim=1, assumed_align=4

@@ -36,6 +36,7 @@ def clear_arch_cache():
         ((10, 0), "blackwell"),
         ((10, 3), "blackwell_ultra"),
         ((12, 0), "blackwell_consumer"),
+        ((12, 1), "blackwell_consumer"),  # DGX Spark GB10
         ((8, 7), "sm_87"),  # known major, unknown minor -> fallback keeps the minor
         ((11, 0), "sm_110"),  # unknown cc -> sm_<major><minor> fallback
     ],
