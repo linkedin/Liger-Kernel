@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from liger_kernel.ops.utils import _is_compiling
 from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import element_mul_kernel
 from liger_kernel.ops.utils import is_hip
@@ -432,8 +433,27 @@ def cross_entropy_forward(
     # infer_device_arch() reports Blackwell parts as "blackwell" (sm_100),
     # "blackwell_ultra" (sm_103), or "blackwell_consumer" (sm_120), so gate on the
     # "blackwell" prefix to cover the whole generation (sm_100+).
+    ce_options = {}
     if is_hip():
         ce_num_warps = 16
+        # On MI300X/MI350X the plain 16K gradient kernel can fit eight waves per SIMD.
+        # The same register budget can spill for scalar loads, larger blocks or extra outputs.
+        if (
+            BLOCK_SIZE == 16384
+            and _input.requires_grad
+            and _input.dtype in (torch.float16, torch.bfloat16)
+            and weight is None
+            and softcap is None
+            and not return_token_accuracy
+            and not return_predicted_tokens
+            and V % 16 == 0
+            and _input.stride(-2) % 16 == 0
+            and not _is_compiling()
+            and _input.data_ptr() % 16 == 0
+            and _input.untyped_storage().nbytes() < 2**31
+            and infer_device_arch(_input.device.index) in ("cdna3", "gfx950")
+        ):
+            ce_options["waves_per_eu"] = 8
     else:
         is_blackwell = infer_device_arch().startswith("blackwell")
         ce_num_warps = 8 if (_input.element_size() == 2 and is_blackwell) else 32
@@ -473,6 +493,7 @@ def cross_entropy_forward(
         HAS_SOFTCAPPING=True if softcap is not None else False,
         HAS_GRADIENTS=_input.requires_grad,
         num_warps=ce_num_warps,
+        **ce_options,
     )
 
     if reduction == "none":
