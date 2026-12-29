@@ -63,7 +63,7 @@ class LigerVocabParallelCrossEntropy(nn.Module):
 
     def __init__(
         self,
-        ignore_index: int = -100,
+        ignore_index: int | None = -100,
         label_smoothing: float = 0.0,
         reduction: str = "none",
         label_smoothing_formula: str = "pytorch",
