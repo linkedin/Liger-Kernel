@@ -286,3 +286,60 @@ def test_torch_compile_dynamic_batch_matches_eager(dtype):
             actual = compiled(x, residual)
         for got, want in zip(actual, expected):
             torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "M, N",
+    [
+        (8, 20003),
+        (16, 32768),
+        (8, 65536),
+        (8, 70000),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-4, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            2e-1,
+            2e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "reference, offset, casting_mode",
+    [
+        (LlamaAddRMSNorm, 0.0, "llama"),
+        (GemmaAddRMSNorm, 1.0, "gemma"),
+    ],
+)
+@pytest.mark.parametrize("in_place", [False, True])
+def test_wide_row_tiled_correctness(M, N, dtype, atol, rtol, reference, offset, casting_mode, in_place):
+    x1 = torch.randn((M, N), dtype=dtype, device=device, requires_grad=True)
+    r1 = torch.randn((M, N), dtype=dtype, device=device, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    r2 = r1.detach().clone().requires_grad_(True)
+
+    ref_norm = reference(hidden_size=N).to(device).to(dtype)
+    liger_norm = (
+        LigerFusedAddRMSNorm(hidden_size=N, offset=offset, casting_mode=casting_mode, in_place=in_place)
+        .to(device)
+        .to(dtype)
+    )
+
+    ref_y, ref_s = ref_norm(x2, r2)
+    liger_y, liger_s = liger_norm(x1, r1)
+    assert_verbose_allclose(liger_y, ref_y, atol=atol, rtol=rtol)
+    assert_verbose_allclose(liger_s, ref_s, atol=atol, rtol=rtol)
+
+    dy = torch.randn_like(liger_y)
+    ds = torch.randn_like(liger_s)
+    torch.autograd.backward((ref_y, ref_s), (dy.clone(), ds.clone()))
+    torch.autograd.backward((liger_y, liger_s), (dy.clone(), ds.clone()))
+
+    assert_verbose_allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(r1.grad, r2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(liger_norm.weight.grad, ref_norm.weight.grad, atol=atol, rtol=rtol)

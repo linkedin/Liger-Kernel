@@ -27,6 +27,10 @@ else:
 _CASTING_MODE_NONE: tl.constexpr = tl.constexpr(-1)
 _CASTING_MODE_LLAMA: tl.constexpr = tl.constexpr(0)
 _CASTING_MODE_GEMMA: tl.constexpr = tl.constexpr(1)
+_TILED_FWD_THRESHOLD = 32768
+_TILED_BWD_THRESHOLD = 16384
+_TILED_BLOCK_SIZE = 8192
+_TILED_NUM_WARPS = 16
 
 
 @triton.jit
@@ -221,6 +225,185 @@ def _fused_add_rms_norm_backward_kernel(
         tl.store(dW_ptr + row_block_id * dW_row_stride + col_offsets, dW_row, mask=mask)
 
 
+
+@triton.jit
+def _fused_add_rms_norm_forward_tiled_kernel(
+    Y_ptr,
+    Y_row_stride,
+    S_ptr,
+    S_row_stride,
+    X_ptr,
+    X_row_stride,
+    R_ptr,
+    R_row_stride,
+    W_ptr,
+    W_row_stride,
+    RSTD_ptr,
+    RSTD_row_stride,
+    n_cols,
+    eps,
+    offset,
+    casting_mode: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    Y_ptr += row_idx * Y_row_stride
+    S_ptr += row_idx * S_row_stride
+    X_ptr += row_idx * X_row_stride
+    R_ptr += row_idx * R_row_stride
+    RSTD_ptr += row_idx * RSTD_row_stride
+
+    offs = tl.arange(0, BLOCK_SIZE)
+    s_dtype = X_ptr.dtype.element_ty
+    acc_dtype = s_dtype if casting_mode == _CASTING_MODE_NONE else tl.float32
+
+    sum_sq = tl.zeros((), dtype=acc_dtype)
+    for col_off in range(0, n_cols, BLOCK_SIZE):
+        cols = col_off + offs
+        mask = cols < n_cols
+        x_tile = tl.load(X_ptr + cols, mask=mask, other=0.0)
+        r_tile = tl.load(R_ptr + cols, mask=mask, other=0.0)
+        s_tile = x_tile + r_tile
+        tl.store(S_ptr + cols, s_tile, mask=mask)
+        if casting_mode != _CASTING_MODE_NONE:
+            s_tile = s_tile.to(tl.float32)
+        sum_sq += tl.sum(s_tile * s_tile, axis=0)
+
+    if casting_mode == _CASTING_MODE_NONE:
+        eps_c = tl.cast(eps, s_dtype)
+        offset_c = tl.cast(offset, s_dtype)
+    else:
+        eps_c = tl.cast(eps, tl.float32)
+        offset_c = tl.cast(offset, tl.float32)
+
+    mean_square = sum_sq / n_cols
+    rstd = rsqrt(mean_square + eps_c)
+    tl.store(RSTD_ptr, rstd)
+
+    for col_off in range(0, n_cols, BLOCK_SIZE):
+        cols = col_off + offs
+        mask = cols < n_cols
+        s_tile = tl.load(S_ptr + cols, mask=mask, other=0.0)
+        w_tile = tl.load(W_ptr + cols, mask=mask, other=0.0)
+        if casting_mode == _CASTING_MODE_LLAMA:
+            s_norm = (s_tile.to(tl.float32) * rstd).to(s_dtype)
+            y_tile = s_norm * (offset_c + w_tile)
+        elif casting_mode == _CASTING_MODE_GEMMA:
+            y_tile = (s_tile.to(tl.float32) * rstd * (offset_c + w_tile.to(tl.float32))).to(s_dtype)
+        else:
+            y_tile = (s_tile * rstd) * (offset_c + w_tile)
+        tl.store(Y_ptr + cols, y_tile, mask=mask)
+
+
+@triton.jit
+def _fused_add_rms_norm_backward_dx_tiled_kernel(
+    dY_ptr,
+    dY_row_stride,
+    dS_out_ptr,
+    dS_out_row_stride,
+    dX_ptr,
+    dX_row_stride,
+    S_ptr,
+    S_row_stride,
+    X_dtype: tl.constexpr,
+    W_ptr,
+    RSTD_ptr,
+    RSTD_row_stride,
+    n_cols,
+    offset,
+    casting_mode: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    has_dS_out: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    dy_base = dY_ptr + row_idx * dY_row_stride
+    dx_base = dX_ptr + row_idx * dX_row_stride
+    s_base = S_ptr + row_idx * S_row_stride
+    rstd_row = tl.load(RSTD_ptr + row_idx * RSTD_row_stride).to(tl.float32)
+    offset_f = tl.cast(offset, tl.float32)
+    offs = tl.arange(0, BLOCK_SIZE)
+
+    dot = tl.zeros((), dtype=tl.float32)
+    for col_off in range(0, n_cols, BLOCK_SIZE):
+        cols = col_off + offs
+        mask = cols < n_cols
+        dy_tile = tl.load(dy_base + cols, mask=mask, other=0.0)
+        s_tile = tl.load(s_base + cols, mask=mask, other=0.0).to(tl.float32)
+        w_tile = tl.load(W_ptr + cols, mask=mask, other=0.0) + offset_f
+        if casting_mode == _CASTING_MODE_LLAMA:
+            m = (dy_tile * w_tile).to(tl.float32)
+        elif casting_mode == _CASTING_MODE_GEMMA:
+            m = dy_tile.to(tl.float32) * w_tile
+        else:
+            m = (dy_tile * w_tile).to(tl.float32)
+        dot += tl.sum(m * s_tile, axis=0)
+
+    c = -(1.0 / n_cols) * rstd_row * rstd_row * rstd_row * dot
+    if has_dS_out:
+        ds_base = dS_out_ptr + row_idx * dS_out_row_stride
+
+    for col_off in range(0, n_cols, BLOCK_SIZE):
+        cols = col_off + offs
+        mask = cols < n_cols
+        dy_tile = tl.load(dy_base + cols, mask=mask, other=0.0)
+        s_tile = tl.load(s_base + cols, mask=mask, other=0.0).to(tl.float32)
+        w_tile = tl.load(W_ptr + cols, mask=mask, other=0.0) + offset_f
+        if casting_mode == _CASTING_MODE_LLAMA:
+            m = (dy_tile * w_tile).to(tl.float32)
+        elif casting_mode == _CASTING_MODE_GEMMA:
+            m = dy_tile.to(tl.float32) * w_tile
+        else:
+            m = (dy_tile * w_tile).to(tl.float32)
+        dx_tile = rstd_row * m + c * s_tile
+        if has_dS_out:
+            ds_tile = tl.load(ds_base + cols, mask=mask, other=0.0)
+            dx_tile += ds_tile
+        tl.store(dx_base + cols, dx_tile.to(X_dtype), mask=mask)
+
+
+@triton.jit
+def _fused_add_rms_norm_backward_dw_tiled_kernel(
+    dY_ptr,
+    dY_row_stride,
+    S_ptr,
+    S_row_stride,
+    X_dtype: tl.constexpr,
+    RSTD_ptr,
+    RSTD_row_stride,
+    dW_ptr,
+    dW_row_stride,
+    n_rows,
+    n_cols,
+    rows_per_split,
+    casting_mode: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    col_pid = tl.program_id(0).to(tl.int64)
+    split_pid = tl.program_id(1).to(tl.int64)
+
+    cols = col_pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    col_mask = cols < n_cols
+
+    row_start = split_pid * rows_per_split
+    row_end = tl.minimum(row_start + rows_per_split, n_rows)
+
+    dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    row_offs = tl.arange(0, BLOCK_M)
+    for row_base in range(row_start, row_end, BLOCK_M):
+        rows = row_base + row_offs
+        row_mask = rows < row_end
+        mask = row_mask[:, None] & col_mask[None, :]
+        dy_tile = tl.load(dY_ptr + rows[:, None] * dY_row_stride + cols[None, :], mask=mask, other=0.0)
+        s_tile = tl.load(S_ptr + rows[:, None] * S_row_stride + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.load(RSTD_ptr + rows * RSTD_row_stride, mask=row_mask, other=0.0).to(tl.float32)
+        if casting_mode == _CASTING_MODE_LLAMA:
+            dw_acc += tl.sum((dy_tile * (s_tile * rstd[:, None]).to(X_dtype)).to(tl.float32), axis=0)
+        else:
+            dw_acc += tl.sum(dy_tile.to(tl.float32) * (s_tile * rstd[:, None]), axis=0)
+
+    tl.store(dW_ptr + split_pid * dW_row_stride + cols, dw_acc.to(dW_ptr.dtype.element_ty), mask=col_mask)
+
 _str_to_casting_mode = {
     "llama": _CASTING_MODE_LLAMA.value,
     "gemma": _CASTING_MODE_GEMMA.value,
@@ -240,7 +423,12 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
     X = X.view(-1, dim)
     R = R.view(-1, dim)
     n_rows, n_cols = X.shape
-    BLOCK_SIZE, num_warps = calculate_settings(n_cols)
+    use_tiled_fwd = n_cols > _TILED_FWD_THRESHOLD
+    if use_tiled_fwd:
+        BLOCK_SIZE = _TILED_BLOCK_SIZE
+        num_warps = _TILED_NUM_WARPS
+    else:
+        BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
     num_stages = 2
 
@@ -259,29 +447,54 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
     if X.device.type == "xpu":
         set_large_grf_mode(kernel_args)
 
-    # TODO: add _block_fused_add_rms_norm_forward_kernel
-    _fused_add_rms_norm_forward_kernel[(n_rows,)](
-        Y,
-        Y.stride(0),
-        S,
-        S.stride(0),
-        X,
-        X.stride(0),
-        R,
-        R.stride(0),
-        W,
-        W.stride(0),
-        RSTD,
-        RSTD.stride(0),
-        n_cols,
-        eps,
-        offset,
-        casting_mode,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-        num_stages=num_stages,
-        **kernel_args,  # XPU-specific optimization
-    )
+    if n_rows > 0:
+        if use_tiled_fwd:
+            _fused_add_rms_norm_forward_tiled_kernel[(n_rows,)](
+                Y,
+                Y.stride(0),
+                S,
+                S.stride(0),
+                X,
+                X.stride(0),
+                R,
+                R.stride(0),
+                W,
+                W.stride(0),
+                RSTD,
+                RSTD.stride(0),
+                n_cols,
+                eps,
+                offset,
+                casting_mode,
+                BLOCK_SIZE=BLOCK_SIZE,
+                num_warps=num_warps,
+                num_stages=num_stages,
+                **kernel_args,
+            )
+        else:
+            # TODO: add _block_fused_add_rms_norm_forward_kernel
+            _fused_add_rms_norm_forward_kernel[(n_rows,)](
+                Y,
+                Y.stride(0),
+                S,
+                S.stride(0),
+                X,
+                X.stride(0),
+                R,
+                R.stride(0),
+                W,
+                W.stride(0),
+                RSTD,
+                RSTD.stride(0),
+                n_cols,
+                eps,
+                offset,
+                casting_mode,
+                BLOCK_SIZE=BLOCK_SIZE,
+                num_warps=num_warps,
+                num_stages=num_stages,
+                **kernel_args,  # XPU-specific optimization
+            )
 
     return Y.view(*shape), S.view(*shape), RSTD, BLOCK_SIZE, num_warps, num_stages, casting_mode
 
@@ -292,11 +505,106 @@ def fused_add_rms_norm_backward(
     shape = dY.shape
     dim = shape[-1]
     dY = dY.view(-1, dim)
-    dS_out = dS_out.view(-1, dim)
+    has_dS_out = dS_out is not None
+    if has_dS_out:
+        dS_out = dS_out.view(-1, dim)
     S = S.view(-1, dim)
     n_rows, n_cols = dY.shape
 
     compute_dw = True if needs_dw is None else needs_dw
+
+    if in_place is True:
+        dX = dY
+    else:
+        dX = torch.empty_like(dY)
+
+    # XPU-specific optimization
+    kernel_args = {}
+    if S.device.type == "xpu":
+        set_large_grf_mode(kernel_args)
+
+    if n_cols > _TILED_BWD_THRESHOLD:
+        if n_rows == 0:
+            dW = torch.zeros_like(W) if compute_dw else None
+            return dX.view(*shape), dX.view(*shape), dW
+
+        # Run dW reduction before dX so in_place=True (dX aliasing dY) stays safe.
+        if compute_dw:
+            num_splits = 1 if n_rows <= 512 else min(8, triton.cdiv(n_rows, 512))
+            rows_per_split = triton.cdiv(n_rows, num_splits)
+            dw_block_m = 32
+            dw_block_n = 128
+            dw_grid = (triton.cdiv(n_cols, dw_block_n), num_splits)
+            if num_splits == 1:
+                dW = torch.empty_like(W)
+                _fused_add_rms_norm_backward_dw_tiled_kernel[dw_grid](
+                    dY,
+                    dY.stride(0),
+                    S,
+                    S.stride(0),
+                    torch_to_triton_dtype[S.dtype],
+                    RSTD,
+                    RSTD.stride(0),
+                    dW,
+                    0,
+                    n_rows,
+                    n_cols,
+                    rows_per_split,
+                    casting_mode,
+                    BLOCK_M=dw_block_m,
+                    BLOCK_N=dw_block_n,
+                    num_warps=4,
+                    **kernel_args,
+                )
+            else:
+                _dW = torch.empty((num_splits, n_cols), dtype=torch.float32, device=W.device)
+                _fused_add_rms_norm_backward_dw_tiled_kernel[dw_grid](
+                    dY,
+                    dY.stride(0),
+                    S,
+                    S.stride(0),
+                    torch_to_triton_dtype[S.dtype],
+                    RSTD,
+                    RSTD.stride(0),
+                    _dW,
+                    _dW.stride(0),
+                    n_rows,
+                    n_cols,
+                    rows_per_split,
+                    casting_mode,
+                    BLOCK_M=dw_block_m,
+                    BLOCK_N=dw_block_n,
+                    num_warps=4,
+                    **kernel_args,
+                )
+                dW = _dW.sum(dim=0).to(W.dtype)
+        else:
+            dW = None
+
+        _fused_add_rms_norm_backward_dx_tiled_kernel[(n_rows,)](
+            dY,
+            dY.stride(0),
+            dS_out if has_dS_out else dY,
+            dS_out.stride(0) if has_dS_out else 0,
+            dX,
+            dX.stride(0),
+            S,
+            S.stride(0),
+            torch_to_triton_dtype[S.dtype],
+            W,
+            RSTD,
+            RSTD.stride(0),
+            n_cols,
+            offset,
+            casting_mode,
+            BLOCK_SIZE=_TILED_BLOCK_SIZE,
+            has_dS_out=has_dS_out,
+            num_warps=_TILED_NUM_WARPS,
+            num_stages=num_stages,
+            **kernel_args,
+        )
+        dX = dX.view(*shape)
+        return dX, dX, dW
 
     sm_count = 1
     if S.device.type == "cuda":
@@ -313,16 +621,6 @@ def fused_add_rms_norm_backward(
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     rows_per_program = math.ceil(n_rows / sm_count)
     grid = (sm_count,)
-
-    if in_place is True:
-        dX = dY
-    else:
-        dX = torch.empty_like(dY)
-
-    # XPU-specific optimization
-    kernel_args = {}
-    if S.device.type == "xpu":
-        set_large_grf_mode(kernel_args)
 
     # TODO: add _block_fused_add_rms_norm_backward_kernel
     _fused_add_rms_norm_backward_kernel[grid](
@@ -349,7 +647,7 @@ def fused_add_rms_norm_backward(
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
         num_stages=num_stages,
-        has_dS_out=dS_out is not None,
+        has_dS_out=has_dS_out,
         COMPUTE_DW=compute_dw,
         **kernel_args,  # XPU-specific optimization
     )
