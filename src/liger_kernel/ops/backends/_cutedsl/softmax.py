@@ -90,6 +90,8 @@ from liger_kernel.ops.backends._cutedsl._cute_lib.compile_utils import make_fake
 from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dtype_map
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduce import row_reduce
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduction_base import ReductionBase
+from liger_kernel.ops.backends._cutedsl._smem import check_softmax_bwd_smem
+from liger_kernel.ops.backends._cutedsl._smem import enforce_softmax_bwd_smem
 
 # Same ceiling reasoning as the RMSNorm-bwd sibling: beyond this width the
 # kernel relies on the cluster-reduce path. Surface a RuntimeError so the test
@@ -481,6 +483,8 @@ def _softmax_cutedsl_backward(dy: Tensor, y: Tensor) -> Tensor:
         dy_flat = dy_flat.to(y_flat.dtype)
     dx = torch.empty_like(dy_flat)
 
+    enforce_softmax_bwd_smem(y_flat)
+
     compiled = _get_bwd_kernel(dy_flat.dtype, y_flat.dtype, dx.dtype, N)
     compiled(dy_flat, y_flat, dx)
     return dx.view(shape)
@@ -549,6 +553,8 @@ def softmax_cutedsl(
         fallback_reason = f"hidden size {x.shape[-1]} is not divisible by vector width {vector_width}"
     elif x.shape[-1] > _MAX_TILE_CUTEDSL:
         fallback_reason = f"hidden size {x.shape[-1]} exceeds CuTe DSL limit {_MAX_TILE_CUTEDSL}"
+    else:
+        fallback_reason = check_softmax_bwd_smem(x)
     if fallback_reason is not None:
         from liger_kernel.ops.backends._triton.softmax import softmax_triton
 

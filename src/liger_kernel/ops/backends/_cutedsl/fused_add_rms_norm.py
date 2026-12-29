@@ -71,6 +71,8 @@ from liger_kernel.ops._nvidia_shared import CASTING_MODE_GEMMA as _CASTING_MODE_
 from liger_kernel.ops._nvidia_shared import STR_TO_CASTING_MODE as _str_to_casting_mode
 from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_dtensor
 from liger_kernel.ops.backends._cutedsl._cute_lib.rmsnorm_fwd import rmsnorm_fwd as _cutedsl_rmsnorm_fwd
+from liger_kernel.ops.backends._cutedsl._smem import check_fused_add_rms_norm_bwd_smem
+from liger_kernel.ops.backends._cutedsl._smem import should_promote_gemma_fp32
 from liger_kernel.ops.backends._cutedsl.rms_norm import _BWD_MAX_TILE_CUTEDSL
 from liger_kernel.ops.backends._cutedsl.rms_norm import _rms_norm_cutedsl_backward
 
@@ -100,12 +102,7 @@ def _farn_fwd_stages_fp32_pair(X: Tensor, R: Tensor, W: Tensor, casting_mode) ->
     widens it (X 2-byte and W/R not both of X dtype); R is staged with its
     passed dtype (the helper never host-casts it).
     """
-    cm = _str_to_casting_mode.get(casting_mode, casting_mode) if isinstance(casting_mode, str) else casting_mode
-    stages_fp32_x = X.element_size() == 4 or (
-        cm == _CASTING_MODE_GEMMA
-        and X.dtype != torch.float32
-        and not (X.dtype in (torch.float16, torch.bfloat16) and W.dtype == X.dtype and R.dtype == X.dtype)
-    )
+    stages_fp32_x = X.element_size() == 4 or should_promote_gemma_fp32(casting_mode, X, W, R)
     return stages_fp32_x and R.element_size() == 4
 
 
@@ -136,11 +133,7 @@ def _fused_add_rms_norm_cutedsl_forward(
     # fp32 round trip for out — the backward likewise bridges dy/dx through
     # fp32). Keep the promotion only for mixed-dtype gemma calls, matching
     # Triton's forced-fp32 gemma math.
-    _promote_gemma_fp32 = (
-        casting_mode == _CASTING_MODE_GEMMA
-        and X.dtype != torch.float32
-        and not (X.dtype in (torch.float16, torch.bfloat16) and W.dtype == X.dtype and R.dtype == X.dtype)
-    )
+    _promote_gemma_fp32 = should_promote_gemma_fp32(casting_mode, X, W, R)
 
     # Guard the sm_100 smem cap (constant block comment above): an all-4-byte
     # staged (X, R) pair above the ceiling compiles then faults at launch
@@ -468,6 +461,8 @@ def fused_add_rms_norm_cutedsl(
         )
     elif X.shape[-1] > _BWD_MAX_TILE_CUTEDSL:
         fallback_reason = f"hidden size {X.shape[-1]} exceeds CuTe DSL limit {_BWD_MAX_TILE_CUTEDSL}"
+    else:
+        fallback_reason = check_fused_add_rms_norm_bwd_smem(X, R, W, casting_mode)
     if fallback_reason is not None:
         from liger_kernel.ops.backends._triton.fused_add_rms_norm import fused_add_rms_norm_triton
 
