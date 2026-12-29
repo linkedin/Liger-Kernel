@@ -181,3 +181,33 @@ def test_swiglu_global_set_backend(backend):
 
     y_explicit = dispatch("swiglu", a, b, backend=backend)
     torch.testing.assert_close(y_pinned, y_explicit, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("n_cols", [1, 17, 32, 33, 37, 64, 65, 128])
+def test_swiglu_backward_narrow_cuda_rows(monkeypatch, n_cols):
+    from liger_kernel.ops import swiglu
+
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        pytest.skip("CUDA launch geometry")
+
+    kernel = swiglu._swiglu_backward_kernel
+
+    class CheckedLaunch:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                assert kwargs["BLOCK_SIZE"] == 32 * kwargs["num_warps"]
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(swiglu, "_swiglu_backward_kernel", CheckedLaunch())
+    a, b, dc = (torch.randn(5, n_cols, device="cuda", dtype=torch.float32) for _ in range(3))
+    a_ref = a.clone().requires_grad_()
+    b_ref = b.clone().requires_grad_()
+    expected = torch.autograd.grad(_swiglu_ref(a_ref, b_ref), (a_ref, b_ref), dc)
+
+    da, db = swiglu.swiglu_backward(a, b, dc)
+    assert da.data_ptr() == a.data_ptr()
+    assert db.data_ptr() == b.data_ptr()
+    torch.testing.assert_close(da, expected[0], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(db, expected[1], atol=1e-4, rtol=1e-4)
