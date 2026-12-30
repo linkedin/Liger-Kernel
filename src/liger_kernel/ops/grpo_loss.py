@@ -704,7 +704,7 @@ class GrpoLossFunction(torch.autograd.Function):
             if old_logp is None:
                 log_ratio = torch.zeros_like(per_token_logps)
             else:
-                log_ratio = per_token_logps - old_logp
+                log_ratio = (per_token_logps - old_logp).masked_fill(mask == 0, 0.0)  # padding can hold -inf
 
             seq_lens = mask.sum(-1).clamp(min=1.0)  # (B,)
             seq_log_importance = (log_ratio * mask).sum(-1) / seq_lens  # (B,)

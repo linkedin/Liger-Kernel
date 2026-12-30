@@ -1187,6 +1187,7 @@ def test_grpo_loss_sequence_backward_matches_reference(beta):
     logits = torch.randn(B, T + 1, V, device=device, dtype=torch.float32)
     completion_ids = torch.randint(0, V, (B, T), device=device)
     completion_mask = torch.ones(B, T, device=device, dtype=torch.float32)
+    completion_mask[1, 5:] = 0
     advantages = torch.randn(B, device=device, dtype=torch.float32)
 
     with torch.no_grad():
@@ -1201,7 +1202,7 @@ def test_grpo_loss_sequence_backward_matches_reference(beta):
     logits_triton = logits.clone().requires_grad_(True)
     triton_loss, _ = triton_grpo_loss(
         logits_triton,
-        old_logp,
+        old_logp.masked_fill(completion_mask == 0, float("-inf")),  # padding must not matter
         ref_logp,
         completion_ids,
         advantages,
