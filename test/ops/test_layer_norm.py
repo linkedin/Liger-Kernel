@@ -25,6 +25,8 @@ from liger_kernel.backends.dispatch import BackendNotAvailableError
 from liger_kernel.backends.dispatch import available_backends
 from liger_kernel.backends.dispatch import dispatch
 from liger_kernel.backends.registry import register_op
+from liger_kernel.ops.layer_norm import LigerLayerNormFunction
+from liger_kernel.ops.layer_norm import layer_norm_forward
 from liger_kernel.testing import assert_op_correctness
 
 from .conftest import get_available_backends_for_op
@@ -71,6 +73,66 @@ def test_layer_norm_correctness(backend, shape, dtype, with_bias):
         if "only supports hidden dim" in str(e) or "out of range" in str(e).lower():
             pytest.skip(f"backend {backend} documents range limit: {e}")
         raise
+
+
+def test_triton_layer_norm_large_finite_fp32():
+    torch.manual_seed(0)
+    x = torch.randn(32, 256, device="cuda", dtype=torch.float32) * 1e20
+    w = torch.ones(256, device="cuda")
+    eps = 1e-5
+
+    ref = x.double()
+    centered = ref - ref.mean(dim=-1, keepdim=True)
+    ref = centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + eps)
+    y = layer_norm_forward(x, w, torch.zeros_like(w), eps)[0]
+
+    relative_l2 = (y.double() - ref).norm() / ref.norm()
+    assert relative_l2.item() < 1e-6
+
+
+@pytest.mark.parametrize("eps", [1e-5, 1e37])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_triton_layer_norm_large_rows_with_affine_and_backward(dtype, eps):
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(6, 257, device="cuda", generator=generator) * 1e20 + 2e20
+    # Exercise both the masked tail and the bounds of the input dtype.
+    largest = torch.finfo(dtype).max
+    x[0].fill_(largest)
+    x[0, 0] = -largest
+    x[1].zero_()
+    x[2].fill_(largest)
+    x[3] = torch.randn(257, device="cuda", generator=generator)
+    x[4] *= 0.03  # Make eps=1e37 comparable to a variance whose sum overflows.
+    x = x.to(dtype).requires_grad_()
+    w = torch.randn(257, device="cuda", generator=generator).to(dtype).requires_grad_()
+    b = torch.randn(257, device="cuda", generator=generator).to(dtype).requires_grad_()
+    dy = torch.randn(x.shape, device="cuda", generator=generator).to(dtype)
+
+    ref_inputs = tuple(t.detach().double().requires_grad_() for t in (x, w, b))
+    x_ref, w_ref, b_ref = ref_inputs
+    centered = x_ref - x_ref.mean(dim=-1, keepdim=True)
+    ref = centered * torch.rsqrt(centered.square().mean(dim=-1, keepdim=True) + eps) * w_ref + b_ref
+    y = LigerLayerNormFunction.apply(x, w, b, eps)
+    grads = torch.autograd.grad(y, (x, w, b), dy)
+    ref_grads = torch.autograd.grad(ref, ref_inputs, dy.double())
+
+    atol, rtol = (3e-6, 3e-6) if dtype == torch.float32 else (1e-7, 8e-3)
+    torch.testing.assert_close(y, ref.to(dtype), atol=atol, rtol=rtol)
+    # Per-row gradient norms keep the test sensitive to ~1e-38 input
+    # gradients from the largest row as well as normal-sized gradients.
+    dx_ref = ref_grads[0].to(dtype).double()
+    relative_dx = (grads[0].double() - dx_ref).norm(dim=-1) / dx_ref.norm(dim=-1)
+    assert relative_dx.max().item() < rtol
+    for grad, ref_grad in zip(grads[1:], ref_grads[1:]):
+        torch.testing.assert_close(grad, ref_grad.to(dtype), atol=atol, rtol=rtol)
+
+
+def test_triton_layer_norm_nonfinite_rows():
+    x = torch.ones(3, 257, device="cuda")
+    x[:, 0] = torch.tensor([float("nan"), float("inf"), float("-inf")], device="cuda")
+    w = torch.ones(257, device="cuda")
+    y = layer_norm_forward(x, w, torch.zeros_like(w), 1e-5)[0]
+    assert y.isnan().all()
 
 
 def test_layer_norm_explicit_backend_unavailable():
