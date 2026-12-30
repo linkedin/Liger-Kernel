@@ -15,6 +15,7 @@ except ImportError:
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import is_hip
 from liger_kernel.utils import infer_device_arch
 
 # Blackwell (B200) column-tiling parameters. The original one-row layout
@@ -45,6 +46,23 @@ def _swiglu_tile_settings(n_cols):
     """Pick the column-tile BLOCK_SIZE and num_warps for the Blackwell 2D-grid path."""
     BLOCK_SIZE = min(_SWIGLU_TILE, triton.next_power_of_2(n_cols))
     num_warps = 4
+    return BLOCK_SIZE, num_warps
+
+
+def _swiglu_backward_row_settings(n_cols):
+    """Pick (BLOCK_SIZE, num_warps) for the row-wise in-place SwiGLU backward kernel.
+
+    `_swiglu_backward_kernel` overwrites `a` and `b` in place. When `BLOCK_SIZE`
+    is smaller than `num_warps * warp_size`, Triton replicates elements across
+    warps so multiple warps load the same `a`/`b` entries while only one warp
+    stores back without an intervening barrier. Capping `num_warps` to
+    `max(1, BLOCK_SIZE // warp_size)` ensures each column in the block is owned
+    by at most one warp, eliminating the cross-warp read/write conflict locally
+    without altering shared `calculate_settings` for other operators.
+    """
+    BLOCK_SIZE, num_warps = calculate_settings(n_cols)
+    warp_size = 64 if is_hip() else 32
+    num_warps = min(num_warps, max(1, BLOCK_SIZE // warp_size))
     return BLOCK_SIZE, num_warps
 
 
@@ -228,7 +246,7 @@ def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
             )
         return a.view(*ori_shape), b.view(*ori_shape)
 
-    BLOCK_SIZE, num_warps = calculate_settings(n_cols)
+    BLOCK_SIZE, num_warps = _swiglu_backward_row_settings(n_cols)
 
     with device_context(a.device):
         _swiglu_backward_kernel[(n_rows,)](

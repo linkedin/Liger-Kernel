@@ -25,6 +25,7 @@ from liger_kernel.backends.registry import get_registered
 from .conftest import get_available_backends_for_op
 
 SWIGLU_TEST_SHAPES = [
+    (32, 37),
     (32, 256),
     (128, 1024),
     (4096, 4096),
@@ -181,3 +182,30 @@ def test_swiglu_global_set_backend(backend):
 
     y_explicit = dispatch("swiglu", a, b, backend=backend)
     torch.testing.assert_close(y_pinned, y_explicit, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "n_cols,is_hip_target,expected_block,expected_warps",
+    [
+        (1, False, 1, 1),
+        (16, False, 16, 1),
+        (32, False, 32, 1),
+        (37, False, 64, 2),
+        (64, False, 64, 2),
+        (65, False, 128, 4),
+        (256, False, 256, 4),
+        (2048, False, 2048, 8),
+        (37, True, 64, 1),
+        (128, True, 128, 2),
+        (256, True, 256, 4),
+    ],
+)
+def test_swiglu_backward_row_settings_caps_warps_for_narrow_rows(
+    monkeypatch, n_cols, is_hip_target, expected_block, expected_warps
+):
+    from liger_kernel.ops import swiglu as swiglu_mod
+
+    monkeypatch.setattr(swiglu_mod, "is_hip", lambda: is_hip_target)
+    block_size, num_warps = swiglu_mod._swiglu_backward_row_settings(n_cols)
+    assert block_size == expected_block
+    assert num_warps == expected_warps
