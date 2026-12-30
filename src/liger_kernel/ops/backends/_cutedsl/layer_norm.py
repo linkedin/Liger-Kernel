@@ -612,7 +612,7 @@ def _layer_norm_cutedsl_forward(
     """
     shape = x.shape
     N = shape[-1]
-    x_flat = x.view(-1, N).contiguous()
+    x_flat = x.contiguous().view(-1, N)
 
     # The forward and backward kernels load weight/bias in their native dtype
     # and promote to fp32 in-register (``tXrW.load().to(Float32)``), so the old
