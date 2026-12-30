@@ -8,6 +8,7 @@ from liger_kernel.ops import LigerCrossEntropyFunction
 from liger_kernel.ops import LigerDyTFunction
 from liger_kernel.ops import LigerFusedAddRMSNormFunction
 from liger_kernel.ops import LigerFusedLinearCrossEntropyFunction
+from liger_kernel.ops import LigerFusedLinearCrossEntropyLowMemFunction
 from liger_kernel.ops import LigerFusedLinearJSDFunction
 from liger_kernel.ops import LigerFusedLinearKLDivFunction
 from liger_kernel.ops import LigerFusedLinearScaledCrossEntropyTPFunction
@@ -102,7 +103,29 @@ def liger_fused_linear_cross_entropy(
     return_token_accuracy: bool = False,
     return_predicted_tokens: bool = False,
     chunk_mem_const: int = 1,
+    low_memory: bool = False,
 ):
+    if low_memory:
+        from liger_kernel.ops.fused_linear_cross_entropy_low_mem import _check_supported
+
+        _check_supported(ce_weight, use_token_scaling, return_token_accuracy, return_predicted_tokens)
+        loss, z_loss = LigerFusedLinearCrossEntropyLowMemFunction.apply(
+            input,
+            weight,
+            target,
+            bias,
+            ignore_index,
+            lse_square_scale,
+            label_smoothing,
+            reduction,
+            softcap,
+            return_z_loss,
+            chunk_mem_const,
+        )
+        if not return_z_loss:
+            return loss
+        return CrossEntropyOutput(loss=loss, z_loss=z_loss)
+
     apply_args = (
         input,
         weight,
