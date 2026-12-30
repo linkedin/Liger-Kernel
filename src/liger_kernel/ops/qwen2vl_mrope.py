@@ -107,7 +107,155 @@ def _triton_qwen2vl_mrope(
         tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
 
 
+@triton.jit
+def _triton_qwen2vl_mrope_bhsd(
+    q_ptr,
+    k_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_stride_b,
+    q_stride_h,
+    q_stride_s,
+    k_stride_b,
+    k_stride_h,
+    k_stride_s,
+    qo_stride_b,
+    qo_stride_h,
+    qo_stride_s,
+    ko_stride_b,
+    ko_stride_h,
+    ko_stride_s,
+    sl,
+    bs: tl.constexpr,
+    n_qh: tl.constexpr,
+    n_kh: tl.constexpr,
+    hd: tl.constexpr,
+    pad_hd_half: tl.constexpr,
+    mrope_section_t: tl.constexpr,
+    mrope_section_h: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BACKWARD_PASS: tl.constexpr = False,
+):
+    # Coalesced out-of-place M-RoPE for contiguous [B, H, S, D] tensors.
+    # Avoids two full-tensor .transpose(1, 2).contiguous() copies of Q and K.
+    bh_id = tl.program_id(0).to(tl.int64)
+    s_tile = tl.program_id(1).to(tl.int64)
+
+    total_h = n_qh + n_kh
+    b = bh_id // total_h
+    h_local = bh_id % total_h
+
+    s_offs = s_tile * BLOCK_S + tl.arange(0, BLOCK_S)
+    s_mask = s_offs < sl
+    c_offs = tl.arange(0, pad_hd_half)
+    c_mask = c_offs < (hd // 2)
+    mask = s_mask[:, None] & c_mask[None, :]
+
+    t_end = mrope_section_t
+    h_end = t_end + mrope_section_h
+    sec_stride = tl.cast(bs, tl.int64) * sl * hd
+    row_base = (b * sl + s_offs[:, None]) * hd + c_offs[None, :]
+
+    t_mask = s_mask[:, None] & (c_offs[None, :] < t_end)
+    h_mask = s_mask[:, None] & (c_offs[None, :] >= t_end) & (c_offs[None, :] < h_end)
+    w_mask = s_mask[:, None] & (c_offs[None, :] >= h_end) & c_mask[None, :]
+
+    cos_val = (
+        tl.load(cos_ptr + row_base, mask=t_mask, other=0)
+        + tl.load(cos_ptr + sec_stride + row_base, mask=h_mask, other=0)
+        + tl.load(cos_ptr + 2 * sec_stride + row_base, mask=w_mask, other=0)
+    )
+    sin_val = (
+        tl.load(sin_ptr + row_base, mask=t_mask, other=0)
+        + tl.load(sin_ptr + sec_stride + row_base, mask=h_mask, other=0)
+        + tl.load(sin_ptr + 2 * sec_stride + row_base, mask=w_mask, other=0)
+    )
+
+    if h_local < n_qh:
+        h = h_local
+        in_base = q_ptr + b * q_stride_b + h * q_stride_h
+        out_base = q_out_ptr + b * qo_stride_b + h * qo_stride_h
+        in_off_1 = s_offs[:, None] * q_stride_s + c_offs[None, :]
+        out_off_1 = s_offs[:, None] * qo_stride_s + c_offs[None, :]
+        x1 = tl.load(in_base + in_off_1, mask=mask, other=0).to(sin_val.dtype)
+        x2 = tl.load(in_base + in_off_1 + (hd // 2), mask=mask, other=0).to(sin_val.dtype)
+        if not BACKWARD_PASS:
+            y1 = x1 * cos_val - x2 * sin_val
+            y2 = x2 * cos_val + x1 * sin_val
+        else:
+            y1 = x1 * cos_val + x2 * sin_val
+            y2 = x2 * cos_val - x1 * sin_val
+        tl.store(out_base + out_off_1, y1, mask=mask)
+        tl.store(out_base + out_off_1 + (hd // 2), y2, mask=mask)
+    else:
+        h = h_local - n_qh
+        in_base = k_ptr + b * k_stride_b + h * k_stride_h
+        out_base = k_out_ptr + b * ko_stride_b + h * ko_stride_h
+        in_off_1 = s_offs[:, None] * k_stride_s + c_offs[None, :]
+        out_off_1 = s_offs[:, None] * ko_stride_s + c_offs[None, :]
+        x1 = tl.load(in_base + in_off_1, mask=mask, other=0).to(sin_val.dtype)
+        x2 = tl.load(in_base + in_off_1 + (hd // 2), mask=mask, other=0).to(sin_val.dtype)
+        if not BACKWARD_PASS:
+            y1 = x1 * cos_val - x2 * sin_val
+            y2 = x2 * cos_val + x1 * sin_val
+        else:
+            y1 = x1 * cos_val + x2 * sin_val
+            y2 = x2 * cos_val - x1 * sin_val
+        tl.store(out_base + out_off_1, y1, mask=mask)
+        tl.store(out_base + out_off_1 + (hd // 2), y2, mask=mask)
+
+
+def _qwen2vl_mrope_bhsd_fast(q, k, cos, sin, mrope_section, backward):
+    batch_size, n_q_head, seq_len, head_dim = q.shape
+    n_kv_head = k.shape[1]
+    cos = cos.contiguous()
+    sin = sin.contiguous()
+    q_out = torch.empty_like(q, memory_format=torch.contiguous_format)
+    k_out = torch.empty_like(k, memory_format=torch.contiguous_format)
+    if batch_size == 0 or seq_len == 0:
+        return q_out, k_out, cos, sin
+    pad_hd_half = triton.next_power_of_2(head_dim // 2)
+    block_s = 16 if pad_hd_half <= 64 else max(1, 1024 // pad_hd_half)
+    grid = (batch_size * (n_q_head + n_kv_head), triton.cdiv(seq_len, block_s))
+    _triton_qwen2vl_mrope_bhsd[grid](
+        q,
+        k,
+        q_out,
+        k_out,
+        cos,
+        sin,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        q_out.stride(0),
+        q_out.stride(1),
+        q_out.stride(2),
+        k_out.stride(0),
+        k_out.stride(1),
+        k_out.stride(2),
+        seq_len,
+        batch_size,
+        n_q_head,
+        n_kv_head,
+        head_dim,
+        pad_hd_half,
+        mrope_section[0],
+        mrope_section[1],
+        BLOCK_S=block_s,
+        BACKWARD_PASS=backward,
+        num_warps=4,
+    )
+    return q_out, k_out, cos, sin
+
+
 def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
+    if q.is_contiguous() and k.is_contiguous() and q.shape[2] > 1:
+        return _qwen2vl_mrope_bhsd_fast(q, k, cos, sin, mrope_section, backward=False)
     # transpose it back to the physical shape because Triton looks at the physical storage
     # note: q and k are incontiguous before the transformation and will become contiguous after transpose
     q = q.transpose(1, 2)
@@ -150,6 +298,9 @@ def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
 
 
 def qwen2vl_mrope_backward(dq, dk, cos, sin, mrope_section):
+    if dq.is_contiguous() and dk.is_contiguous() and dq.shape[2] > 1:
+        dq_out, dk_out, _, _ = _qwen2vl_mrope_bhsd_fast(dq, dk, cos, sin, mrope_section, backward=True)
+        return dq_out, dk_out
     dq = dq.transpose(1, 2)
     dk = dk.transpose(1, 2)
 
