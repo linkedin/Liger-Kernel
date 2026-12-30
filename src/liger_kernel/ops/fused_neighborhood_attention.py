@@ -44,7 +44,8 @@ def _neighborhood_mask_kernel(
     Grid: (seq_len,)
     Each program processes one row of the mask matrix.
     """
-    row_id = tl.program_id(0)
+    # int64: the last row offset (seq_len - 1) * seq_len reaches 2**31 once seq_len >= 46342.
+    row_id = tl.program_id(0).to(tl.int64)
 
     center = row_id
     half_kernel = kernel_size // 2
