@@ -150,6 +150,55 @@ def test_functional_correctness(bsz, seq_len, num_q_heads, num_kv_heads, head_di
     assert torch.allclose(k1_grad, k2_grad, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("block_size", [16, 32])
+@pytest.mark.parametrize(
+    "bsz, seq_len, num_q_heads, num_kv_heads, head_dim",
+    [
+        (1, 2, 2, 2, 8),
+        (2, 7, 8, 2, 64),
+        (3, 5, 9, 3, 40),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            1e-1,
+            1e-5,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+def test_explicit_block_size_backward(block_size, bsz, seq_len, num_q_heads, num_kv_heads, head_dim, dtype, atol, rtol):
+    """LigerLlama4RopeFunction.apply(q, k, freqs_cis, BLOCK_SIZE) must return one gradient per input in backward."""
+    angles = torch.randn((seq_len, head_dim // 2), device=device)
+    freqs_cis = torch.polar(torch.ones_like(angles), angles)
+
+    _q = torch.randn((bsz, seq_len, num_q_heads, head_dim), device=device, dtype=dtype)
+    _k = torch.randn((bsz, seq_len, num_kv_heads, head_dim), device=device, dtype=dtype)
+
+    q1 = _q.clone().requires_grad_(True)
+    k1 = _k.clone().requires_grad_(True)
+    q2 = _q.clone().requires_grad_(True)
+    k2 = _k.clone().requires_grad_(True)
+
+    default_q, default_k = LigerLlama4RopeFunction.apply(q1, k1, freqs_cis)
+    block_q, block_k = LigerLlama4RopeFunction.apply(q2, k2, freqs_cis, block_size)
+
+    assert torch.allclose(default_q, block_q, atol=atol, rtol=rtol)
+    assert torch.allclose(default_k, block_k, atol=atol, rtol=rtol)
+
+    dq, dk = torch.randn_like(default_q), torch.randn_like(default_k)
+
+    q1_grad, k1_grad = torch.autograd.grad((default_q, default_k), (q1, k1), (dq.clone(), dk.clone()))
+    q2_grad, k2_grad = torch.autograd.grad((block_q, block_k), (q2, k2), (dq.clone(), dk.clone()))
+
+    assert torch.allclose(q1_grad, q2_grad, atol=atol, rtol=rtol)
+    assert torch.allclose(k1_grad, k2_grad, atol=atol, rtol=rtol)
+
+
 # The kernel indexes the flattened batch*seq dimension as
 # `base_offset * q_row_stride`, whose largest value is
 # `(bsz * seq_len - 1) * n_q_heads * head_dim`. That product is one row short of
