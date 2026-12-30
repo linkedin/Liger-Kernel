@@ -3,12 +3,10 @@
 Two-kernel design — required because the standard CE kernel cannot straddle the
 Python-level AllReduce that vocab-parallel CE needs:
 
-    Kernel 1 (forward stats): raw logits + global max -> exp(shifted) buffer
-                              + sum_exp_local + predicted_logit_local
-    Python:                   AllReduce(SUM) x2 (no-op at TP=1)
-                              loss = log(sum_exp_global) - predicted_global
-                              optional label-smoothing adjustment
-    Kernel 2 (backward grad): exp(shifted) / sum_exp_global -> softmax, write grad in-place
+    Kernel 1 (forward stats): raw logits + global max -> per-token statistics
+    Python:                   one packed AllReduce(SUM) (no-op at TP=1)
+                              stable cross-entropy and optional label smoothing
+    Kernel 2 (backward grad): recompute exp(shifted) from logits, write grad directly
 
 At TP=1 the same kernels run with no AllReduces (single-rank group is skipped at the
 Python wrapper level), so this is a single code path for any TP size.
@@ -24,7 +22,7 @@ formulas share the structural form
 
     loss = (1 - alpha_eff) * H(q, p) + alpha_eff * H(u, p)
 
-so the kernel takes only ``alpha_eff`` and ``eps_eff = alpha_eff / K`` as inputs.
+so the backward kernel takes ``alpha_eff`` and ``eps_eff = alpha_eff / K`` as inputs.
 Choosing the formula and the averaging scope (V_local for "partition" mode,
 V_global for "global" mode) happens at the Python wrapper.
 """
@@ -57,14 +55,13 @@ else:
 def liger_vocab_parallel_ce_forward_kernel(
     X_ptr,  # [BT, V_local] raw logits (any dtype) — READ-ONLY, never mutated
     X_stride,
-    EXP_ptr,  # [BT, V_local] OUT: exp(logits - logits_max), fp32 buffer
-    EXP_stride,
     logits_max_ptr,  # [BT] fp32 per-token global max (post-AllReduce(MAX))
     Y_ptr,  # [BT] int64 GLOBAL target indices in [0, V_global)
     pred_ptr,  # [BT] OUT: predicted_logit_local (= X[masked_target] - max,
     # 0 if off-rank / ignored)
     sum_exp_ptr,  # [BT] OUT: sum_exp_local
     sum_exp_others_ptr,  # [BT] OUT: sum_exp_local without the target term
+    sum_shifted_ptr,  # [BT] OUT: sum(logits - global max) for label smoothing, or None
     vocab_start,  # int — first global vocab index owned by this rank
     n_cols,  # V_local
     ignore_index,  # int — target value that means "skip this position"
@@ -79,7 +76,6 @@ def liger_vocab_parallel_ce_forward_kernel(
     """
     program_id = tl.program_id(0).to(tl.int64)
     X_ptr += program_id * X_stride
-    EXP_ptr += program_id * EXP_stride
 
     y_global = tl.load(Y_ptr + program_id)
     if y_global == ignore_index:
@@ -87,9 +83,7 @@ def liger_vocab_parallel_ce_forward_kernel(
         tl.store(sum_exp_ptr + program_id, 1.0)
         tl.store(sum_exp_others_ptr + program_id, 0.0)
         if HAS_LABEL_SMOOTHING:
-            for i in range(0, n_cols, BLOCK_SIZE):
-                X_offsets = i + tl.arange(0, BLOCK_SIZE)
-                tl.store(EXP_ptr + X_offsets, 1.0, mask=X_offsets < n_cols)
+            tl.store(sum_shifted_ptr + program_id, 0.0)
         return
 
     m = tl.load(logits_max_ptr + program_id).cast(tl.float32)
@@ -104,9 +98,8 @@ def liger_vocab_parallel_ce_forward_kernel(
     else:
         pred_local = tl.load(X_ptr + y_local).cast(tl.float32) - m
 
-    # Single pass over V_local: shift inside, exp, accumulate sum_exp,
-    # store exp(shifted) to the fp32 output buffer. Shifted logits are <= 0 so
-    # exp() is in (0, 1] — no overflow possible.
+    # Accumulate shifted logits directly: log(exp(shifted)) can underflow to -inf.
+    sum_shifted = 0.0
     # The sum without the target keeps the loss and the target grad exact once p_target rounds to 1.
     sum_exp = 0.0
     sum_exp_others = 0.0
@@ -114,12 +107,16 @@ def liger_vocab_parallel_ce_forward_kernel(
         X_offsets = i + tl.arange(0, BLOCK_SIZE)
         col_mask = X_offsets < n_cols
         X_block = tl.load(X_ptr + X_offsets, mask=col_mask, other=0.0).cast(tl.float32)
-        exp_block = tl.exp(X_block - m)
+        shifted = X_block - m
+        if HAS_LABEL_SMOOTHING:
+            sum_shifted += tl.sum(tl.where(col_mask, shifted, 0.0))
+        exp_block = tl.exp(shifted)
         exp_block = tl.where(col_mask, exp_block, 0.0)
         sum_exp += tl.sum(exp_block)
         sum_exp_others += tl.sum(tl.where(X_offsets == y_local, 0.0, exp_block))
-        tl.store(EXP_ptr + X_offsets, exp_block, mask=col_mask)
 
+    if HAS_LABEL_SMOOTHING:
+        tl.store(sum_shifted_ptr + program_id, sum_shifted)
     tl.store(pred_ptr + program_id, pred_local)
     tl.store(sum_exp_ptr + program_id, sum_exp)
     tl.store(sum_exp_others_ptr + program_id, sum_exp_others)
@@ -127,8 +124,9 @@ def liger_vocab_parallel_ce_forward_kernel(
 
 @triton.jit
 def liger_vocab_parallel_ce_backward_kernel(
-    EXP_ptr,  # [BT, V_local] exp(shifted) from kernel 1; receives grad in-place
-    EXP_stride,
+    X_ptr,  # [BT, V_local] raw logits
+    grad_ptr,  # [BT, V_local] contiguous gradient in the input dtype
+    logits_max_ptr,  # [BT] fp32 per-token global max
     sum_exp_ptr,  # [BT] fp32 sum_exp_global (post-AllReduce on TP>1)
     sum_exp_others_ptr,  # [BT] fp32 sum_exp_global without the target term
     Y_ptr,  # [BT] int64 GLOBAL target indices
@@ -148,7 +146,8 @@ def liger_vocab_parallel_ce_backward_kernel(
     the cheaply-loaded scalar.
     """
     program_id = tl.program_id(0).to(tl.int64)
-    EXP_ptr += program_id * EXP_stride
+    X_ptr += program_id * n_cols
+    grad_ptr += program_id * n_cols
 
     y_global = tl.load(Y_ptr + program_id)
     if y_global == ignore_index:
@@ -156,11 +155,12 @@ def liger_vocab_parallel_ce_backward_kernel(
         # (because loss was 0 in forward).
         for i in range(0, n_cols, BLOCK_SIZE):
             X_offsets = i + tl.arange(0, BLOCK_SIZE)
-            tl.store(EXP_ptr + X_offsets, 0.0, mask=X_offsets < n_cols)
+            tl.store(grad_ptr + X_offsets, 0.0, mask=X_offsets < n_cols)
         return
 
     target_off_rank = (y_global < vocab_start) | (y_global >= vocab_start + n_cols)
     y_local = y_global - vocab_start
+    m = tl.load(logits_max_ptr + program_id)
     sum_exp_global = tl.load(sum_exp_ptr + program_id)
     grad_out = tl.load(grad_out_ptr + program_id).cast(tl.float32)
     # softmax(x_y) - (1 - alpha), with softmax(x_y) - 1 taken from the other classes to avoid the cancellation
@@ -171,8 +171,9 @@ def liger_vocab_parallel_ce_backward_kernel(
     for i in range(0, n_cols, BLOCK_SIZE):
         X_offsets = i + tl.arange(0, BLOCK_SIZE)
         col_mask = X_offsets < n_cols
-        exp_block = tl.load(EXP_ptr + X_offsets, mask=col_mask, other=0.0).cast(tl.float32)
-        grad_block = exp_block / sum_exp_global  # = softmax over global vocab (local slice)
+        # Recompute in fp32 to avoid saving a full fp32 exponential buffer in forward.
+        logits = tl.load(X_ptr + X_offsets, mask=col_mask, other=0.0).to(tl.float32)
+        grad_block = tl.exp(logits - m) / sum_exp_global
 
         if HAS_LABEL_SMOOTHING:
             grad_block = grad_block - eps_eff
@@ -183,7 +184,7 @@ def liger_vocab_parallel_ce_backward_kernel(
             grad_block = tl.where(is_target, grad_target, grad_block)
 
         grad_block = grad_block * grad_out
-        tl.store(EXP_ptr + X_offsets, grad_block, mask=col_mask)
+        tl.store(grad_ptr + X_offsets, grad_block, mask=col_mask)
 
 
 def _get_num_warps(block_size: int) -> int:
@@ -208,16 +209,13 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
     Forward layout:
       1. Per-token global max (cheap reduction on input dtype, cast result to fp32)
       2. AllReduce(MAX) (no-op at TP=1)
-      3. Kernel 1: shift internally, write exp(shifted) to a fp32 output buffer,
-         compute sum_exp_local and predicted_logit_local in one pass
-      4. AllReduce(SUM) × 2
-      5. Loss = log(sum_exp_global) - predicted_global, then optional label smoothing
-      6. Save the exp buffer for backward
+      3. Kernel 1 computes local statistics in one pass over the vocabulary.
+      4. AllReduce(SUM) over the packed global statistics.
+      5. Compute loss and optional label smoothing from per-token statistics.
 
-    Backward layout:
-      1. Kernel 2 reads exp(shifted), normalizes by sum_exp_global, subtracts the
-         one-hot target on the owning rank, scales by grad_output, writes grad in-place
-         to the buffer it consumed. No AllReduce needed.
+    Backward recomputes softmax from the input and saved per-token statistics,
+    applies the target adjustment and upstream gradient, and writes the result
+    in the input dtype. No AllReduce needed.
 
     All AllReduces are skipped when ``tp_group`` is None or has size 1, so the same
     code path serves TP=1 and TP>1.
@@ -264,17 +262,12 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
         # --- 2. Flatten target once ---
         flat_target = target.reshape(-1).contiguous().to(torch.int64)
 
-        # --- 3. Kernel 1: shift, exp, sum_exp, predicted_local ---
-        # exp_buf is fp32 for precision — matches Megatron's vocab-parallel CE,
-        # which also keeps the saved softmax in fp32. Moving to bf16 (or input
-        # dtype) would save BT*V_local*2 bytes per call but introduces ~1 %
-        # relative error on low-probability softmax tails; gated on a separate
-        # convergence study.
-        exp_buf = torch.empty(BT, v_local, device=x.device, dtype=torch.float32)
-        predicted_local = torch.empty(BT, device=x.device, dtype=torch.float32)
-        # sum_exp with and without the target term, stacked so TP>1 reduces both in one AllReduce
-        sum_exps_local = torch.empty(2, BT, device=x.device, dtype=torch.float32)
-        sum_exp_local, sum_exp_others_local = sum_exps_local
+        # Pack all additive statistics for a single SUM collective. Partition
+        # smoothing keeps the final row local, but still uses the global denominator.
+        smoothing = label_smoothing > 0
+        stats = torch.empty((4 if smoothing else 3, BT), device=x.device, dtype=torch.float32)
+        predicted, sum_exp, sum_exp_others = stats[:3]
+        sum_shifted = stats[3] if smoothing else None
 
         block_size = _select_block_size(v_local)
         num_warps = _get_num_warps(block_size)
@@ -283,32 +276,29 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
         liger_vocab_parallel_ce_forward_kernel[(BT,)](
             X_ptr=x_2d,
             X_stride=x_2d.stride(0),
-            EXP_ptr=exp_buf,
-            EXP_stride=exp_buf.stride(0),
             logits_max_ptr=logits_max,
             Y_ptr=flat_target,
-            pred_ptr=predicted_local,
-            sum_exp_ptr=sum_exp_local,
-            sum_exp_others_ptr=sum_exp_others_local,
+            pred_ptr=predicted,
+            sum_exp_ptr=sum_exp,
+            sum_exp_others_ptr=sum_exp_others,
+            sum_shifted_ptr=sum_shifted,
             vocab_start=vocab_start,
             n_cols=v_local,
             ignore_index=ignore_index,
             BLOCK_SIZE=block_size,
-            HAS_LABEL_SMOOTHING=label_smoothing > 0,
+            HAS_LABEL_SMOOTHING=smoothing,
             num_warps=num_warps,
         )
 
-        # --- 4. AllReduces (no-ops at TP=1) ---
         if tp_distributed:
-            dist.all_reduce(predicted_local, op=dist.ReduceOp.SUM, group=tp_group)
-            dist.all_reduce(sum_exps_local, op=dist.ReduceOp.SUM, group=tp_group)
+            global_stats = stats[:3] if smoothing and label_smoothing_mode == "partition" else stats
+            dist.all_reduce(global_stats, op=dist.ReduceOp.SUM, group=tp_group)
 
-        # --- 5. Loss ---
-        # log(sum_exp) - predicted rounds to 0 once p_target rounds to 1; softplus over the other classes doesn't
-        loss = F.softplus(torch.log(sum_exp_others_local) - predicted_local)
+        # Preserve small losses when p_target rounds to 1. Ignored rows have
+        # sum_exp_others == 0 and predicted == 0, hence softplus(-inf) == 0.
+        loss = F.softplus(torch.log(sum_exp_others) - predicted)
 
-        # --- 6. Label smoothing (Python; chooses K, formula, averaging scope) ---
-        if label_smoothing > 0:
+        if smoothing:
             v_for_K = v_local * world if label_smoothing_mode == "global" else v_local
             if label_smoothing_formula == "megatron":
                 alpha_eff = label_smoothing * v_for_K / (v_for_K - 1)
@@ -316,52 +306,37 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
                 alpha_eff = label_smoothing
             eps_eff = alpha_eff / v_for_K
 
-            # log_softmax_i = log(exp_i / sum_exp_global) = log(exp_i) - log(sum_exp_global)
-            log_probs_local = torch.log(exp_buf) - torch.log(sum_exp_local).unsqueeze(-1)
-            if label_smoothing_mode == "global":
-                sum_log_probs = log_probs_local.sum(dim=-1)
-                if tp_distributed:
-                    dist.all_reduce(sum_log_probs, op=dist.ReduceOp.SUM, group=tp_group)
-                mean_log_probs = sum_log_probs / v_for_K
-            else:  # "partition"
-                mean_log_probs = log_probs_local.mean(dim=-1)
-
-            loss = (1.0 - alpha_eff) * loss + alpha_eff * (-mean_log_probs)
+            # -mean(log_softmax) = log(sum_exp_global) - mean(shifted_logits).
+            uniform_loss = torch.log(sum_exp) - sum_shifted / v_for_K
+            loss = (1.0 - alpha_eff) * loss + alpha_eff * uniform_loss
+            loss.masked_fill_(flat_target == ignore_index, 0.0)
         else:
             alpha_eff = 0.0
             eps_eff = 0.0
 
-        # Zero out ignored positions (one Python op, can't easily move into the kernel
-        # since the kernel writes element-wise to exp_buf and we need a scalar loss).
-        if ignore_index is not None:
-            ignore_mask = flat_target == ignore_index
-            loss = torch.where(ignore_mask, torch.zeros_like(loss), loss)
-
-        # --- 7. Save for backward ---
-        ctx.save_for_backward(exp_buf, sum_exp_local, sum_exp_others_local, flat_target)
+        ctx.save_for_backward(x, logits_max, sum_exp, sum_exp_others, flat_target)
         ctx.alpha_eff = float(alpha_eff)
         ctx.eps_eff = float(eps_eff)
-        ctx.has_smoothing = bool(label_smoothing > 0)
+        ctx.has_smoothing = smoothing
         ctx.vocab_start = vocab_start
         ctx.v_local = v_local
         ctx.ignore_index = ignore_index
-        ctx.orig_dtype = vocab_parallel_logits.dtype
-        ctx.orig_shape = (s, b)
         ctx.block_size = block_size
 
         return loss.reshape(s, b)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        exp_buf, sum_exp_global, sum_exp_others_global, flat_target = ctx.saved_tensors
+        x, logits_max, sum_exp_global, sum_exp_others_global, flat_target = ctx.saved_tensors
 
         grad_out_flat = grad_output.contiguous().reshape(-1).to(torch.float32)
-        BT = exp_buf.size(0)
+        grad_input = torch.empty_like(x)
         num_warps = _get_num_warps(ctx.block_size)
 
-        liger_vocab_parallel_ce_backward_kernel[(BT,)](
-            EXP_ptr=exp_buf,
-            EXP_stride=exp_buf.stride(0),
+        liger_vocab_parallel_ce_backward_kernel[(logits_max.numel(),)](
+            X_ptr=x,
+            grad_ptr=grad_input,
+            logits_max_ptr=logits_max,
             sum_exp_ptr=sum_exp_global,
             sum_exp_others_ptr=sum_exp_others_global,
             Y_ptr=flat_target,
@@ -376,8 +351,6 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
             num_warps=num_warps,
         )
 
-        s, b = ctx.orig_shape
-        grad_input = exp_buf.to(ctx.orig_dtype).view(s, b, ctx.v_local)
         # 7 inputs to forward → 7 returns from backward (only the logits tensor has grad)
         return (grad_input, None, None, None, None, None, None)
 

@@ -17,9 +17,9 @@ so the kernel only needs ``alpha_eff = alpha`` (PyTorch) or ``alpha_eff = alpha 
 
 Averaging scope at TP>1 (irrelevant at TP=1 since V_local == V_global):
 
-  - ``"global"`` (default): ``H(u, p)`` averaged over V_global. Adds one AllReduce on
-    ``sum(log_softmax_local, dim=-1)``. Exact result — matches a single-rank reference
-    computed on the full logits.
+  - ``"global"`` (default): ``H(u, p)`` averaged over V_global. The sum of shifted
+    logits shares the existing AllReduce with the softmax statistics. Matches a
+    single-rank reference computed on the full logits.
   - ``"partition"``: ``H(u, p)`` averaged over V_local on each rank. No extra
     AllReduce. Loss tensor differs per rank under this mode — this mirrors Megatron's
     existing behavior verbatim.
@@ -46,9 +46,9 @@ class LigerVocabParallelCrossEntropy(nn.Module):
             which label-smoothing definition the math follows. With
             ``label_smoothing=0`` both are identical.
         label_smoothing_mode: ``"global"`` (default) or ``"partition"``. Selects
-            whether the ``H(u, p)`` averaging covers V_global (one extra
-            AllReduce, exact at TP>1) or V_local on each rank (no extra
-            AllReduce, per-rank loss may differ). Irrelevant at TP=1.
+            whether the ``H(u, p)`` averaging covers V_global (exact at TP>1)
+            or V_local on each rank (per-rank loss may differ). Neither mode
+            needs an extra collective. Irrelevant at TP=1.
 
     Shape:
         Input: ``vocab_parallel_logits`` shape ``[S, B, V_local]``; ``target`` shape
