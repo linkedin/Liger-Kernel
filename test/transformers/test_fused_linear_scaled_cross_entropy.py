@@ -34,7 +34,66 @@ assert _NATIVE_SPEC is not None and _NATIVE_SPEC.loader is not None
 _NATIVE_FRONTEND = importlib.util.module_from_spec(_NATIVE_SPEC)
 _NATIVE_SPEC.loader.exec_module(_NATIVE_FRONTEND)
 
+_SM90_MODULE = "liger_kernel.ops.cutedsl.ops.fused_scaled_cross_entropy_sm90"
 _SM100_MODULE = "liger_kernel.ops.cutedsl.ops.fused_scaled_cross_entropy_sm100"
+
+
+@pytest.fixture
+def sm90_loader():
+    loader = _FRONTEND._load_sm90_function
+    loader.cache_clear()
+    yield loader
+    loader.cache_clear()
+
+
+@pytest.mark.parametrize("failed_module", ["cutlass.cute", _SM90_MODULE])
+def test_sm90_loader_falls_back_on_import_error_once(monkeypatch, caplog, sm90_loader, failed_module):
+    original_import = builtins.__import__
+
+    def fail_import(name, *args, **kwargs):
+        if name == failed_module:
+            if name == "cutlass.cute":
+                raise ModuleNotFoundError("No module named 'cutlass.cute'", name=name)
+            raise ImportError("missing optional CuTe binding")
+        if name == "cutlass.cute":
+            return SimpleNamespace(cute=object())
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_import)
+    with caplog.at_level(logging.WARNING, logger=_FRONTEND.__name__):
+        assert sm90_loader() is None
+        assert sm90_loader() is None
+    messages = [record.getMessage() for record in caplog.records if record.name == _FRONTEND.__name__]
+    assert len(messages) == 1
+    assert "using the PyTorch fallback" in messages[0]
+
+
+def test_sm90_loader_does_not_hide_unexpected_errors(monkeypatch, sm90_loader):
+    original_import = builtins.__import__
+
+    def fail_import(name, *args, **kwargs):
+        if name == "cutlass.cute":
+            return SimpleNamespace(cute=object())
+        if name == _SM90_MODULE:
+            raise RuntimeError("unexpected native initialization error")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_import)
+
+    with pytest.raises(RuntimeError, match="unexpected native initialization error"):
+        sm90_loader()
+
+
+def test_frontend_hopper_retains_fallback_without_cute(monkeypatch):
+    monkeypatch.setattr(_FRONTEND.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(_FRONTEND.torch.version, "hip", None)
+    monkeypatch.setattr(_FRONTEND.torch.cuda, "get_device_capability", lambda _: (9, 0))
+    monkeypatch.setattr(_FRONTEND, "_load_sm90_function", lambda: None)
+
+    assert (
+        _FRONTEND._resolve_implementation(torch.device("cuda:0"), torch.bfloat16)
+        is _FRONTEND._FusedLinearPPOFallbackFunction
+    )
 
 
 @pytest.fixture
