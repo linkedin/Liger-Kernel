@@ -62,7 +62,7 @@ def _relu_squared_backward_kernel(
 def relu_squared_forward(X):
     ori_shape = X.shape
     n_cols = ori_shape[-1]
-    X_2d = X.view(-1, n_cols)
+    X_2d = X.contiguous().view(-1, n_cols)
     n_rows = X_2d.shape[0]
 
     Y = torch.empty_like(X_2d)
@@ -83,8 +83,8 @@ def relu_squared_forward(X):
 def relu_squared_backward(X, dY):
     ori_shape = dY.shape
     n_cols = ori_shape[-1]
-    X_2d = X.view(-1, n_cols)
-    dY_2d = dY.view(-1, n_cols)
+    X_2d = X.contiguous().view(-1, n_cols)
+    dY_2d = dY.contiguous().view(-1, n_cols)
     n_rows = dY_2d.shape[0]
 
     dX = torch.empty_like(dY_2d)
