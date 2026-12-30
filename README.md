@@ -245,6 +245,7 @@ LIGER_KERNEL_IMPL=cutedsl python your_script.py
 It currently provides genuine `cutlass.cute` implementations of:
 
 - **RMSNorm**
+- **Fused add and RMSNorm**, including output-only inference
 - **RoPE**
 - **SwiGLU**
 - **Cross entropy**
@@ -252,6 +253,8 @@ It currently provides genuine `cutlass.cute` implementations of:
 - **Fused scaled cross entropy** (SM90)
 
 Ops without a CuTe DSL kernel transparently fall back to the default Triton kernel.
+
+For native CuTe fused add and RMSNorm, call `liger_kernel.functional.fused_add_rms_norm` with `impl="nvidia-cutedsl"`. Set `return_residual=False` to skip the residual output and backward statistics. This requires `torch.no_grad()`, `torch.inference_mode()`, or inputs and weights that do not need gradients. The default still returns both outputs and supports backward. Unsupported shapes keep the existing warning and Triton fallback. The module and legacy transformer functional API keep their Triton route.
 
 The `cutedsl` extra also pulls in `apache-tvm-ffi`, which lets compiled kernels take PyTorch tensors directly rather than marshalling each one per call. It is optional — every kernel falls back to the marshalling launch without it — but short kernels are dominated by that per-call cost, so installing it is strongly recommended.
 
