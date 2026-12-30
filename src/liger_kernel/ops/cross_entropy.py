@@ -75,9 +75,9 @@ def liger_cross_entropy_kernel(
     token_accuracy_ptr: Pointer to tensor to store the per-token accuracy. No operation if RETURN_TOKEN_ACCURACY is 0.
     token_accuracy_stride (int): The stride of the token accuracy tensor.
     n_cols (int): The number of columns in the input tensor.
-    n_non_ignore (float): The number of non-ignored elements in the batch.
-    sum_non_ignore_weight (float): The sum of non-ignored target's weights in the batch.
-    weight_sum (float): The sum of weight tensor.
+    n_non_ignore: Pointer to a 0-D tensor holding the number of non-ignored elements in the batch.
+    sum_non_ignore_weight: Pointer to a 0-D tensor holding the sum of non-ignored target's weights in the batch.
+    weight_sum: Pointer to a 0-D tensor holding the sum of weight tensor.
     ignore_index (int): The index to ignore in the target.
     label_smoothing (float): The amount of smoothing when computing the loss, where 0.0 means no smoothing.
     lse_square_scale (float): The scaler of (logsumexp(_input)) ^ 2 adding to the loss for the stability of training.
@@ -128,11 +128,15 @@ def liger_cross_entropy_kernel(
 
     if HAS_SOFTCAPPING:
         softcap = tl.cast(softcap, tl.float32)
-    if HAS_WEIGHT:
-        sum_non_ignore_weight = tl.cast(sum_non_ignore_weight, tl.float32)
-        weight_sum = tl.cast(weight_sum, tl.float32)
 
+    # n_non_ignore, sum_non_ignore_weight and weight_sum arrive as 0-D device tensors
+    # (pointers), not Python scalars, so the host never blocks on a .item() sync before this
+    # kernel launches. The int64 count is cast to fp32 to keep the divisor precision the
+    # scalar path had.
+    n_non_ignore = tl.load(n_non_ignore).to(tl.float32)
     if HAS_WEIGHT:
+        sum_non_ignore_weight = tl.load(sum_non_ignore_weight).to(tl.float32)
+        weight_sum = tl.load(weight_sum).to(tl.float32)
         weight_y = tl.load(weight_ptr + y).cast(tl.float32)
 
     # Online softmax: 2 loads + 1 store (compared with 3 loads + 1 store for the safe softmax)
@@ -401,20 +405,22 @@ def cross_entropy_forward(
     )
 
     target_mask = target != ignore_index
-    n_non_ignore = target_mask.sum().item()
+    # Keep the count as a 0-D device tensor (no .item()) so we don't force a device->host
+    # sync before launching the kernel; the kernel loads it from this pointer.
+    n_non_ignore = target_mask.sum()
     assert (target * target_mask).max() < _input.shape[-1], (
         f"Target {target.max()} is out of bounds. Expected < {_input.shape[-1]}"
     )
     assert (target * target_mask).min() >= 0, f"Target {target.min()} is out of bounds. Expected >= 0"
     sum_non_ignore_weight = n_non_ignore
-    weight_sum = 0.0
+    weight_sum = n_non_ignore  # dummy pointer; only read by the kernel when HAS_WEIGHT
     if weight is not None:
         assert weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {weight.shape}"
         assert torch.is_floating_point(weight), (
             f"If given, weight has to be a Tensor of floating point dtype. Got: {weight.dtype}"
         )
-        sum_non_ignore_weight = torch.gather(weight, dim=0, index=target.masked_select(target_mask)).sum().item()
-        weight_sum = weight.sum().item()
+        sum_non_ignore_weight = torch.gather(weight, dim=0, index=target.masked_select(target_mask)).sum()
+        weight_sum = weight.sum()
         # ensure weight is contiguous
         if weight.stride(-1) != 1:
             weight = weight.contiguous()
@@ -543,13 +549,14 @@ def _cross_entropy_backward(_input, grad_output, in_place=False):
             grad = torch.empty_like(_input)
             torch.mul(_input, grad_output.unsqueeze(dim=1), out=grad)
             _input = grad
-    # If cross entropy is the last layer, grad_output is 1.0. Skip the mul to save time
-    elif torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
-        scaled_in_place = False
-    # If reduction is ['mean', 'sum'], grad_output is just a scalar
+    # If reduction is ['mean', 'sum'], grad_output is just a scalar.
+    # When cross entropy is the last layer, grad_output is 1.0 and the multiply is a no-op;
+    # element_mul_kernel skips the work on-device in that case, so we avoid a host-side
+    # torch.equal() check that would force a device->host sync.
     # We use a Triton kernel instead of a PyTorch operation because modifying inputs in-place
     # for gradient storage and backward multiple times causes anomalies with PyTorch but not with Triton.
     else:
+        scaled_in_place = False
         BT, V = _input.shape
         n_rows = BT
         BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
@@ -641,6 +648,7 @@ class LigerCrossEntropyFunction(torch.autograd.Function):
         ctx.return_token_accuracy = return_token_accuracy
         ctx.return_predicted_tokens = return_predicted_tokens
         ctx.grad_scaled_in_place = False
+        ctx.grad_scaled_by_tensor = None
         ctx.in_place = in_place
 
         return loss, z_loss, token_accuracy, predicted_tokens
@@ -666,7 +674,13 @@ class LigerCrossEntropyFunction(torch.autograd.Function):
         if ctx.return_predicted_tokens:
             del grad_output4  # predicted_tokens is only for metrics
 
-        if ctx.grad_scaled_in_place:
+        if ctx.grad_scaled_in_place or (
+            ctx.grad_scaled_by_tensor is not None
+            and not torch.equal(
+                ctx.grad_scaled_by_tensor,
+                torch.tensor(1.0, device=ctx.grad_scaled_by_tensor.device),
+            )
+        ):
             raise RuntimeError(
                 "LigerCrossEntropyFunction computes the gradient in place and does not support a second backward "
                 "(retain_graph=True) once the saved gradient has been scaled in place (in_place=True with reduction='none', "
@@ -674,6 +688,8 @@ class LigerCrossEntropyFunction(torch.autograd.Function):
             )
         (_input,) = ctx.saved_tensors
         _input, ctx.grad_scaled_in_place = _cross_entropy_backward(_input, grad_output, ctx.in_place)
+        if grad_output.ndim == 0:
+            ctx.grad_scaled_by_tensor = grad_output
         return (
             _input,
             None,
