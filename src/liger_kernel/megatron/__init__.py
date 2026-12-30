@@ -5,6 +5,8 @@ Public API:
         LayerNormBuilder protocol.
     LigerMegatronCrossEntropy — drop-in for Megatron-LM's vocab-parallel
         cross-entropy (Megatron defaults). Supports all TP sizes.
+    LigerMegatronFusedLinearCrossEntropy — explicit pre-projection loss for
+        replicated hidden states and a sharded output weight.
     LigerMegatronSwiGLU — MLP subclass for Mode 2, replacing the fused
         gated-SiLU activation used by the dense MLP and the MoE shared
         experts. Mode 1 patches ``fused_bias_swiglu.SwiGLUFunction`` instead;
@@ -26,9 +28,13 @@ from liger_kernel.megatron.cross_entropy import LigerMegatronCrossEntropy
 from liger_kernel.megatron.monkey_patch import apply_liger_kernel_to_megatron
 from liger_kernel.megatron.rms_norm import LigerMegatronRMSNorm
 from liger_kernel.megatron.swiglu import LigerMegatronSwiGLU
+from liger_kernel.transformers.vocab_parallel_fused_linear_cross_entropy import (
+    LigerVocabParallelFusedLinearCrossEntropy as LigerMegatronFusedLinearCrossEntropy,
+)
 
 __all__ = [
     "LigerMegatronCrossEntropy",
+    "LigerMegatronFusedLinearCrossEntropy",
     "LigerMegatronRMSNorm",
     "LigerMegatronSwiGLU",
     "apply_liger_kernel_to_megatron",
