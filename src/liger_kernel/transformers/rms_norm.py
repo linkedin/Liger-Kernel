@@ -1,7 +1,17 @@
+import inspect
+
 import torch
 import torch.nn as nn
 
 from liger_kernel.ops import LigerRMSNormFunction
+
+
+def _liger_rms_norm_supports_grouped() -> bool:
+    """Whether the selected backend Function exposes the Group RMSNorm ABI."""
+    try:
+        return "n_groups" in inspect.signature(LigerRMSNormFunction.forward).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 class LigerRMSNorm(nn.Module):
@@ -178,3 +188,73 @@ class LigerRMSNormForQwen3Next(LigerRMSNorm):
         self, hidden_size, eps=1e-6, offset=1.0, casting_mode="gemma", init_fn="zeros", in_place=False, row_mode=None
     ):
         super().__init__(hidden_size, eps, offset, casting_mode, init_fn, in_place, row_mode)
+
+
+class LigerGroupRMSNorm(LigerRMSNorm):
+    """Normalize groups independently, or the entire last dimension when group_size is None."""
+
+    def __init__(self, hidden_size, group_size, **kwargs):
+        super().__init__(hidden_size, **kwargs)
+        if group_size is not None:
+            _group_count(self.weight, group_size)
+        self.group_size = group_size
+        self._liger_rms_norm_supports_grouped = _liger_rms_norm_supports_grouped()
+
+    @property
+    def eps(self):
+        return self.variance_epsilon
+
+    @eps.setter
+    def eps(self, value):
+        self.variance_epsilon = value
+
+    def forward(self, hidden_states):
+        # HF instances expose mutable eps and group_size. Recompute the count after changes.
+        args = (hidden_states, self.weight, self.eps, self.offset, self.casting_mode, self.in_place, self.row_mode)
+        if self.group_size is None:
+            return LigerRMSNormFunction.apply(*args)
+        if not self._liger_rms_norm_supports_grouped:
+            raise RuntimeError("The selected RMSNorm backend does not support Group RMSNorm.")
+        return LigerRMSNormFunction.apply(*args, _group_count(self.weight, self.group_size))
+
+    def extra_repr(self):
+        return (
+            f"weight_shape={tuple(self.weight.shape) if self.weight is not None else None}, "
+            f"eps={self.eps}, offset={self.offset}, in_place={self.in_place}, "
+            f"row_mode={self.row_mode}, group_size={self.group_size}"
+        )
+
+
+def _group_count(weight, group_size):
+    if weight is None:
+        raise ValueError("group_size requires elementwise_affine=True.")
+    if not isinstance(group_size, int) or group_size <= 0:
+        raise ValueError(f"group_size must be a positive integer, got {group_size}.")
+    if weight.numel() % group_size:
+        raise ValueError(f"hidden_size ({weight.numel()}) must be divisible by group_size ({group_size}).")
+    return weight.numel() // group_size
+
+
+class LigerRMSNormForQwen4Exp(LigerGroupRMSNorm):
+    """Qwen4Exp uses a zero-initialized weight and computes (1 + weight) * norm in FP32."""
+
+    def __init__(self, dim=None, group_size=None, eps=1e-6, *, hidden_size=None):
+        # Transformers renamed dim to hidden_size. Support both keyword spellings.
+        if (dim is None) == (hidden_size is None):
+            raise TypeError("Specify exactly one of dim or hidden_size.")
+        super().__init__(
+            dim if dim is not None else hidden_size,
+            group_size,
+            eps=eps,
+            offset=1.0,
+            casting_mode="gemma",
+            init_fn="zeros",
+            in_place=False,
+        )
+
+
+def liger_qwen4_exp_rms_norm_forward(self, hidden_states):
+    """Dispatch on the current group size when the backend only supports ordinary RMSNorm."""
+    if self.group_size is not None:
+        return self._liger_qwen4_exp_native_rms_norm_forward(hidden_states)
+    return LigerRMSNormFunction.apply(hidden_states, self.weight, self.eps, 1.0, "gemma", False, None)

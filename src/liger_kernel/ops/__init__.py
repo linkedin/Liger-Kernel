@@ -66,6 +66,8 @@ from liger_kernel.ops.fused_linear_score_centering import LigerFusedLinearScoreC
 from liger_kernel.ops.fused_linear_score_centering import fused_linear_score_centering  # noqa: F401
 from liger_kernel.ops.fused_moe import LigerFusedMoEFunction  # noqa: F401
 from liger_kernel.ops.fused_neighborhood_attention import LigerFusedNeighborhoodAttentionFunction  # noqa: F401
+from liger_kernel.ops.gated_residual import LigerGatedResidualReadFunction  # noqa: F401
+from liger_kernel.ops.gated_residual import LigerGatedResidualWriteFunction  # noqa: F401
 from liger_kernel.ops.geglu import LigerGELUMulFunction  # noqa: F401
 from liger_kernel.ops.geglu import geglu_backward  # noqa: F401
 from liger_kernel.ops.geglu import geglu_forward  # noqa: F401
