@@ -25,6 +25,8 @@ real assertion failure is never turned into a skip.
 
 from __future__ import annotations
 
+import math
+
 from typing import Optional
 
 import pytest
@@ -184,7 +186,8 @@ def _ref_jsd(log_q, log_p, shift_labels, beta, ignore_index):
         loss = torch.exp(lq) * (lq - lp)
     else:
         m = beta * torch.exp(lp) + (1.0 - beta) * torch.exp(lq)
-        log_m = torch.log(m)
+        # Not log(m): m underflows to 0 when both probabilities are tiny.
+        log_m = torch.logaddexp(lp + math.log(beta), lq + math.log(1.0 - beta))
         loss = beta * torch.exp(lp) * lp + (1.0 - beta) * torch.exp(lq) * lq - m * log_m
     if shift_labels is not None:
         mask = (shift_labels != ignore_index).unsqueeze(-1).float()
@@ -268,6 +271,34 @@ def test_jsd_fwd_bwd_parity(dtype, beta):
     ref.backward()
     _assert_close(out, ref, tols["atol_fwd"], tols["rtol_fwd"], f"jsd/{dtype}/beta={beta} fwd")
     _assert_close(lq.grad, lqr.grad, tols["atol_bwd"], tols["rtol_bwd"], f"jsd/{dtype}/beta={beta} dx")
+
+
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("beta", [0.1, 0.5, 0.9])
+def test_jsd_low_probability_vocab_is_finite(dtype, beta):
+    """Tokens whose probability underflows to 0 in both distributions must not
+    turn the loss or the gradient into NaN."""
+    ci = _cutile_impl("jsd")
+    BT, V = 16, 5000  # two chunks; the second one holds only underflowed tokens
+    tols = _tols("jsd", ci, dtype)
+    g = torch.Generator(device="cpu").manual_seed(0)
+    student, teacher = torch.randn(2, BT, V, generator=g).to("cuda")
+    student[:, 2048:] -= 120.0
+    teacher[:, 2048:] -= 120.0
+    lq0 = student.log_softmax(-1).to(dtype)
+    lp = teacher.log_softmax(-1).to(dtype)
+
+    lq = lq0.clone().requires_grad_(True)
+    out = F.jsd(lq, lp, None, beta=beta, ignore_index=-100, impl=ci)
+    out.backward()
+    assert torch.isfinite(out)
+    assert torch.isfinite(lq.grad).all()
+
+    lqr = lq0.clone().requires_grad_(True)
+    ref = _ref_jsd(lqr, lp, None, beta, -100)
+    ref.backward()
+    _assert_close(out, ref, tols["atol_fwd"], tols["rtol_fwd"], f"jsd-underflow/{dtype}/beta={beta} fwd")
+    _assert_close(lq.grad, lqr.grad, tols["atol_bwd"], tols["rtol_bwd"], f"jsd-underflow/{dtype}/beta={beta} dx")
 
 
 # ===========================================================================
