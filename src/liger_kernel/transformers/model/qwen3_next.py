@@ -1,4 +1,3 @@
-from typing import TYPE_CHECKING
 from typing import List
 from typing import Optional
 from typing import Union
@@ -6,9 +5,7 @@ from typing import Union
 import torch
 
 from transformers.modeling_outputs import MoeModelOutputWithPast
-
-if TYPE_CHECKING:
-    from transformers.models.qwen3_next.modeling_qwen3_next import load_balancing_loss_func
+from transformers.models.qwen3_next.modeling_qwen3_next import load_balancing_loss_func
 
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss
 from liger_kernel.transformers.model.loss_utils import unpack_cross_entropy_result
@@ -131,8 +128,8 @@ def lce_forward(
             self.num_experts_per_tok,
             attention_mask,
         )
-        if labels is not None:
-            loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
+        if loss is not None:
+            loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
 
     if not return_dict:
         output = (logits,) + outputs[1:]
