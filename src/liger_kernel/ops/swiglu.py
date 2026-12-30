@@ -229,6 +229,11 @@ def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
         return a.view(*ori_shape), b.view(*ori_shape)
 
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
+    # a and b are overwritten in place. Avoid duplicate readers both across
+    # warps and within a warp for rows shorter than 32 columns.
+    if BLOCK_SIZE < 128 and a.is_cuda and torch.version.hip is None:
+        BLOCK_SIZE = max(BLOCK_SIZE, 32)
+        num_warps = BLOCK_SIZE // 32
 
     with device_context(a.device):
         _swiglu_backward_kernel[(n_rows,)](
