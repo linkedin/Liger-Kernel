@@ -368,3 +368,45 @@ def test_gemma4_mlp_no_doubling_when_zero_kv_shared():
     for layer_idx in [0, 15, 31]:
         mlp = LigerGEGLUMLPForGemma4(cfg, layer_idx=layer_idx)
         assert mlp.intermediate_size == cfg.intermediate_size
+
+
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            1e-2,
+            1e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+def test_geglu_wide_hidden_dim(dtype, atol, rtol):
+    """1D flat tiling supports feature dims > 65536 (e.g., double-wide MLPs)."""
+    a = torch.randn(2, 73728, device=device, dtype=dtype, requires_grad=True)
+    b = torch.randn(2, 73728, device=device, dtype=dtype, requires_grad=True)
+
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    y = liger_geglu(a=a, b=b)
+    y_ref = torch.nn.functional.gelu(a_ref.float(), approximate="tanh").to(dtype) * b_ref
+    assert torch.allclose(y, y_ref, atol=atol, rtol=rtol)
+
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    y_ref.backward(dy)
+    assert torch.allclose(a.grad, a_ref.grad, atol=atol, rtol=rtol)
+    assert torch.allclose(b.grad, b_ref.grad, atol=atol, rtol=rtol)
+
+
+def test_geglu_empty_tensor():
+    """Empty contiguous tensors should return empty outputs and grads without error."""
+    a = torch.empty(0, 1024, device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.empty(0, 1024, device=device, dtype=torch.float32, requires_grad=True)
+    y = liger_geglu(a=a, b=b)
+    assert y.shape == (0, 1024)
+    y.backward(torch.empty_like(y))
+    assert a.grad.shape == (0, 1024)
+    assert b.grad.shape == (0, 1024)
