@@ -35,6 +35,7 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from liger_kernel.megatron import LigerMegatronCrossEntropy
+from liger_kernel.ops.vocab_parallel_cross_entropy import LigerVocabParallelCEFunction
 from liger_kernel.transformers import LigerVocabParallelCrossEntropy
 from liger_kernel.utils import infer_device
 from test.utils import COLLAPSE_DTYPES
@@ -198,6 +199,85 @@ def test_vp_class_respects_label_smoothing(label_smoothing):
     ref.sum().backward()
     got.sum().backward()
     assert_verbose_allclose(h_got.grad.float(), h_ref.grad.float(), atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-4),
+        pytest.param(
+            torch.bfloat16,
+            1e-2,
+            1e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
+def test_vp_class_retain_graph_repeated_backward(dtype, atol, rtol, label_smoothing):
+    """Repeated backward calls with retain_graph=True must not corrupt saved exp_buf."""
+    s, b, v = 8, 2, 128
+    ce = LigerVocabParallelCrossEntropy(ignore_index=-100, label_smoothing=label_smoothing)
+
+    base = torch.randn(s, b, v, device=device, dtype=dtype) * 0.5
+    target = torch.randint(0, v, (s, b), device=device, dtype=torch.long)
+    _assign_ignore_index(target, -100, frac=0.25)
+
+    h_ref = base.detach().clone().requires_grad_(True)
+    h_got = base.detach().clone().requires_grad_(True)
+
+    ref = _reference_pytorch_loss(h_ref, target, ignore_index=-100, label_smoothing=label_smoothing)
+    got = ce(h_got, target)
+    assert_verbose_allclose(got.float(), ref.float(), atol=atol, rtol=rtol)
+
+    for scale, retain in [(1.0, True), (2.5, True), (1.0, False)]:
+        h_ref.grad = None
+        h_got.grad = None
+        grad_out = torch.full_like(ref, scale)
+        ref.backward(gradient=grad_out, retain_graph=retain)
+        got.backward(gradient=grad_out, retain_graph=retain)
+        assert_verbose_allclose(h_got.grad.float(), h_ref.grad.float(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-4),
+        pytest.param(
+            torch.bfloat16,
+            1e-2,
+            1e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
+def test_vp_class_ignore_index_none(dtype, atol, rtol, label_smoothing):
+    """ignore_index=None must compile and run without treating target 0 as ignored."""
+    s, b, v = 8, 2, 128
+    ce = LigerVocabParallelCrossEntropy(ignore_index=None, label_smoothing=label_smoothing)
+
+    base = torch.randn(s, b, v, device=device, dtype=dtype) * 0.5
+    target = torch.randint(0, v, (s, b), device=device, dtype=torch.long)
+    target.view(-1)[: (s * b) // 4] = 0
+
+    h_ref = base.detach().clone().requires_grad_(True)
+    h_got = base.detach().clone().requires_grad_(True)
+    h_fn = base.detach().clone().requires_grad_(True)
+
+    ref = _reference_pytorch_loss(h_ref, target, ignore_index=-100, label_smoothing=label_smoothing)
+    got = ce(h_got, target)
+    fn_out = LigerVocabParallelCEFunction.apply(h_fn, target, None, None, label_smoothing, "pytorch", "global")
+
+    assert_verbose_allclose(got.float(), ref.float(), atol=atol, rtol=rtol)
+    assert_verbose_allclose(fn_out.float(), ref.float(), atol=atol, rtol=rtol)
+    assert (got[target == 0] > 0).all()
+
+    ref.sum().backward()
+    got.sum().backward()
+    fn_out.sum().backward()
+    assert_verbose_allclose(h_got.grad.float(), h_ref.grad.float(), atol=atol, rtol=rtol)
+    assert_verbose_allclose(h_fn.grad.float(), h_ref.grad.float(), atol=atol, rtol=rtol)
 
 
 # ===========================================================================

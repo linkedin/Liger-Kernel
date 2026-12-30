@@ -8,7 +8,7 @@ Python-level AllReduce that vocab-parallel CE needs:
     Python:                   AllReduce(SUM) x2 (no-op at TP=1)
                               loss = log(sum_exp_global) - predicted_global
                               optional label-smoothing adjustment
-    Kernel 2 (backward grad): exp(shifted) / sum_exp_global -> softmax, write grad in-place
+    Kernel 2 (backward grad): exp(shifted) / sum_exp_global -> softmax, write grad to output buffer
 
 At TP=1 the same kernels run with no AllReduces (single-rank group is skipped at the
 Python wrapper level), so this is a single code path for any TP size.
@@ -70,6 +70,7 @@ def liger_vocab_parallel_ce_forward_kernel(
     ignore_index,  # int — target value that means "skip this position"
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL_SMOOTHING: tl.constexpr = False,
+    HAS_IGNORE_INDEX: tl.constexpr = True,
 ):
     """Per-token forward stats. One program per row.
 
@@ -82,7 +83,7 @@ def liger_vocab_parallel_ce_forward_kernel(
     EXP_ptr += program_id * EXP_stride
 
     y_global = tl.load(Y_ptr + program_id)
-    if y_global == ignore_index:
+    if HAS_IGNORE_INDEX and y_global == ignore_index:
         tl.store(pred_ptr + program_id, 0.0)
         tl.store(sum_exp_ptr + program_id, 1.0)
         tl.store(sum_exp_others_ptr + program_id, 0.0)
@@ -127,8 +128,10 @@ def liger_vocab_parallel_ce_forward_kernel(
 
 @triton.jit
 def liger_vocab_parallel_ce_backward_kernel(
-    EXP_ptr,  # [BT, V_local] exp(shifted) from kernel 1; receives grad in-place
+    EXP_ptr,  # [BT, V_local] exp(shifted) from kernel 1 — READ-ONLY
     EXP_stride,
+    GRAD_ptr,  # [BT, V_local] OUT: gradient w.r.t. logits (input dtype)
+    GRAD_stride,
     sum_exp_ptr,  # [BT] fp32 sum_exp_global (post-AllReduce on TP>1)
     sum_exp_others_ptr,  # [BT] fp32 sum_exp_global without the target term
     Y_ptr,  # [BT] int64 GLOBAL target indices
@@ -140,6 +143,7 @@ def liger_vocab_parallel_ce_backward_kernel(
     eps_eff,  # scalar = alpha_eff / K (K = V_local or V_global per mode)
     HAS_LABEL_SMOOTHING: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    HAS_IGNORE_INDEX: tl.constexpr = True,
 ):
     """Per-token backward grad. One program per row.
 
@@ -149,14 +153,15 @@ def liger_vocab_parallel_ce_backward_kernel(
     """
     program_id = tl.program_id(0).to(tl.int64)
     EXP_ptr += program_id * EXP_stride
+    GRAD_ptr += program_id * GRAD_stride
 
     y_global = tl.load(Y_ptr + program_id)
-    if y_global == ignore_index:
+    if HAS_IGNORE_INDEX and y_global == ignore_index:
         # Ignored: gradient w.r.t. logits is 0 regardless of upstream grad_output
         # (because loss was 0 in forward).
         for i in range(0, n_cols, BLOCK_SIZE):
             X_offsets = i + tl.arange(0, BLOCK_SIZE)
-            tl.store(EXP_ptr + X_offsets, 0.0, mask=X_offsets < n_cols)
+            tl.store(GRAD_ptr + X_offsets, 0.0, mask=X_offsets < n_cols)
         return
 
     target_off_rank = (y_global < vocab_start) | (y_global >= vocab_start + n_cols)
@@ -183,7 +188,7 @@ def liger_vocab_parallel_ce_backward_kernel(
             grad_block = tl.where(is_target, grad_target, grad_block)
 
         grad_block = grad_block * grad_out
-        tl.store(EXP_ptr + X_offsets, grad_block, mask=col_mask)
+        tl.store(GRAD_ptr + X_offsets, grad_block, mask=col_mask)
 
 
 def _get_num_warps(block_size: int) -> int:
@@ -216,8 +221,9 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
 
     Backward layout:
       1. Kernel 2 reads exp(shifted), normalizes by sum_exp_global, subtracts the
-         one-hot target on the owning rank, scales by grad_output, writes grad in-place
-         to the buffer it consumed. No AllReduce needed.
+         one-hot target on the owning rank, scales by grad_output, and writes grad
+         to a separate output buffer in the input dtype (preserving exp_buf for
+         retain_graph=True). No AllReduce needed.
 
     All AllReduces are skipped when ``tp_group`` is None or has size 1, so the same
     code path serves TP=1 and TP>1.
@@ -229,7 +235,7 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
         vocab_parallel_logits: torch.Tensor,
         target: torch.Tensor,
         tp_group,
-        ignore_index: int,
+        ignore_index: int | None,
         label_smoothing: float,
         label_smoothing_formula: str,
         label_smoothing_mode: str,
@@ -279,6 +285,9 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
         block_size = _select_block_size(v_local)
         num_warps = _get_num_warps(block_size)
 
+        has_ignore_index = ignore_index is not None
+        kernel_ignore_index = ignore_index if has_ignore_index else 0
+
         x_2d = x.view(BT, v_local)
         liger_vocab_parallel_ce_forward_kernel[(BT,)](
             X_ptr=x_2d,
@@ -292,9 +301,10 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
             sum_exp_others_ptr=sum_exp_others_local,
             vocab_start=vocab_start,
             n_cols=v_local,
-            ignore_index=ignore_index,
+            ignore_index=kernel_ignore_index,
             BLOCK_SIZE=block_size,
             HAS_LABEL_SMOOTHING=label_smoothing > 0,
+            HAS_IGNORE_INDEX=has_ignore_index,
             num_warps=num_warps,
         )
 
@@ -344,7 +354,8 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
         ctx.has_smoothing = bool(label_smoothing > 0)
         ctx.vocab_start = vocab_start
         ctx.v_local = v_local
-        ctx.ignore_index = ignore_index
+        ctx.has_ignore_index = has_ignore_index
+        ctx.ignore_index = kernel_ignore_index
         ctx.orig_dtype = vocab_parallel_logits.dtype
         ctx.orig_shape = (s, b)
         ctx.block_size = block_size
@@ -356,12 +367,15 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
         exp_buf, sum_exp_global, sum_exp_others_global, flat_target = ctx.saved_tensors
 
         grad_out_flat = grad_output.contiguous().reshape(-1).to(torch.float32)
+        grad_buf = torch.empty_like(exp_buf, dtype=ctx.orig_dtype)
         BT = exp_buf.size(0)
         num_warps = _get_num_warps(ctx.block_size)
 
         liger_vocab_parallel_ce_backward_kernel[(BT,)](
             EXP_ptr=exp_buf,
             EXP_stride=exp_buf.stride(0),
+            GRAD_ptr=grad_buf,
+            GRAD_stride=grad_buf.stride(0),
             sum_exp_ptr=sum_exp_global,
             sum_exp_others_ptr=sum_exp_others_global,
             Y_ptr=flat_target,
@@ -373,11 +387,12 @@ class LigerVocabParallelCEFunction(torch.autograd.Function):
             eps_eff=ctx.eps_eff,
             HAS_LABEL_SMOOTHING=ctx.has_smoothing,
             BLOCK_SIZE=ctx.block_size,
+            HAS_IGNORE_INDEX=ctx.has_ignore_index,
             num_warps=num_warps,
         )
 
         s, b = ctx.orig_shape
-        grad_input = exp_buf.to(ctx.orig_dtype).view(s, b, ctx.v_local)
+        grad_input = grad_buf.view(s, b, ctx.v_local)
         # 7 inputs to forward → 7 returns from backward (only the logits tensor has grad)
         return (grad_input, None, None, None, None, None, None)
 
