@@ -431,6 +431,7 @@ def _mhc_split_sinkhorn_fwd_kernel(
     post_mult: tl.constexpr,
     TMAX: tl.constexpr,
     STORE_HIST: tl.constexpr,
+    BLOCK_HC: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if pid >= N:
@@ -441,13 +442,14 @@ def _mhc_split_sinkhorn_fwd_kernel(
     alpha_post = tl.load(alpha_post_ptr).to(tl.float32)
     alpha_res = tl.load(alpha_res_ptr).to(tl.float32)
 
-    # --- Pre/post logits
-    j = tl.arange(0, HC)
-    mix_pre = tl.load(mix_ptr + pid * stride_mn + j * stride_mm).to(tl.float32)
-    mix_post = tl.load(mix_ptr + pid * stride_mn + (HC + j) * stride_mm).to(tl.float32)
+    # --- Pre/post logits (BLOCK_HC = next power of two >= HC; lanes >= HC are masked)
+    j = tl.arange(0, BLOCK_HC)
+    mask_j = j < HC
+    mix_pre = tl.load(mix_ptr + pid * stride_mn + j * stride_mm, mask=mask_j, other=0.0).to(tl.float32)
+    mix_post = tl.load(mix_ptr + pid * stride_mn + (HC + j) * stride_mm, mask=mask_j, other=0.0).to(tl.float32)
 
-    b_pre = tl.load(b_ptr + j).to(tl.float32)
-    b_post = tl.load(b_ptr + (HC + j)).to(tl.float32)
+    b_pre = tl.load(b_ptr + j, mask=mask_j, other=0.0).to(tl.float32)
+    b_post = tl.load(b_ptr + (HC + j), mask=mask_j, other=0.0).to(tl.float32)
 
     pre_logits = mix_pre * alpha_pre + b_pre
     post_logits = mix_post * alpha_post + b_post
@@ -455,47 +457,52 @@ def _mhc_split_sinkhorn_fwd_kernel(
     pre = tl.sigmoid(pre_logits) + pre_eps
     post = tl.sigmoid(post_logits) * post_mult
 
-    tl.store(hpre_ptr + pid * stride_hp_n + j * stride_hp_h, pre)
-    tl.store(hpost_ptr + pid * stride_hq_n + j * stride_hq_h, post)
+    tl.store(hpre_ptr + pid * stride_hp_n + j * stride_hp_h, pre, mask=mask_j)
+    tl.store(hpost_ptr + pid * stride_hq_n + j * stride_hq_h, post, mask=mask_j)
 
-    # --- Residual logits matrix [HC, HC]
-    rows = tl.arange(0, HC)[:, None]
-    cols = tl.arange(0, HC)[None, :]
-    flat = rows * HC + cols  # [HC,HC]
+    # --- Residual logits matrix [HC, HC], padded to [BLOCK_HC, BLOCK_HC]
+    rows = tl.arange(0, BLOCK_HC)[:, None]
+    cols = tl.arange(0, BLOCK_HC)[None, :]
+    mask = (rows < HC) & (cols < HC)
+    flat = rows * HC + cols  # [BLOCK_HC,BLOCK_HC]
 
-    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm).to(tl.float32)
-    b_res = tl.load(b_ptr + (2 * HC + flat)).to(tl.float32)
+    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm, mask=mask, other=0.0).to(tl.float32)
+    b_res = tl.load(b_ptr + (2 * HC + flat), mask=mask, other=0.0).to(tl.float32)
 
-    logits = mix_res * alpha_res + b_res
+    # Padded entries are -inf here and exactly 0 in every matrix below, so they never enter a row or column sum.
+    logits = tl.where(mask, mix_res * alpha_res + b_res, float("-inf"))
 
     # Sinkhorn: initial row-softmax (stable) then alternating row/col norms.
     row_max = tl.max(logits, axis=1)
+    row_max = tl.where(tl.arange(0, BLOCK_HC) < HC, row_max, 0.0)
     e = tl.exp(logits - row_max[:, None])
     row_sum = tl.sum(e, axis=1)
-    mat = e / row_sum[:, None] + sinkhorn_eps
+    mat = tl.where(mask, e / row_sum[:, None] + sinkhorn_eps, 0.0)
 
     col_sum = tl.sum(mat, axis=0)
-    mat = mat / (col_sum[None, :] + sinkhorn_eps)
+    mat = tl.where(mask, mat / (col_sum[None, :] + sinkhorn_eps), 0.0)
 
     if STORE_HIST:
         tl.store(
             hist_ptr + pid * stride_hn + 0 * stride_ht + rows * stride_hi + cols * stride_hj,
             mat,
+            mask=mask,
         )
 
     for t in tl.static_range(0, TMAX - 1):
         row_sum = tl.sum(mat, axis=1)
-        mat = mat / (row_sum[:, None] + sinkhorn_eps)
+        mat = tl.where(mask, mat / (row_sum[:, None] + sinkhorn_eps), 0.0)
         col_sum = tl.sum(mat, axis=0)
-        mat = mat / (col_sum[None, :] + sinkhorn_eps)
+        mat = tl.where(mask, mat / (col_sum[None, :] + sinkhorn_eps), 0.0)
         if STORE_HIST:
             tl.store(
                 hist_ptr + pid * stride_hn + (t + 1) * stride_ht + rows * stride_hi + cols * stride_hj,
                 mat,
+                mask=mask,
             )
 
     # Store h_res [N, HC, HC] (row-major: out, in)
-    tl.store(hres_ptr + pid * stride_hr_n + rows * stride_hr_i + cols * stride_hr_j, mat)
+    tl.store(hres_ptr + pid * stride_hr_n + rows * stride_hr_i + cols * stride_hr_j, mat, mask=mask)
 
 
 @triton.jit
@@ -517,6 +524,7 @@ def _mhc_sinkhorn_bwd_kernel(
     alpha_res_ptr,
     sinkhorn_eps: tl.constexpr,
     TMAX: tl.constexpr,
+    BLOCK_HC: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if pid >= N:
@@ -524,28 +532,32 @@ def _mhc_sinkhorn_bwd_kernel(
 
     alpha_res = tl.load(alpha_res_ptr).to(tl.float32)
 
-    rows = tl.arange(0, HC)[:, None]
-    cols = tl.arange(0, HC)[None, :]
+    rows = tl.arange(0, BLOCK_HC)[:, None]
+    cols = tl.arange(0, BLOCK_HC)[None, :]
+    mask = (rows < HC) & (cols < HC)
     flat = rows * HC + cols
 
-    # Rebuild logits
-    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm).to(tl.float32)
-    b_res = tl.load(b_ptr + (2 * HC + flat)).to(tl.float32)
-    logits = mix_res * alpha_res + b_res
+    # Rebuild logits (padded entries: -inf, then 0 in every matrix and gradient below)
+    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm, mask=mask, other=0.0).to(tl.float32)
+    b_res = tl.load(b_ptr + (2 * HC + flat), mask=mask, other=0.0).to(tl.float32)
+    logits = tl.where(mask, mix_res * alpha_res + b_res, float("-inf"))
 
     # Forward recompute (no lists) and backward with recompute per step.
     row_max = tl.max(logits, axis=1)
+    row_max = tl.where(tl.arange(0, BLOCK_HC) < HC, row_max, 0.0)
     e = tl.exp(logits - row_max[:, None])
     row_sum0 = tl.sum(e, axis=1)
-    p = e / row_sum0[:, None]  # softmax, row-wise
-    p_eps = p + sinkhorn_eps
+    p = tl.where(mask, e / row_sum0[:, None], 0.0)  # softmax, row-wise
+    p_eps = tl.where(mask, p + sinkhorn_eps, 0.0)
 
     col_sum0 = tl.sum(p_eps, axis=0)
-    mat0 = p_eps / (col_sum0[None, :] + sinkhorn_eps)
+    mat0 = tl.where(mask, p_eps / (col_sum0[None, :] + sinkhorn_eps), 0.0)
 
     # Start backward from grad_out
     g = tl.load(
         grad_out_ptr + pid * stride_go_n + rows * stride_go_i + cols * stride_go_j,
+        mask=mask,
+        other=0.0,
     ).to(tl.float32)
 
     # Reverse iterations (TMAX-1 .. 1), recomputing mat_t, rs_t, cs_t
@@ -557,9 +569,9 @@ def _mhc_sinkhorn_bwd_kernel(
 
         for s in tl.static_range(1, TMAX):
             rs = tl.sum(mat, axis=1)
-            mat = mat / (rs[:, None] + sinkhorn_eps)
+            mat = tl.where(mask, mat / (rs[:, None] + sinkhorn_eps), 0.0)
             cs = tl.sum(mat, axis=0)
-            mat = mat / (cs[None, :] + sinkhorn_eps)
+            mat = tl.where(mask, mat / (cs[None, :] + sinkhorn_eps), 0.0)
             if s == t:
                 mat_t = mat
                 rs_t = rs
@@ -567,23 +579,23 @@ def _mhc_sinkhorn_bwd_kernel(
 
         denom_col = cs_t + sinkhorn_eps  # [HC]
         dot_col = tl.sum(g * mat_t, axis=0)  # [HC]
-        g_row = (g - dot_col[None, :]) / denom_col[None, :]
+        g_row = tl.where(mask, (g - dot_col[None, :]) / denom_col[None, :], 0.0)
 
         m_row = mat_t * denom_col[None, :]  # invert col norm: m_row = m_out * denom
         denom_row = rs_t + sinkhorn_eps
         dot_row = tl.sum(g_row * m_row, axis=1)
-        g = (g_row - dot_row[:, None]) / denom_row[:, None]
+        g = tl.where(mask, (g_row - dot_row[:, None]) / denom_row[:, None], 0.0)
 
     # Undo initial col norm (t=0)
     denom_col0 = col_sum0 + sinkhorn_eps
     dot_col0 = tl.sum(g * mat0, axis=0)
-    g_p = (g - dot_col0[None, :]) / denom_col0[None, :]
+    g_p = tl.where(mask, (g - dot_col0[None, :]) / denom_col0[None, :], 0.0)
 
     # Softmax backward on rows: p * (g_p - sum(g_p * p))
     dot_soft = tl.sum(g_p * p, axis=1)
     grad_logits = p * (g_p - dot_soft[:, None])
 
-    tl.store(grad_logits_ptr + pid * stride_gl_n + rows * stride_gl_i + cols * stride_gl_j, grad_logits)
+    tl.store(grad_logits_ptr + pid * stride_gl_n + rows * stride_gl_i + cols * stride_gl_j, grad_logits, mask=mask)
 
 
 @triton.jit
@@ -610,6 +622,7 @@ def _mhc_sinkhorn_bwd_hist_kernel(
     alpha_res_ptr,
     sinkhorn_eps: tl.constexpr,
     TMAX: tl.constexpr,
+    BLOCK_HC: tl.constexpr,
 ):
     pid = tl.program_id(0)
     if pid >= N:
@@ -617,60 +630,66 @@ def _mhc_sinkhorn_bwd_hist_kernel(
 
     alpha_res = tl.load(alpha_res_ptr).to(tl.float32)
 
-    rows = tl.arange(0, HC)[:, None]
-    cols = tl.arange(0, HC)[None, :]
+    rows = tl.arange(0, BLOCK_HC)[:, None]
+    cols = tl.arange(0, BLOCK_HC)[None, :]
+    mask = (rows < HC) & (cols < HC)
     flat = rows * HC + cols
 
-    # Rebuild logits
-    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm).to(tl.float32)
-    b_res = tl.load(b_ptr + (2 * HC + flat)).to(tl.float32)
-    logits = mix_res * alpha_res + b_res
+    # Rebuild logits (padded entries: -inf, then 0 in every matrix and gradient below)
+    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm, mask=mask, other=0.0).to(tl.float32)
+    b_res = tl.load(b_ptr + (2 * HC + flat), mask=mask, other=0.0).to(tl.float32)
+    logits = tl.where(mask, mix_res * alpha_res + b_res, float("-inf"))
 
     # Initial row-softmax
     row_max = tl.max(logits, axis=1)
+    row_max = tl.where(tl.arange(0, BLOCK_HC) < HC, row_max, 0.0)
     e = tl.exp(logits - row_max[:, None])
     row_sum0 = tl.sum(e, axis=1)
-    p = e / row_sum0[:, None]
-    p_eps = p + sinkhorn_eps
+    p = tl.where(mask, e / row_sum0[:, None], 0.0)
+    p_eps = tl.where(mask, p + sinkhorn_eps, 0.0)
 
     col_sum0 = tl.sum(p_eps, axis=0)
-    mat0 = p_eps / (col_sum0[None, :] + sinkhorn_eps)
+    mat0 = tl.where(mask, p_eps / (col_sum0[None, :] + sinkhorn_eps), 0.0)
 
     # Start backward from grad_out
     g = tl.load(
         grad_out_ptr + pid * stride_go_n + rows * stride_go_i + cols * stride_go_j,
+        mask=mask,
+        other=0.0,
     ).to(tl.float32)
 
     # Reverse iterations (TMAX-1 .. 1) using stored mats
     for t in tl.static_range(TMAX - 1, 0, -1):
-        mat_t = tl.load(hist_ptr + pid * stride_hn + t * stride_ht + rows * stride_hi + cols * stride_hj).to(tl.float32)
-        mat_prev = tl.load(hist_ptr + pid * stride_hn + (t - 1) * stride_ht + rows * stride_hi + cols * stride_hj).to(
-            tl.float32
-        )
+        mat_t = tl.load(
+            hist_ptr + pid * stride_hn + t * stride_ht + rows * stride_hi + cols * stride_hj, mask=mask, other=0.0
+        ).to(tl.float32)
+        mat_prev = tl.load(
+            hist_ptr + pid * stride_hn + (t - 1) * stride_ht + rows * stride_hi + cols * stride_hj, mask=mask, other=0.0
+        ).to(tl.float32)
 
         row_sum = tl.sum(mat_prev, axis=1)
-        mat_row = mat_prev / (row_sum[:, None] + sinkhorn_eps)
+        mat_row = tl.where(mask, mat_prev / (row_sum[:, None] + sinkhorn_eps), 0.0)
         col_sum = tl.sum(mat_row, axis=0)
         denom_col = col_sum + sinkhorn_eps
 
         dot_col = tl.sum(g * mat_t, axis=0)
-        g_row = (g - dot_col[None, :]) / denom_col[None, :]
+        g_row = tl.where(mask, (g - dot_col[None, :]) / denom_col[None, :], 0.0)
 
         m_row = mat_t * denom_col[None, :]
         denom_row = row_sum + sinkhorn_eps
         dot_row = tl.sum(g_row * m_row, axis=1)
-        g = (g_row - dot_row[:, None]) / denom_row[:, None]
+        g = tl.where(mask, (g_row - dot_row[:, None]) / denom_row[:, None], 0.0)
 
     # Undo initial col norm (t=0)
     denom_col0 = col_sum0 + sinkhorn_eps
     dot_col0 = tl.sum(g * mat0, axis=0)
-    g_p = (g - dot_col0[None, :]) / denom_col0[None, :]
+    g_p = tl.where(mask, (g - dot_col0[None, :]) / denom_col0[None, :], 0.0)
 
     # Softmax backward on rows: p * (g_p - sum(g_p * p))
     dot_soft = tl.sum(g_p * p, axis=1)
     grad_logits = p * (g_p - dot_soft[:, None])
 
-    tl.store(grad_logits_ptr + pid * stride_gl_n + rows * stride_gl_i + cols * stride_gl_j, grad_logits)
+    tl.store(grad_logits_ptr + pid * stride_gl_n + rows * stride_gl_i + cols * stride_gl_j, grad_logits, mask=mask)
 
 
 def mhc_split_sinkhorn_fwd(
@@ -754,6 +773,7 @@ def mhc_split_sinkhorn_fwd(
         post_mult=post_mult,
         TMAX=tmax,
         STORE_HIST=return_hist,
+        BLOCK_HC=triton.next_power_of_2(HC),
         num_warps=num_warps,
     )
     if return_hist:
@@ -820,6 +840,7 @@ def mhc_sinkhorn_bwd(
             alpha_res_ptr=alpha_res_c,
             sinkhorn_eps=sinkhorn_eps,
             TMAX=tmax,
+            BLOCK_HC=triton.next_power_of_2(HC),
             num_warps=num_warps,
         )
     else:
@@ -841,6 +862,7 @@ def mhc_sinkhorn_bwd(
             alpha_res_ptr=alpha_res_c,
             sinkhorn_eps=sinkhorn_eps,
             TMAX=tmax,
+            BLOCK_HC=triton.next_power_of_2(HC),
             num_warps=num_warps,
         )
     return out_grad_logits
@@ -1073,6 +1095,7 @@ def _mhc_post_res_fwd_kernel(
     stride_oc: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    BLOCK_HC: tl.constexpr,
 ):
     pid_n = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1)
@@ -1086,10 +1109,10 @@ def _mhc_post_res_fwd_kernel(
         other=0.0,
     ).to(tl.float32)
 
-    o2 = tl.arange(0, HC)[:, None]  # [HC,1]
+    o2 = tl.arange(0, BLOCK_HC)[:, None]  # [BLOCK_HC,1]; streams >= HC are masked
     hpost = tl.load(
         hpost_ptr + n_offs[None, :] * stride_hpn + o2 * stride_hph,
-        mask=(n_offs[None, :] < N),
+        mask=(o2 < HC) & (n_offs[None, :] < N),
         other=0.0,
     ).to(tl.float32)  # [HC, BN]
 
@@ -1104,18 +1127,18 @@ def _mhc_post_res_fwd_kernel(
         ).to(tl.float32)  # [BN, BC]
         w = tl.load(
             hres_ptr + n_offs[None, :] * stride_hrn + o2 * stride_hri + i * stride_hrj,
-            mask=(n_offs[None, :] < N),
+            mask=(o2 < HC) & (n_offs[None, :] < N),
             other=0.0,
         ).to(tl.float32)  # [HC, BN]
         acc += xs[None, :, :] * w[:, :, None]
 
-    o3 = tl.arange(0, HC)[:, None, None]
+    o3 = tl.arange(0, BLOCK_HC)[:, None, None]
     n3 = n_offs[None, :, None]
     c3 = c_offs[None, None, :]
     tl.store(
         out_ptr + n3 * stride_on + o3 * stride_oh + c3 * stride_oc,
         acc,
-        mask=(n3 < N) & (c3 < C),
+        mask=(o3 < HC) & (n3 < N) & (c3 < C),
     )
 
 
@@ -1158,6 +1181,7 @@ def _mhc_post_res_bwd_kernel(
     stride_ghrj: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    BLOCK_HC: tl.constexpr,
 ):
     pid_n = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1)
@@ -1171,19 +1195,19 @@ def _mhc_post_res_bwd_kernel(
         other=0.0,
     ).to(tl.float32)
 
-    o2 = tl.arange(0, HC)[:, None]  # [HC,1]
+    o2 = tl.arange(0, BLOCK_HC)[:, None]  # [BLOCK_HC,1]; streams >= HC are masked
     hpost = tl.load(
         hpost_ptr + n_offs[None, :] * stride_hpn + o2 * stride_hph,
-        mask=(n_offs[None, :] < N),
+        mask=(o2 < HC) & (n_offs[None, :] < N),
         other=0.0,
     ).to(tl.float32)  # [HC, BN]
 
-    o3 = tl.arange(0, HC)[:, None, None]
+    o3 = tl.arange(0, BLOCK_HC)[:, None, None]
     n3 = n_offs[None, :, None]
     c3 = c_offs[None, None, :]
     go = tl.load(
         grad_out_ptr + n3 * stride_gon + o3 * stride_goh + c3 * stride_goc,
-        mask=(n3 < N) & (c3 < C),
+        mask=(o3 < HC) & (n3 < N) & (c3 < C),
         other=0.0,
     ).to(tl.float32)  # [HC, BN, BC]
 
@@ -1200,14 +1224,14 @@ def _mhc_post_res_bwd_kernel(
     tl.atomic_add(
         grad_hpost_ptr + n_offs[None, :] * stride_ghpn + o2 * stride_ghph,
         part_hpost,
-        mask=(n_offs[None, :] < N),
+        mask=(o2 < HC) & (n_offs[None, :] < N),
     )
 
     # grad_x: hres^T @ go  (in-stream i gets sum_o hres[o,i] * go[o])
     for i in tl.static_range(0, HC):
         w = tl.load(
             hres_ptr + n_offs[None, :] * stride_hrn + o2 * stride_hri + i * stride_hrj,
-            mask=(n_offs[None, :] < N),
+            mask=(o2 < HC) & (n_offs[None, :] < N),
             other=0.0,
         ).to(tl.float32)  # [HC, BN]
         gx = tl.sum(go * w[:, :, None], axis=0)  # [BN, BC]
@@ -1228,7 +1252,7 @@ def _mhc_post_res_bwd_kernel(
         tl.atomic_add(
             grad_hres_ptr + n_offs[None, :] * stride_ghrn + o2 * stride_ghri + i * stride_ghrj,
             part_hres,
-            mask=(n_offs[None, :] < N),
+            mask=(o2 < HC) & (n_offs[None, :] < N),
         )
 
 
@@ -1281,6 +1305,7 @@ def mhc_post_res_fwd(
         stride_oc=out.stride(2),
         BLOCK_N=block_n,
         BLOCK_C=block_c,
+        BLOCK_HC=triton.next_power_of_2(HC),
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -1364,6 +1389,7 @@ def mhc_post_res_bwd(
         stride_ghrj=out_grad_hres.stride(2),
         BLOCK_N=block_n,
         BLOCK_C=block_c,
+        BLOCK_HC=triton.next_power_of_2(HC),
         num_warps=num_warps,
         num_stages=num_stages,
     )
