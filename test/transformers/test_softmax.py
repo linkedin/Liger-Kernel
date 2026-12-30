@@ -26,6 +26,7 @@ _SOFTMAX_MIN_FREE_BYTES = 4 * _SOFTMAX_OVERFLOW_ROWS * _SOFTMAX_OVERFLOW_COLS * 
     "shape",
     [
         (2, 8),
+        (3, 683, 80),  # Partial block of short rows
         (4, 16),
         (1, 1023),  # Large single row single-block dispatch
         (3, 7, 256),  # 3D input

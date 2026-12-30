@@ -17,16 +17,18 @@ def _softmax_single_block_forward_kernel(
     X_ptr,
     X_row_stride,
     n_cols,
+    n_rows,
+    ROWS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_id = tl.program_id(0).to(tl.int64)
-    offs = tl.arange(0, BLOCK_SIZE)
-    mask = offs < n_cols
+    row_id = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)[:, None]
+    offs = tl.arange(0, BLOCK_SIZE)[None, :]
+    mask = (row_id < n_rows) & (offs < n_cols)
 
     x = tl.load(X_ptr + row_id * X_row_stride + offs, mask=mask, other=-float("inf"), cache_modifier=".ca")
-    m = tl.max(x, axis=0)
+    m = tl.max(x, axis=1, keep_dims=True)
     e = tl.exp(x - m)
-    d = tl.sum(e, axis=0)
+    d = tl.sum(e, axis=1, keep_dims=True)
     y = e / d
     tl.store(Y_ptr + row_id * Y_row_stride + offs, y, mask=mask, cache_modifier=".cs")
 
@@ -142,9 +144,27 @@ def _softmax_forward(x: torch.Tensor) -> Tuple[torch.Tensor, int, int, bool]:
     BLOCK_SIZE, num_warps = calculate_settings(min(n_cols, MAX_FUSED_SIZE))
     y2d = torch.empty_like(x2d)
 
+    # Pack short rows to amortize block scheduling and cross-warp reductions.
+    rows = 1
+    if (
+        x2d.is_cuda
+        and torch.version.hip is None
+        and x2d.dtype in (torch.float16, torch.bfloat16)
+        and n_rows >= 2048
+        and 32 <= n_cols <= 512
+    ):
+        rows = min(16, 2048 // BLOCK_SIZE)
     if n_cols <= BLOCK_SIZE:
-        _softmax_single_block_forward_kernel[(n_rows,)](
-            y2d, y2d.stride(0), x2d, x2d.stride(0), n_cols, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps
+        _softmax_single_block_forward_kernel[(triton.cdiv(n_rows, rows),)](
+            y2d,
+            y2d.stride(0),
+            x2d,
+            x2d.stride(0),
+            n_cols,
+            n_rows,
+            ROWS=rows,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
         )
         multi_block_launch = False
     else:
