@@ -49,14 +49,14 @@ def _relu_squared_backward_kernel(
     dY_ptr += row_idx * dY_stride
     X_ptr += row_idx * X_stride
 
-    dy_row = tl.load(dY_ptr + col_offsets, mask=mask, other=0)
-    x_row = tl.load(X_ptr + col_offsets, mask=mask, other=0)
+    dy_row = tl.load(dY_ptr + col_offsets, mask=mask, other=0).to(tl.float32)
+    x_row = tl.load(X_ptr + col_offsets, mask=mask, other=0).to(tl.float32)
 
     # d/dx[relu(x)^2] = 2 * relu(x) = 2 * x * (x > 0)
-    relu_x = tl.maximum(x_row, 0)
-    dx_row = dy_row * 2 * relu_x
+    relu_x = tl.maximum(x_row, 0.0)
+    dx_row = dy_row * 2.0 * relu_x
 
-    tl.store(dX_ptr + col_offsets, dx_row, mask=mask)
+    tl.store(dX_ptr + col_offsets, dx_row.to(dX_ptr.dtype.element_ty), mask=mask)
 
 
 def relu_squared_forward(X):
