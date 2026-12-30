@@ -257,8 +257,11 @@ def matmul_kernel(
 
     # offs_am represent the indices of elements within the block for matrices A with respect to the M dimension
     # offs_bn represent the indices of elements within the block for matrices B with respect to the N dimension
-    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    # Row/column offsets are widened to int64 before they are multiplied by the strides:
+    # with int32 offsets, offs_am * stride_am (and offs_cm * stride_cm below) wraps once
+    # M * K (or M * N) reaches 2**31, which reads/writes far outside A and C.
+    offs_am = ((pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M).to(tl.int64)
+    offs_bn = ((pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N).to(tl.int64)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
     """
@@ -316,8 +319,8 @@ def matmul_kernel(
     c = accumulator
     # These lines compute the offsets into matrix C where the result of this block’s computation should be stored.
     # stride_cm = N & stride_cn = 1
-    offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    offs_cm = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)).to(tl.int64)
+    offs_cn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)).to(tl.int64)
     c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     # we do a boundary check to ensure only elements within matrix bounds are stored
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
