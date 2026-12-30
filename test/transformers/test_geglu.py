@@ -368,3 +368,56 @@ def test_gemma4_mlp_no_doubling_when_zero_kv_shared():
     for layer_idx in [0, 15, 31]:
         mlp = LigerGEGLUMLPForGemma4(cfg, layer_idx=layer_idx)
         assert mlp.intermediate_size == cfg.intermediate_size
+
+
+# Regression tests for https://github.com/linkedin/Liger-Kernel/issues/1706:
+# backward must not overwrite the saved inputs a and b unless in_place=True is requested.
+def _geglu_ref(a, b):
+    return torch.nn.functional.gelu(a, approximate="tanh") * b
+
+
+def test_gelumul_backward_does_not_clobber_inputs():
+    a = torch.randn(64, 256, device=device, requires_grad=True)
+    b = torch.randn(64, 256, device=device, requires_grad=True)
+    a0, b0 = a.detach().clone(), b.detach().clone()
+    LigerGELUMulFunction.apply(a, b).sum().backward()
+    assert torch.equal(a.detach(), a0)
+    assert torch.equal(b.detach(), b0)
+
+
+def test_gelumul_backward_multi_consumer_graph():
+    a = torch.randn(64, 256, device=device, requires_grad=True)
+    b = torch.randn(64, 256, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    # a**2 is built first, so autograd runs its backward after this op's backward;
+    # it then reads a, which the old in-place kernel had already overwritten.
+    ((a**2).sum() + LigerGELUMulFunction.apply(a, b).sum()).backward()
+    ((a_ref**2).sum() + _geglu_ref(a_ref, b_ref).sum()).backward()
+
+    torch.testing.assert_close(a.grad, a_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_gelumul_backward_self_aliased_inputs():
+    x = torch.randn(64, 256, device=device, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    LigerGELUMulFunction.apply(x, x).sum().backward()
+    _geglu_ref(x_ref, x_ref).sum().backward()
+
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_gelumul_backward_in_place_opt_in():
+    a = torch.randn(64, 256, device=device, requires_grad=True)
+    b = torch.randn(64, 256, device=device, requires_grad=True)
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+
+    LigerGELUMulFunction.apply(a, b, True).sum().backward()
+    _geglu_ref(a_ref, b_ref).sum().backward()
+
+    torch.testing.assert_close(a.grad, a_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
