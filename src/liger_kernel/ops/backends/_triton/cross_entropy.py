@@ -151,6 +151,9 @@ def cross_entropy_loss_and_grad_triton(
         torch.full((n_rows,), -1, dtype=torch.int64, device=logits_chunk.device) if return_predicted_tokens else None
     )
 
+    if n_rows == 0:
+        return loss_1d, z_loss_1d, token_accuracy_1d, predicted_tokens_1d, logits_chunk
+
     liger_cross_entropy_kernel[(n_rows,)](
         X_ptr=logits_chunk,
         X_stride=logits_chunk.stride(-2),

@@ -96,8 +96,51 @@ def fused_linear_cross_entropy_forward(
     # for ex: if we were to achieve the same memory consumption as BT x H, then the chunk size should be:
     # inc_factor = (V+H-1)//H, chunk_size = (BT + inc_factor - 1)//inc_factor
     # for ex: BT = 4096*4, V = 32000, H = 4096 ==> inc_factor = 8, chunk_size = 2048
+    assert _input.ndim == 2 and weight.ndim == 2, (
+        f"Expected 2D _input and weight, got {tuple(_input.shape)} and {tuple(weight.shape)}"
+    )
     BT, H = _input.shape
     V = weight.shape[0]
+    assert weight.shape[1] == H, f"Input hidden size ({H}) must match weight hidden size ({weight.shape[1]})"
+    assert target.ndim == 1 and target.shape[0] == BT, f"Expected target of shape ({BT},), got {tuple(target.shape)}"
+    if bias is not None:
+        assert bias.ndim == 1 and bias.shape[0] == V, f"Expected bias of shape ({V},), got {tuple(bias.shape)}"
+
+    if ce_weight is not None:
+        assert ce_weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {ce_weight.shape}"
+        assert torch.is_floating_point(ce_weight), (
+            f"If given, weight has to be a Tensor of floating point dtype. Got: {ce_weight.dtype}"
+        )
+
+    if BT == 0:
+        grad_input = torch.zeros_like(_input, device=device)
+        needs_grad = (
+            _input.requires_grad or weight_needs_grad or (bias is not None and bias.requires_grad)
+            if compute_gradients is None
+            else compute_gradients
+        )
+        grad_weight = torch.zeros_like(weight, device=device) if needs_grad and weight_needs_grad else None
+        grad_bias = torch.zeros_like(bias, device=device) if needs_grad and bias is not None else None
+
+        if reduction == "none":
+            loss = torch.empty((0,), dtype=torch.float32, device=device)
+            z_loss = torch.empty((0,), dtype=_input.dtype, device=device) if return_z_loss else None
+            token_accuracy = torch.empty((0,), dtype=torch.float32, device=device) if return_token_accuracy else None
+        else:
+            fill_value = float("nan") if reduction == "mean" else 0.0
+            loss = torch.full((), fill_value, dtype=torch.float32, device=device)
+            if return_z_loss:
+                # Reduce via torch.sum so autocast dtype promotion matches the BT > 0 path.
+                z_loss = torch.sum(torch.empty((0,), dtype=_input.dtype, device=device))
+                if reduction == "mean":
+                    z_loss = z_loss / 0.0
+            else:
+                z_loss = None
+            token_accuracy = (
+                torch.full((), float("nan"), dtype=torch.float32, device=device) if return_token_accuracy else None
+            )
+        predicted_tokens = torch.empty((0,), dtype=torch.int64, device=device) if return_predicted_tokens else None
+        return loss, z_loss, token_accuracy, predicted_tokens, grad_input, grad_weight, grad_bias
 
     # Bound transient logits to C x BT x H.
     inc_factor = triton.cdiv(V, chunk_mem_const * H)
@@ -133,10 +176,6 @@ def fused_linear_cross_entropy_forward(
     total_sum_non_ignore_ce_weight = total_n_non_ignore
     ce_weight_sum = 0.0
     if ce_weight is not None:
-        assert ce_weight.shape[0] == V, f"If given, weight has to be a Tensor of size V. Got: {ce_weight.shape}"
-        assert torch.is_floating_point(ce_weight), (
-            f"If given, weight has to be a Tensor of floating point dtype. Got: {ce_weight.dtype}"
-        )
         total_sum_non_ignore_ce_weight = (
             torch.gather(ce_weight, dim=0, index=target.masked_select(target_mask)).sum().item()
         )
@@ -416,6 +455,8 @@ def fused_linear_cross_entropy_forward(
 
 
 def fused_linear_cross_entropy_backward(grad_output, grad_input, grad_weight, grad_bias):
+    if grad_input.shape[0] == 0:
+        return grad_input, grad_weight, grad_bias
     # If cross entropy is the last layer, grad_output is 1.0. Skip the mul to save time
     if not torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
         # We use a Triton kernel instead of a PyTorch operation because modifying inputs in-place

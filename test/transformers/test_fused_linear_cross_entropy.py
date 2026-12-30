@@ -8,6 +8,7 @@ from test.utils import COLLAPSE_DTYPES
 from test.utils import assert_cross_entropy_does_not_collapse
 from test.utils import assert_verbose_allclose
 from test.utils import set_seed
+from test.utils import supports_bfloat16
 
 from liger_kernel.ops import LigerFusedLinearCrossEntropyFunction
 from liger_kernel.transformers.functional import CrossEntropyOutput
@@ -1121,3 +1122,165 @@ def test_dominant_target_does_not_collapse(reduction, dtype, rtol):
         return liger_fused_linear_cross_entropy(x, weight, y, reduction=reduction)
 
     assert_cross_entropy_does_not_collapse(fused_linear_cross_entropy, dtype, rtol, device, reduction)
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float16,
+        pytest.param(
+            torch.bfloat16,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("has_ce_weight", [False, True])
+@pytest.mark.parametrize("return_extras", [False, True])
+def test_fused_linear_cross_entropy_empty_batch(reduction, dtype, bias, has_ce_weight, return_extras):
+    H, V = 16, 32
+    ce_weight = torch.rand(V, device=device, dtype=torch.float32) if has_ce_weight else None
+    target = torch.empty(0, device=device, dtype=torch.long)
+
+    torch_lm_head_ce = TorchLMHeadCE(
+        H=H,
+        V=V,
+        bias=bias,
+        ce_weight=ce_weight,
+        lse_square_scale=1e-4 if return_extras else 0.0,
+        label_smoothing=0.1 if return_extras else 0.0,
+        reduction=reduction,
+        softcap=30.0 if return_extras else None,
+        return_z_loss=return_extras,
+        dtype=dtype,
+    ).to(device)
+    liger_lm_head_ce = LigerFusedLinearCrossEntropyLoss(
+        ce_weight=ce_weight,
+        lse_square_scale=1e-4 if return_extras else 0.0,
+        label_smoothing=0.1 if return_extras else 0.0,
+        reduction=reduction,
+        softcap=30.0 if return_extras else None,
+        return_z_loss=return_extras,
+        accum_dtype=torch.float32 if return_extras else None,
+        use_token_scaling=return_extras,
+        return_token_accuracy=return_extras,
+        return_predicted_tokens=return_extras,
+    )
+
+    liger_w = torch_lm_head_ce.lin.weight.detach().clone().requires_grad_(True)
+    liger_b = torch_lm_head_ce.lin.bias.detach().clone().requires_grad_(True) if bias else None
+    torch_x = torch.empty(0, H, device=device, dtype=dtype, requires_grad=True)
+    liger_x = torch.empty(0, H, device=device, dtype=dtype, requires_grad=True)
+
+    if return_extras:
+        ref_loss, ref_z_loss = torch_lm_head_ce(torch_x, target)
+        out = liger_lm_head_ce(liger_w, liger_x, target, liger_b)
+        assert isinstance(out, CrossEntropyOutput)
+        loss = out.loss
+        assert out.z_loss.shape == ref_z_loss.shape
+        assert out.z_loss.dtype == dtype
+        if reduction == "mean":
+            assert torch.isnan(out.z_loss)
+            assert torch.isnan(out.token_accuracy)
+        elif reduction == "sum":
+            assert out.z_loss.item() == 0.0
+            assert torch.isnan(out.token_accuracy)
+        else:
+            assert out.token_accuracy.shape == (0,)
+        assert out.token_accuracy.dtype == torch.float32
+        assert out.predicted_tokens.shape == (0,)
+        assert out.predicted_tokens.dtype == torch.int64
+    else:
+        ref_loss = torch_lm_head_ce(torch_x, target)
+        loss = liger_lm_head_ce(liger_w, liger_x, target, liger_b)
+
+    assert loss.shape == ref_loss.shape
+    assert loss.dtype == torch.float32
+    if reduction == "mean":
+        assert torch.isnan(loss) and torch.isnan(ref_loss)
+    elif reduction == "sum":
+        assert loss.item() == 0.0 and ref_loss.item() == 0.0
+
+    grad_output = torch.empty_like(loss) if reduction == "none" else torch.full_like(loss, 2.5)
+    loss.backward(grad_output)
+    ref_loss.backward(grad_output)
+
+    assert liger_x.grad.shape == torch_x.grad.shape == (0, H)
+    assert liger_x.grad.dtype == dtype
+    assert torch.equal(liger_w.grad, torch_lm_head_ce.lin.weight.grad)
+    if bias:
+        assert torch.equal(liger_b.grad, torch_lm_head_ce.lin.bias.grad)
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+def test_fused_linear_cross_entropy_empty_batch_weight_only_grad_and_no_grad(reduction):
+    H, V = 16, 32
+    target = torch.empty(0, device=device, dtype=torch.long)
+    liger_ce = LigerFusedLinearCrossEntropyLoss(reduction=reduction)
+
+    # Weight/bias require grad while input does not (matches PyTorch zero grads).
+    x = torch.empty(0, H, device=device, dtype=torch.float32, requires_grad=False)
+    w = torch.randn(V, H, device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.randn(V, device=device, dtype=torch.float32, requires_grad=True)
+    loss = liger_ce(w, x, target, b)
+    grad_output = torch.empty_like(loss) if reduction == "none" else torch.ones_like(loss)
+    loss.backward(grad_output)
+
+    assert x.grad is None
+    assert torch.equal(w.grad, torch.zeros_like(w))
+    assert torch.equal(b.grad, torch.zeros_like(b))
+
+    # Forward-only under torch.no_grad().
+    with torch.no_grad():
+        no_grad_loss = liger_ce(w, x, target, b)
+        if reduction == "mean":
+            assert torch.isnan(no_grad_loss)
+        elif reduction == "sum":
+            assert no_grad_loss.item() == 0.0
+        else:
+            assert no_grad_loss.shape == (0,)
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_fused_linear_cross_entropy_empty_batch_autocast_and_nan_grad(reduction):
+    H, V = 16, 32
+    liger_ce = LigerFusedLinearCrossEntropyLoss(reduction=reduction, lse_square_scale=1e-4, return_z_loss=True)
+
+    # Under autocast, empty-batch z_loss dtype must match non-empty reduction promotion.
+    w = torch.randn(V, H, device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.randn(V, device=device, dtype=torch.float32, requires_grad=True)
+    with torch.amp.autocast(device_type=device, dtype=torch.float16):
+        x_nonempty = torch.randn(2, H, device=device, dtype=torch.float16)
+        t_nonempty = torch.randint(0, V, (2,), device=device, dtype=torch.long)
+        ref_out = liger_ce(w, x_nonempty, t_nonempty, b)
+
+        x_empty = torch.empty(0, H, device=device, dtype=torch.float16, requires_grad=True)
+        t_empty = torch.empty(0, device=device, dtype=torch.long)
+        empty_out = liger_ce(w, x_empty, t_empty, b)
+
+    assert empty_out.loss.dtype == ref_out.loss.dtype
+    assert empty_out.z_loss.dtype == ref_out.z_loss.dtype
+
+    # NaN upstream grad_output and retain_graph=True must keep parameter grads zero (matching PyTorch).
+    nan_grad = torch.full_like(empty_out.loss, float("nan"))
+    empty_out.loss.backward(nan_grad, retain_graph=True)
+    empty_out.loss.backward(nan_grad)
+    assert x_empty.grad.shape == (0, H)
+    assert torch.equal(w.grad, torch.zeros_like(w))
+    assert torch.equal(b.grad, torch.zeros_like(b))
+
+
+def test_fused_linear_cross_entropy_empty_batch_invalid_shapes_raise():
+    liger_ce = LigerFusedLinearCrossEntropyLoss()
+    x = torch.empty(0, 16, device=device, dtype=torch.float32)
+    w = torch.randn(32, 16, device=device, dtype=torch.float32)
+    t = torch.empty(0, device=device, dtype=torch.long)
+
+    with pytest.raises(AssertionError, match="hidden size"):
+        liger_ce(torch.randn(32, 17, device=device, dtype=torch.float32), x, t)
+    with pytest.raises(AssertionError, match="Expected target of shape"):
+        liger_ce(w, x, torch.zeros(4, device=device, dtype=torch.long))
+    with pytest.raises(AssertionError, match="Expected bias of shape"):
+        liger_ce(w, x, t, torch.randn(33, device=device, dtype=torch.float32))

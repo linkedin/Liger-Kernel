@@ -109,3 +109,66 @@ def test_liger_group_norm_low_precision_statistics(shape, num_groups, offset, dt
 
     assert torch.isfinite(liger_output).all()
     assert torch.allclose(liger_output.float(), torch_output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(
+    "shape, num_channels, num_groups",
+    [
+        ((0, 8, 4), 8, 4),
+        ((0, 6, 4, 8), 6, 3),
+        ((0, 8, 2, 4, 4), 8, 4),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float16,
+        pytest.param(
+            torch.bfloat16,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+def test_liger_group_norm_empty_batch(shape, num_channels, num_groups, dtype):
+    liger_x = torch.empty(*shape, dtype=dtype, device=device, requires_grad=True)
+    torch_x = torch.empty(*shape, dtype=dtype, device=device, requires_grad=True)
+
+    liger_gn = LigerGroupNorm(num_channels, num_groups, eps=1e-6).to(dtype).to(device)
+    torch_gn = torch.nn.GroupNorm(num_channels=num_channels, num_groups=num_groups, eps=1e-6).to(dtype).to(device)
+
+    with torch.no_grad():
+        torch_gn.weight.copy_(liger_gn.weight)
+        torch_gn.bias.copy_(liger_gn.bias)
+
+    liger_output = liger_gn(liger_x)
+    torch_output = torch_gn(torch_x)
+
+    assert liger_output.shape == torch_output.shape == shape
+    assert liger_output.dtype == torch_output.dtype == dtype
+
+    grad_output = torch.empty_like(liger_output)
+    liger_output.backward(grad_output, retain_graph=True)
+    liger_output.backward(grad_output)
+    torch_output.backward(grad_output, retain_graph=True)
+    torch_output.backward(grad_output)
+
+    assert liger_x.grad.shape == torch_x.grad.shape == shape
+    assert liger_x.grad.dtype == torch_x.grad.dtype == dtype
+    assert torch.equal(liger_gn.weight.grad, torch_gn.weight.grad)
+    assert torch.equal(liger_gn.bias.grad, torch_gn.bias.grad)
+
+
+@pytest.mark.parametrize("shape", [(0, 8, 0), (0, 8, 4, 0), (2, 8, 0), (2, 8, 4, 0)])
+def test_liger_group_norm_empty_spatial(shape):
+    x = torch.empty(*shape, dtype=torch.float32, device=device, requires_grad=True)
+    liger_gn = LigerGroupNorm(8, 4, eps=1e-6).to(device)
+    y = liger_gn(x)
+    assert y.shape == shape
+    y.backward(torch.empty_like(y))
+    assert x.grad.shape == shape
+    if shape[0] == 0:
+        assert torch.equal(liger_gn.weight.grad, torch.zeros_like(liger_gn.weight))
+    else:
+        assert torch.isnan(liger_gn.weight.grad).all()
+    assert torch.equal(liger_gn.bias.grad, torch.zeros_like(liger_gn.bias))
