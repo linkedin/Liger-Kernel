@@ -146,6 +146,7 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
         if importance_sampling_level == "token":
             log_importance_weights = log_ratio
         elif importance_sampling_level == "sequence":
+            log_ratio = log_ratio.masked_fill(attention_mask == 0, 0.0)
             log_importance_weights = (log_ratio * attention_mask).sum(-1) / attention_mask.sum(-1).clamp(min=1.0)
             log_importance_weights = log_importance_weights.unsqueeze(-1)
         else:

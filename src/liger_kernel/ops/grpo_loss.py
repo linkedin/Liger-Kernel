@@ -705,6 +705,8 @@ class GrpoLossFunction(torch.autograd.Function):
                 log_ratio = torch.zeros_like(per_token_logps)
             else:
                 log_ratio = per_token_logps - old_logp
+                # Multiplying a non-finite padding log-ratio by zero still gives NaN.
+                log_ratio = log_ratio.masked_fill(mask == 0, 0.0)
 
             seq_lens = mask.sum(-1).clamp(min=1.0)  # (B,)
             seq_log_importance = (log_ratio * mask).sum(-1) / seq_lens  # (B,)
