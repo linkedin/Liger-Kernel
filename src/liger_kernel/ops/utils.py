@@ -187,10 +187,11 @@ def target_nll(x_target, m, sum_exp_others):
     """-log softmax(x)[target] from the row max m and sum_{j != target} exp(x_j - m).
 
     lse - x_target rounds to 0 once the target dominates the row (margin > ~16.6 in fp32), taking 1 - p_target
-    with it. Writing it as softplus(log(sum_exp_others) + m - x_target) keeps both (arXiv 2610.31642), with
+    with it. Writing it as softplus((m - x_target) + log(sum_exp_others)) keeps both (arXiv 2610.31642), with
     1 - p_target = -expm1(-nll).
     """
-    r = tl.log(sum_exp_others) + m - x_target
+    # Cancel a common logit offset before adding the smaller log term.
+    r = (m - x_target) + tl.log(sum_exp_others)
     return tl.maximum(r, 0.0) + log1p(tl.exp(-tl.abs(r)))
 
 
