@@ -4461,3 +4461,79 @@ def test_apply_liger_kernel_to_instance_for_exaone4():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.parametrize(
+    "apply_fn_name",
+    [
+        "apply_liger_kernel_to_llama4",
+        "apply_liger_kernel_to_ministral",
+        "apply_liger_kernel_to_mistral",
+        "apply_liger_kernel_to_nemotron",
+        "apply_liger_kernel_to_gemma3",
+        "apply_liger_kernel_to_paligemma",
+        "apply_liger_kernel_to_qwen2_vl",
+        "apply_liger_kernel_to_qwen2_5_vl",
+    ],
+)
+def test_cross_entropy_patch_reaches_transformers_loss(apply_fn_name):
+    # Regression test for #1699: on transformers 5.x these models compute the loss through
+    # `self.loss_function` -> `transformers.loss.loss_utils.nn.functional.cross_entropy`, so
+    # assigning `modeling_<model>.CrossEntropyLoss` (or `modeling_<model>.nn.CrossEntropyLoss`)
+    # left `cross_entropy=True` as a silent no-op.
+    from transformers.loss import loss_utils
+
+    apply_fn = getattr(monkey_patch, apply_fn_name)
+    # Only exercise the cross-entropy patch; leave every other kernel untouched.
+    kwargs = {
+        name: False
+        for name, param in signature(apply_fn).parameters.items()
+        if isinstance(param.default, bool) and name != "cross_entropy"
+    }
+    kwargs["cross_entropy"] = True
+
+    original_ce = loss_utils.nn.functional.cross_entropy
+    original_torch_ce_module = torch.nn.CrossEntropyLoss
+    try:
+        try:
+            apply_fn(**kwargs)
+        except ImportError as e:
+            pytest.skip(f"{apply_fn_name} not available: {e}")
+        assert loss_utils.nn.functional.cross_entropy is monkey_patch.liger_cross_entropy
+        # The patch must not replace torch.nn.CrossEntropyLoss process-wide.
+        assert torch.nn.CrossEntropyLoss is original_torch_ce_module
+    finally:
+        loss_utils.nn.functional.cross_entropy = original_ce
+        torch.nn.CrossEntropyLoss = original_torch_ce_module
+
+
+@pytest.mark.skipif(not is_nemotron_available(), reason="nemotron not available")
+def test_apply_liger_kernel_to_nemotron_cross_entropy_is_used():
+    # End-to-end check for #1699: a Nemotron forward with labels must route the loss
+    # through Liger's cross entropy once the patch is applied.
+    from transformers.loss import loss_utils
+
+    original_ce = loss_utils.nn.functional.cross_entropy
+    spy = Mock(side_effect=torch.nn.functional.cross_entropy)
+    try:
+        with patch.object(monkey_patch, "liger_cross_entropy", spy):
+            monkey_patch.apply_liger_kernel_to_nemotron(
+                relu_squared=False,
+                cross_entropy=True,
+                fused_linear_cross_entropy=False,
+            )
+        config = transformers.models.nemotron.configuration_nemotron.NemotronConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        )
+        model = transformers.models.nemotron.modeling_nemotron.NemotronForCausalLM(config)
+        input_ids = torch.randint(0, 32, (2, 5))
+        out = model(input_ids=input_ids, labels=input_ids)
+        assert spy.call_count == 1
+        assert torch.isfinite(out.loss)
+    finally:
+        loss_utils.nn.functional.cross_entropy = original_ce
