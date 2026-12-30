@@ -24,6 +24,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import LigerSwiGLUMLP
 from liger_kernel.transformers import monkey_patch
 from liger_kernel.transformers.layer_norm import LigerLayerNorm
+from liger_kernel.transformers.layer_norm import LigerLayerNormForCohere
 from liger_kernel.transformers.model.falcon_h1 import lce_forward as falcon_h1_lce_forward
 from liger_kernel.transformers.model.gemma import lce_forward as gemma_lce_forward
 from liger_kernel.transformers.model.gemma2 import lce_forward as gemma2_lce_forward
@@ -42,6 +43,7 @@ from liger_kernel.transformers.model.smollm3 import lce_forward as smolllm3_lce_
 from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+from liger_kernel.utils import infer_device
 
 # We only support transformers >= 5.0.0
 transformer_version = version.parse(transformers.__version__)
@@ -331,6 +333,8 @@ def is_nemotron_available():
 def test_import_from_root():
     try:
         from liger_kernel.transformers import AutoLigerKernelForCausalLM  # noqa: F401
+        from liger_kernel.transformers import apply_liger_kernel_to_cohere  # noqa: F401
+        from liger_kernel.transformers import apply_liger_kernel_to_cohere2  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_gemma  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_gemma2  # noqa: F401
         from liger_kernel.transformers import apply_liger_kernel_to_gemma3  # noqa: F401
@@ -4408,6 +4412,229 @@ def test_apply_liger_kernel_to_instance_for_nemotron():
             print(dummy_model_instance)
         except Exception as e:
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+def test_cohere_peft_norm_keeps_wrapper_forward(monkeypatch):
+    class Wrapper(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.original_module = torch.nn.LayerNorm(8)
+            self.modules_to_save = torch.nn.ModuleDict(
+                {"default": torch.nn.LayerNorm(8), "other": torch.nn.LayerNorm(8)}
+            )
+
+    peft = Mock()
+    peft.utils.other.ModulesToSaveWrapper = Wrapper
+    monkeypatch.setattr(monkey_patch, "peft", peft, raising=False)
+    monkeypatch.setattr(monkey_patch, "PEFT_AVAILABLE", True)
+    wrapper = Wrapper()
+    original = wrapper.forward
+    monkey_patch._patch_cohere_layer_norm_module(wrapper)
+    assert wrapper.forward == original
+    for norm in (wrapper.original_module, *wrapper.modules_to_save.values()):
+        assert norm.forward.__func__ is LigerLayerNormForCohere.forward
+
+
+@pytest.mark.parametrize("modern", [True, False])
+def test_cohere_cache_and_fp16_scaled_backward(modern):
+    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    from liger_kernel.transformers.model.cohere import lce_forward
+
+    config = _get_tiny_cohere_config("cohere")
+    model = AutoModelForCausalLM.from_config(config).eval()
+    model.logit_scale = 0.0625
+    x = torch.ones(1, 2, config.hidden_size, dtype=torch.float16, requires_grad=True)
+    marker = object()
+
+    def current(*, cache, **kwargs):
+        assert cache is marker and "past_key_values" not in kwargs
+        return BaseModelOutputWithPast(last_hidden_state=x)
+
+    def legacy(*, past_key_values, **kwargs):
+        assert past_key_values is marker and "cache" not in kwargs
+        return BaseModelOutputWithPast(last_hidden_state=x)
+
+    # Simulate the fused loss's upstream gradient without requiring a GPU.
+    def loss(head, hidden_states, **kwargs):
+        assert head is model
+        return (hidden_states.float() * 1.0625).sum()
+
+    with patch.object(model.model, "forward", current if modern else legacy):
+        with patch("liger_kernel.transformers.model.cohere.lce_maybe_trainable_lm_head", loss):
+            result = lce_forward(model, labels=torch.ones(1, 2, dtype=torch.long), cache=marker, skip_logits=True)
+            (result.loss * 65536).backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 4352.0), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(infer_device() == "cpu", reason="Requires an accelerator")
+def test_cohere_fused_fp16_hidden_gradient():
+    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    from liger_kernel.transformers.model.cohere import lce_forward
+
+    device = infer_device()
+    config = _get_tiny_cohere_config("cohere")
+    model = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.float16).eval()
+    model.logit_scale = 0.0625
+    with torch.no_grad():
+        model.lm_head.weight.zero_()
+        model.lm_head.weight[0].fill_(-2)
+    x = torch.zeros(1, 2, config.hidden_size, dtype=torch.float16, device=device, requires_grad=True)
+    labels = torch.zeros(1, 2, device=device, dtype=torch.long)
+    # At uniform logits the unscaled projection gradient exceeds one before logit_scale.
+    logits = model.lm_head(x[:, 0]) * model.logit_scale
+    reference = torch.nn.functional.cross_entropy(logits.float(), labels[:, 1])
+    expected = torch.autograd.grad(reference * 65536, x)[0]
+    with patch.object(model.model, "forward", return_value=BaseModelOutputWithPast(last_hidden_state=x)):
+        output = lce_forward(model, labels=labels, skip_logits=True)
+    actual = torch.autograd.grad(output.loss * 65536, x)[0]
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected)
+
+
+def _get_tiny_cohere_config(model_type, use_qk_norm=False):
+    if model_type == "cohere":
+        from transformers.models.cohere.configuration_cohere import CohereConfig
+
+        extra = {"use_qk_norm": use_qk_norm}
+        config_class = CohereConfig
+    else:
+        from transformers.models.cohere2.configuration_cohere2 import Cohere2Config
+
+        extra = {"sliding_window": 8}
+        config_class = Cohere2Config
+
+    return config_class(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        hidden_act="silu",
+        layer_norm_eps=1e-5,
+        logit_scale=0.3,
+        pad_token_id=0,
+        **extra,
+    )
+
+
+@pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
+@pytest.mark.parametrize("keep", [3, torch.tensor([0, 3, 5])])
+def test_cohere_selected_loss_targets(model_type, keep):
+    from liger_kernel.transformers.model.cohere import lce_forward
+
+    config = _get_tiny_cohere_config(model_type)
+    model = AutoModelForCausalLM.from_config(config).eval()
+    ids = torch.arange(1, 13).view(2, 6)
+    positions = slice(-keep, None) if isinstance(keep, int) else keep
+    targets = torch.nn.functional.pad(ids[:, 1:], (0, 1), value=-100)[:, positions]
+    with torch.no_grad():
+        logits = model(input_ids=ids).logits[:, positions]
+        expected = torch.nn.functional.cross_entropy(logits.flatten(0, 1), targets.flatten())
+        actual = lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep)
+        torch.testing.assert_close(actual.loss, expected)
+
+        with patch(
+            "liger_kernel.transformers.model.cohere.lce_maybe_trainable_lm_head", return_value=expected
+        ) as fused:
+            lce_forward(model, input_ids=ids, labels=ids, logits_to_keep=keep, skip_logits=True)
+            torch.testing.assert_close(fused.call_args.kwargs["shift_labels"], targets)
+            assert fused.call_args.kwargs["hidden_states"].is_contiguous()
+
+
+@pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
+def test_apply_liger_kernel_to_instance_for_cohere(model_type):
+    # Ensure any monkey patching is cleaned up for subsequent tests
+    with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
+        import importlib
+
+        modeling = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+        model_class = modeling.CohereForCausalLM if model_type == "cohere" else modeling.Cohere2ForCausalLM
+
+        from liger_kernel.transformers.model.cohere import lce_forward as cohere_lce_forward
+
+        # use_qk_norm adds per-head norms with 2D weights that must stay on the torch path
+        config = _get_tiny_cohere_config(model_type, use_qk_norm=True)
+        dummy_model_instance = model_class._from_config(config)
+        assert isinstance(dummy_model_instance, model_class)
+
+        # Check that model instance variables are not yet patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) != inspect.getsource(cohere_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) != inspect.getsource(
+            LigerLayerNormForCohere.forward
+        )
+        for layer in dummy_model_instance.model.layers:
+            assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerSwiGLUMLP.forward)
+            assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(
+                LigerLayerNormForCohere.forward
+            )
+
+        # Test applying kernels to the model instance
+        backbone = dummy_model_instance.model
+        original_forward = backbone.forward
+        _apply_liger_kernel_to_instance(model=backbone, layer_norm=False, swiglu=False)
+        assert backbone.forward == original_forward
+
+        _apply_liger_kernel_to_instance(model=dummy_model_instance)
+
+        # Check that the model's instance variables were correctly patched with Liger modules
+        assert inspect.getsource(dummy_model_instance.forward) == inspect.getsource(cohere_lce_forward)
+        assert inspect.getsource(dummy_model_instance.model.norm.forward) == inspect.getsource(
+            LigerLayerNormForCohere.forward
+        )
+        for layer in dummy_model_instance.model.layers:
+            assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
+            assert layer.mlp._get_name() == LigerSwiGLUMLP.__name__
+            assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(
+                LigerLayerNormForCohere.forward
+            )
+            assert layer.input_layernorm._get_name() == LigerLayerNormForCohere.__name__
+            if model_type == "cohere":
+                assert inspect.getsource(layer.self_attn.q_norm.forward) != inspect.getsource(
+                    LigerLayerNormForCohere.forward
+                )
+                assert inspect.getsource(layer.self_attn.k_norm.forward) != inspect.getsource(
+                    LigerLayerNormForCohere.forward
+                )
+
+        try:
+            print(dummy_model_instance)
+        except Exception as e:
+            pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
+
+
+@pytest.mark.parametrize("model_type", ["cohere", "cohere2"])
+def test_cohere_lce_forward_materialized_logits_match_hf(model_type):
+    # The materialized-logits path must still apply logit_scale like the HF forward
+    with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
+        import importlib
+
+        modeling = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+        model_class = modeling.CohereForCausalLM if model_type == "cohere" else modeling.Cohere2ForCausalLM
+        apply_fn = (
+            monkey_patch.apply_liger_kernel_to_cohere
+            if model_type == "cohere"
+            else monkey_patch.apply_liger_kernel_to_cohere2
+        )
+
+        torch.manual_seed(0)
+        model = model_class._from_config(_get_tiny_cohere_config(model_type)).eval()
+        input_ids = torch.randint(1, 128, (2, 6))
+        labels = input_ids.clone()
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, labels=labels)
+        assert not torch.allclose(expected.logits, model.lm_head(model.model(input_ids=input_ids)[0]))
+
+        # Kernels need a GPU, so only the forward is swapped here
+        apply_fn(model=model, layer_norm=False, swiglu=False)
+        with torch.no_grad():
+            actual = model(input_ids=input_ids, labels=labels)
+
+        torch.testing.assert_close(actual.logits, expected.logits)
+        torch.testing.assert_close(actual.loss, expected.loss)
 
 
 @pytest.mark.skipif(not is_exaone4_available(), reason="exaone4 module not available")
