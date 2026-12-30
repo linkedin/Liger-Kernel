@@ -458,6 +458,114 @@ def test_correctness_all_ignored(B, T, H, V, scalar, dtype, reduction, ignore_in
     assert_verbose_allclose(torch.zeros_like(_input2.grad), _input2.grad, atol=atol, rtol=rtol)
 
 
+def _kl_target_case(dtype, reduction):
+    kwargs = dict(H=256, V=2048, dtype=dtype, device=device, reduction=reduction)
+    reference = TorchLMHeadKLDiv(**kwargs).to(device)
+    fused = LigerLMHeadKLDiv(**kwargs).to(device)
+    with torch.no_grad():
+        reference.student_lin.weight.uniform_()
+        fused.student_lin.weight.copy_(reference.student_lin.weight)
+    x = torch.randn(128, 256, device=device, dtype=dtype)
+    return reference, fused, x.requires_grad_(), x.detach().clone().requires_grad_()
+
+
+def test_kl_target_case_independent_parameters():
+    reference, fused, x, y = _kl_target_case(torch.float32, "sum")
+    torch.testing.assert_close(x, y)
+    torch.testing.assert_close(reference.student_lin.weight, fused.student_lin.weight)
+    assert x.data_ptr() != y.data_ptr()
+    assert reference.student_lin.weight.data_ptr() != fused.student_lin.weight.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        pytest.param(
+            torch.bfloat16,
+            5e-3,
+            5e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        (torch.float32, 1e-5, 5e-4),
+    ],
+)
+@pytest.mark.parametrize("reduction", ["batchmean", "sum", "mean"])
+def test_correctness_zero_target_rows(dtype, reduction, atol, rtol):
+    # Rows whose target was zeroed (instead of using ignore_index) contribute 0 loss and 0 gradient.
+    torch_lm_head_kl, liger_lm_head_kl, _input1, _input2 = _kl_target_case(dtype, reduction)
+    target = torch.rand(_input1.size(0), torch_lm_head_kl.student_lin.out_features, device=device).softmax(-1).to(dtype)
+    target[::3] = 0
+
+    output1 = torch_lm_head_kl(_input1, target)
+    output2 = liger_lm_head_kl(_input2, target)
+
+    assert torch.isfinite(output2).all()
+    assert_verbose_allclose(output1, output2, atol=atol, rtol=rtol)
+
+    output1.backward()
+    output2.backward()
+
+    assert torch.isfinite(_input2.grad).all()
+    assert_verbose_allclose(_input1.grad, _input2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(
+        torch_lm_head_kl.student_lin.weight.grad,
+        liger_lm_head_kl.student_lin.weight.grad,
+        atol=atol,
+        rtol=rtol,
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        pytest.param(
+            torch.bfloat16,
+            5e-3,
+            5e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        (torch.float32, 1e-5, 5e-4),
+    ],
+)
+@pytest.mark.parametrize("mass", [1e-9, 1e-12])
+def test_correctness_tiny_target_mass_rows(dtype, mass, atol, rtol):
+    # Rows whose target is the student softmax scaled to a tiny mass are near-target but must not give -inf.
+    torch_lm_head_kl, liger_lm_head_kl, _input1, _input2 = _kl_target_case(dtype, "batchmean")
+    target = torch.rand(_input1.size(0), torch_lm_head_kl.student_lin.out_features, device=device).softmax(-1).to(dtype)
+    with torch.no_grad():
+        student = torch_lm_head_kl.student_lin(_input1).float().softmax(dim=-1)
+    target[::3] = (student[::3] * mass).to(dtype)
+    target[1::3] = 0
+
+    output1 = torch_lm_head_kl(_input1, target)
+    output2 = liger_lm_head_kl(_input2, target)
+
+    assert torch.isfinite(output2).all()
+    assert_verbose_allclose(output1, output2, atol=atol, rtol=rtol)
+
+    output1.backward()
+    output2.backward()
+
+    assert torch.isfinite(_input2.grad).all()
+    assert_verbose_allclose(_input1.grad, _input2.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("mass", [1e-9, 1e-12])
+def test_tiny_target_mass_rows_loss_value(mass):
+    # Summed over the tiny-mass rows alone, so their ~1e-8 losses are not hidden by atol or by other rows.
+    torch_lm_head_kl, liger_lm_head_kl, x, _ = _kl_target_case(torch.float32, "sum")
+    with torch.no_grad():
+        student = torch_lm_head_kl.student_lin(x).softmax(dim=-1)
+    target = student * mass
+
+    output1 = torch_lm_head_kl(x, target)
+    output2 = liger_lm_head_kl(x, target)
+
+    assert torch.isfinite(output2).all()
+    assert output1.abs().item() > 0
+    assert_verbose_allclose(output1, output2, atol=1e-13, rtol=1e-3)
+
+
 @pytest.mark.parametrize(
     "autocast_dtype, atol, rtol",
     [
@@ -622,3 +730,14 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+def test_zero_target_entries_without_epsilon_clamp():
+    x = torch.zeros(2, 16, device=device, requires_grad=True)
+    weight = torch.eye(16, device=device)
+    target = torch.zeros_like(x)
+    target[1, 0] = 0.25
+    loss = liger_fused_linear_kl_div(x, weight, target, reduction="sum", eps=0.0)
+    expected = torch.nn.functional.kl_div(x.log_softmax(-1), target, reduction="sum")
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.autograd.grad(expected, x)[0])
