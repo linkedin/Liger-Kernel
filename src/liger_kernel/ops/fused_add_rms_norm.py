@@ -237,8 +237,12 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
 
     shape = X.shape
     dim = shape[-1]
-    X = X.view(-1, dim)
-    R = R.view(-1, dim)
+    X = X.reshape(-1, dim)
+    if X.stride(-1) != 1:
+        X = X.contiguous()
+    R = R.reshape(-1, dim)
+    if R.stride(-1) != 1:
+        R = R.contiguous()
     n_rows, n_cols = X.shape
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
@@ -253,6 +257,8 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
 
     # Check constraints.
     assert X.shape[1] == W.shape[0], "Incompatible hidden size dimension between tensor1.shape[1] and tensor2.shape[0]"
+    if W.stride(0) != 1:
+        W = W.contiguous()
 
     # XPU-specific optimization
     kernel_args = {}
@@ -291,9 +297,18 @@ def fused_add_rms_norm_backward(
 ):
     shape = dY.shape
     dim = shape[-1]
-    dY = dY.view(-1, dim)
-    dS_out = dS_out.view(-1, dim)
-    S = S.view(-1, dim)
+    dY = dY.reshape(-1, dim)
+    if dY.stride(-1) != 1:
+        dY = dY.contiguous()
+    if dS_out is not None:
+        dS_out = dS_out.reshape(-1, dim)
+        if dS_out.stride(-1) != 1:
+            dS_out = dS_out.contiguous()
+    S = S.reshape(-1, dim)
+    if S.stride(-1) != 1:
+        S = S.contiguous()
+    if W.stride(0) != 1:
+        W = W.contiguous()
     n_rows, n_cols = dY.shape
 
     compute_dw = True if needs_dw is None else needs_dw
@@ -329,7 +344,7 @@ def fused_add_rms_norm_backward(
         dY,
         dY.stride(0),
         dS_out,
-        dS_out.stride(0),
+        dS_out.stride(0) if dS_out is not None else 0,
         dX,
         dX.stride(0),
         S,
