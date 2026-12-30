@@ -158,8 +158,11 @@ def _kl_div_kernel(
     if max_gap <= 0.5:
         b = centered / a2
         log_a2 = log1p((a2_64 - 1.0).to(tl.float32))
-        r = off_support * tl.exp(mean_gap) / (a2 * (1.0 + b))
-        loss = a2 * log_a2 + gap_excess + a2 * (log1p(b) - b) + a2 * log1p(r) + clamped
+        # log1p(R) from log R: R = off_support * e^mean_gap / (a2 (1 + b)) overflows to inf, and log1p(inf) to nan,
+        # once the student's logits on Q's support sit about 88 below its top logit.
+        log_r = tl.log(off_support) + mean_gap - tl.log(a2 * (1.0 + b))
+        log1p_r = tl.where(log_r > 0.0, log_r + log1p(tl.exp(-log_r)), log1p(tl.exp(log_r)))
+        loss = a2 * log_a2 + gap_excess + a2 * (log1p(b) - b) + a2 * log1p_r + clamped
     tl.store(loss_ptr, loss * scale)
 
 
