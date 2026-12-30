@@ -550,3 +550,82 @@ def test_mhc_mm_norm_int32_offset_overflow():
             out[s:e] = (xc @ phif) * ivr
     torch.cuda.synchronize()
     assert (mix - out).abs().max().item() < 1e-1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_mhc_sinkhorn_int32_offset_overflow():
+    # Regression for #1729: Sinkhorn fwd/bwd kernels indexed hist/mix/grad_out
+    # with an int32 program id. For N * TMAX * HC * HC > 2**31 the offset
+    # pid * stride_hn overflowed INT_MAX and wrapped negative, causing an
+    # illegal memory access on large-N inputs.
+    total_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    if total_gib < 16:
+        pytest.skip("needs >=16 GiB GPU to cross the 2**31 hist offset threshold")
+    from liger_kernel.ops.mhc import mhc_sinkhorn_bwd
+    from liger_kernel.ops.mhc import mhc_split_sinkhorn_fwd
+
+    dev = "cuda"
+    N, HC, TMAX = 1_677_723, 8, 20  # N * TMAX * HC * HC = 2_147_485_440 > 2**31
+    assert N * TMAX * HC * HC > 2**31
+    M = 2 * HC + HC * HC
+
+    mix = torch.zeros((N, M), device=dev, dtype=torch.float32)
+    mix[-1] = 0.5
+    b = torch.zeros((M,), device=dev, dtype=torch.float32)
+    alpha = torch.ones((1,), device=dev, dtype=torch.float32)
+
+    hpre, hpost, hres, hist = mhc_split_sinkhorn_fwd(
+        mix,
+        b,
+        alpha,
+        alpha,
+        alpha,
+        tmax=TMAX,
+        pre_eps=1e-6,
+        sinkhorn_eps=1e-6,
+        post_mult=2.0,
+        return_hist=True,
+    )
+    grad_hres = torch.ones_like(hres)
+    grad_logits = mhc_sinkhorn_bwd(
+        mix,
+        b,
+        alpha,
+        grad_hres,
+        tmax=TMAX,
+        sinkhorn_eps=1e-6,
+        hist=hist,
+    )
+    torch.cuda.synchronize()
+
+    # Cross-check row 0 and the trailing row (past 2**31 elements in hist)
+    # against a 2-row reference call.
+    mix_ref = mix[[0, -1]].contiguous()
+    hpre_ref, hpost_ref, hres_ref, hist_ref = mhc_split_sinkhorn_fwd(
+        mix_ref,
+        b,
+        alpha,
+        alpha,
+        alpha,
+        tmax=TMAX,
+        pre_eps=1e-6,
+        sinkhorn_eps=1e-6,
+        post_mult=2.0,
+        return_hist=True,
+    )
+    grad_logits_ref = mhc_sinkhorn_bwd(
+        mix_ref,
+        b,
+        alpha,
+        torch.ones_like(hres_ref),
+        tmax=TMAX,
+        sinkhorn_eps=1e-6,
+        hist=hist_ref,
+    )
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(hpre[[0, -1]], hpre_ref)
+    torch.testing.assert_close(hpost[[0, -1]], hpost_ref)
+    torch.testing.assert_close(hres[[0, -1]], hres_ref)
+    torch.testing.assert_close(hist[[0, -1]], hist_ref)
+    torch.testing.assert_close(grad_logits[[0, -1]], grad_logits_ref)
