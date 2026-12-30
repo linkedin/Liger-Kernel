@@ -328,3 +328,116 @@ def test_torch_compile_dynamic_batch_matches_eager(dtype):
             expected = model(x, scale)
             actual = compiled(x, scale)
         torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+
+
+def _reference_modulation(modulation, hidden_states):
+    """Expand a supported modulation layout to ``hidden_states``' shape using plain PyTorch ops."""
+    hd = hidden_states.shape[-1]
+    lead = hidden_states.shape[:-1]
+    n_rows = hidden_states.numel() // hd
+    rows = modulation.numel() // hd
+    if rows == 1:
+        return modulation.reshape(hd)
+    if modulation.shape == hidden_states.shape:
+        return modulation
+    if modulation.dim() == 2 and rows == n_rows:
+        return modulation.reshape(hidden_states.shape)
+    if hidden_states.dim() == 2:
+        return modulation.repeat_interleave(n_rows // rows, dim=0)
+    mod_lead = list(modulation.shape[:-1])
+    while mod_lead[-1] == 1:
+        mod_lead.pop()
+    view_shape = (*mod_lead, *([1] * (len(lead) - len(mod_lead))), hd)
+    return modulation.reshape(view_shape)
+
+
+_LAYOUT_CASES = [
+    # (X shape, modulation shape)
+    ((2, 3, 64), (64,)),
+    ((2, 3, 64), (1, 64)),
+    ((2, 3, 64), (1, 1, 64)),
+    ((2, 3, 64), (2, 64)),
+    ((2, 3, 64), (2, 1, 64)),
+    ((2, 3, 64), (2, 3, 64)),
+    ((2, 3, 64), (6, 64)),
+    ((6, 64), (64,)),
+    ((6, 64), (1, 64)),
+    ((6, 64), (2, 64)),
+    ((6, 64), (6, 64)),
+    ((2, 2, 3, 64), (2, 2, 64)),
+    ((2, 2, 3, 64), (2, 2, 1, 64)),
+    ((2, 2, 3, 64), (2, 1, 1, 64)),
+]
+
+
+@pytest.mark.parametrize("x_shape, mod_shape", _LAYOUT_CASES)
+@pytest.mark.parametrize("has_shift", [True, False])
+@pytest.mark.parametrize("elementwise_affine", [True, False])
+def test_modulation_layouts_match_reference(x_shape, mod_shape, has_shift, elementwise_affine):
+    hd = x_shape[-1]
+    x = torch.randn(x_shape, device=device)
+    scale = torch.randn(mod_shape, device=device)
+    shift = torch.randn(mod_shape, device=device) if has_shift else None
+    weight = torch.randn(hd, device=device) if elementwise_affine else None
+    grad = torch.randn(x_shape, device=device)
+
+    h1, s1 = x.clone().requires_grad_(True), scale.clone().requires_grad_(True)
+    h2, s2 = x.clone().requires_grad_(True), scale.clone().requires_grad_(True)
+    b1 = shift.clone().requires_grad_(True) if has_shift else None
+    b2 = shift.clone().requires_grad_(True) if has_shift else None
+    w1 = weight.clone().requires_grad_(True) if elementwise_affine else None
+    w2 = weight.clone().requires_grad_(True) if elementwise_affine else None
+
+    normed = h1 * torch.rsqrt(h1.pow(2).mean(-1, keepdim=True) + 1e-6)
+    if elementwise_affine:
+        normed = normed * w1
+    ref_out = normed * (1 + _reference_modulation(s1, h1))
+    if has_shift:
+        ref_out = ref_out + _reference_modulation(b1, h1)
+    liger_out = liger_modulated_rms_norm(h2, w2, s2, b2, eps=1e-6, in_place=False)
+
+    ref_out.backward(grad)
+    liger_out.backward(grad)
+
+    assert liger_out.shape == x.shape
+    assert_verbose_allclose(ref_out, liger_out, atol=1e-4, rtol=1e-5)
+    assert_verbose_allclose(h1.grad, h2.grad, atol=1e-4, rtol=1e-5)
+    assert s2.grad.shape == scale.shape
+    assert_verbose_allclose(s1.grad, s2.grad, atol=1e-4, rtol=1e-5)
+    if has_shift:
+        assert b2.grad.shape == shift.shape
+        assert_verbose_allclose(b1.grad, b2.grad, atol=1e-4, rtol=1e-5)
+    if elementwise_affine:
+        assert_verbose_allclose(w1.grad, w2.grad, atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "x_shape, scale_shape, shift_shape",
+    [
+        # PyTorch-broadcastable along T, which the kernel would read with the batch-row mapping (#1785).
+        ((2, 3, 64), (1, 3, 64), None),
+        ((2, 3, 64), (3, 64), None),
+        ((2, 3, 64), (1, 3, 64), (1, 3, 64)),
+        ((2, 3, 64), (3, 64), (3, 64)),
+        # Not broadcastable at all.
+        ((2, 3, 64), (1, 2, 64), None),
+        ((2, 3, 64), (2, 3, 1, 64), None),
+        ((2, 3, 64), (2, 3, 32), None),
+        ((2, 3, 64), (128,), None),
+        ((6, 64), (4, 64), None),
+        ((6, 64), (2, 3, 64), None),
+        ((2, 2, 3, 64), (2, 1, 3, 64), None),
+        # Valid scale, shift with the same numel but a different layout.
+        ((2, 3, 64), (2, 64), (1, 2, 64)),
+        ((2, 3, 64), (2, 3, 64), (2, 64)),
+        ((2, 3, 64), (2, 64), (6, 64)),
+        ((2, 3, 64), (64,), (2, 64)),
+    ],
+)
+def test_rejects_unsupported_modulation_shapes(x_shape, scale_shape, shift_shape):
+    x = torch.randn(x_shape, device=device)
+    weight = torch.ones(x_shape[-1], device=device)
+    scale = torch.randn(scale_shape, device=device)
+    shift = torch.randn(shift_shape, device=device) if shift_shape is not None else None
+    with pytest.raises(ValueError):
+        liger_modulated_rms_norm(x, weight, scale, shift)
