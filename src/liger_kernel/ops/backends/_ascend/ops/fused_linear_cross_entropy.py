@@ -460,29 +460,29 @@ def fused_linear_cross_entropy_backward(ctx, grad_output):
             else:
                 grad_bias.add_(grad_bias_)
 
-    if grad_accum_dtype is None:
+    if grad_accum_dtype is not None:
         grad_weight = grad_weight.to(weight.dtype)
         grad_bias = grad_bias.to(bias.dtype) if grad_bias is not None else None
 
-        return (
-            grad_input,
-            grad_weight,
-            None,
-            grad_bias,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,  # ce_impl (NVIDIA dispatcher slots; unused on Ascend)
-            None,  # ce_mode
-        )
+    return (
+        grad_input,
+        grad_weight,
+        None,
+        grad_bias,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,  # ce_impl (NVIDIA dispatcher slots; unused on Ascend)
+        None,  # ce_mode
+    )
 
 
 class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
