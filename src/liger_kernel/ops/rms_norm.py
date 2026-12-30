@@ -455,7 +455,9 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
 
     shape = X.shape
     dim = shape[-1]
-    X = X.view(-1, dim)
+    X = X.reshape(-1, dim)
+    if X.stride(-1) != 1:
+        X = X.contiguous()
     n_rows, n_cols = X.shape
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
@@ -470,6 +472,8 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
         assert X.shape[1] == W.shape[0], (
             "Incompatible hidden size dimension between tensor1.shape[1] and tensor2.shape[0]"
         )
+        if W.stride(0) != 1:
+            W = W.contiguous()
         elementwise_affine = True
     else:
         elementwise_affine = False
@@ -526,7 +530,12 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
 def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warps, in_place, row_mode, needs_dw=None):
     shape = dY.shape
     dim = shape[-1]
-    dY = dY.view(-1, dim)
+    dY = dY.reshape(-1, dim)
+    if dY.stride(-1) != 1:
+        dY = dY.contiguous()
+    X = X.reshape(-1, dim)
+    if X.stride(-1) != 1:
+        X = X.contiguous()
     n_rows, n_cols = dY.shape
 
     sm_count = 1
@@ -538,6 +547,8 @@ def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warp
         sm_count = get_npu_core_count()
 
     if W is not None:
+        if W.stride(0) != 1:
+            W = W.contiguous()
         elementwise_affine = True
         compute_dw = elementwise_affine if needs_dw is None else (elementwise_affine and needs_dw)
         # fp32 for numerical stability especially.

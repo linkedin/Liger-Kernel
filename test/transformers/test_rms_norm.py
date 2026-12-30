@@ -19,6 +19,8 @@ from test.utils import set_seed
 from test.utils import supports_bfloat16
 
 from liger_kernel.ops import LigerRMSNormFunction
+from liger_kernel.ops import rms_norm_backward
+from liger_kernel.ops import rms_norm_forward
 from liger_kernel.transformers.functional import liger_rms_norm
 from liger_kernel.transformers.rms_norm import LigerRMSNorm
 from liger_kernel.utils import infer_comm_backend
@@ -396,3 +398,59 @@ def test_torch_compile_backward_matches_eager(dtype):
     model(x1).sum().backward()
     compiled(x2).sum().backward()
     torch.testing.assert_close(x2.grad, x1.grad, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("n_rows,row_mode", [(4, False), (40000, False), (4, True)])
+@pytest.mark.parametrize("casting_mode", ["llama", "gemma", "none"])
+@pytest.mark.parametrize("elementwise_affine", [True, False])
+def test_rms_norm_forward_backward_non_contiguous(n_rows, row_mode, casting_mode, elementwise_affine):
+    """Low-level rms_norm_forward/backward handle non-unit last-dim strides and non-2D-viewable layouts."""
+    torch.manual_seed(20261213)
+    n_cols = 7
+    eps = 1e-5
+    offset = 1.0 if casting_mode == "gemma" else 0.0
+
+    # Transposed 2D view with last-dim stride > 1: shape (n_rows, n_cols), stride (1, n_rows)
+    x = torch.randn((n_cols, n_rows), device=device, dtype=torch.float16).T
+    dy = torch.randn((n_cols, n_rows), device=device, dtype=torch.float16).T
+    w = torch.randn((2 * n_cols,), device=device, dtype=torch.float16)[::2] if elementwise_affine else None
+    assert x.stride() == (1, n_rows)
+    if w is not None:
+        assert w.stride() == (2,)
+
+    y_nc, x_saved_nc, rstd_nc, block_size, num_warps, cm = rms_norm_forward(x, w, eps, offset, casting_mode, row_mode)
+    y_c, x_saved_c, rstd_c, *_ = rms_norm_forward(
+        x.contiguous(), w.contiguous() if w is not None else None, eps, offset, casting_mode, row_mode
+    )
+    assert torch.equal(y_nc, y_c)
+    assert torch.equal(rstd_nc, rstd_c)
+
+    for in_place in (False, True):
+        dx_nc, dw_nc = rms_norm_backward(dy, x, w, rstd_nc, offset, cm, block_size, num_warps, in_place, row_mode)
+        dx_c, dw_c = rms_norm_backward(
+            dy.contiguous().clone(),
+            x_saved_c,
+            w.contiguous() if w is not None else None,
+            rstd_c,
+            offset,
+            cm,
+            block_size,
+            num_warps,
+            in_place,
+            row_mode,
+        )
+        assert torch.equal(dx_nc, dx_c)
+        if elementwise_affine:
+            assert torch.equal(dw_nc, dw_c)
+        else:
+            assert dw_nc is None
+
+    # 3D transposed view where .view(-1, n_cols) would fail
+    if n_rows == 4 and casting_mode == "llama" and not row_mode:
+        x3d = torch.randn((2, n_cols, n_rows), device=device, dtype=torch.float16).transpose(1, 2)
+        y3d_nc, *_ = rms_norm_forward(x3d, w, eps, offset, casting_mode, row_mode)
+        y3d_c, *_ = rms_norm_forward(
+            x3d.contiguous(), w.contiguous() if w is not None else None, eps, offset, casting_mode, row_mode
+        )
+        assert y3d_nc.shape == x3d.shape
+        assert torch.equal(y3d_nc, y3d_c)
