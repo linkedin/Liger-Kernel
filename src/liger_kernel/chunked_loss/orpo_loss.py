@@ -1,7 +1,24 @@
+import math
+
 import torch
 import torch.nn.functional as F
 
 from liger_kernel.chunked_loss.fused_linear_preference import LigerFusedLinearPreferenceBase
+
+_LOG2 = math.log(2.0)
+
+
+def _log1mexp(x: torch.Tensor) -> torch.Tensor:
+    """Compute log(1 - exp(x)) stably for x <= 0 (Machler 2012, Eq. 7).
+
+    Guards both inactive branches before ``torch.where`` so autograd never
+    evaluates ``0 * inf = NaN`` through the unselected branch.
+    """
+    use_expm1 = x > -_LOG2
+    safe_hi = torch.where(use_expm1, x, torch.full_like(x, -_LOG2))
+    safe_lo = torch.where(use_expm1, torch.full_like(x, -_LOG2), x)
+    # 0.0 - expm1(x) preserves +0.0 at x == 0 so the backward sign at rejected_logps == 0 stays +inf.
+    return torch.where(use_expm1, torch.log(0.0 - torch.expm1(safe_hi)), torch.log1p(-torch.exp(safe_lo)))
 
 
 class LigerFusedLinearORPOFunction(LigerFusedLinearPreferenceBase):
@@ -28,15 +45,39 @@ class LigerFusedLinearORPOFunction(LigerFusedLinearPreferenceBase):
             full_target (torch.Tensor): Non chunked full target tensor
             beta (float): Weight for the odds ratio loss.
         """
-        log_odds = (chosen_logps - rejected_logps) - (
-            torch.log1p(-torch.exp(chosen_logps)) - torch.log1p(-torch.exp(rejected_logps))
+        # When chosen_logps is near 0 (including 0.0 when fp32 log_softmax rounds a confident
+        # sequence to 0, or subnormals where 1 / -expm1 overflows) and rejected_logps is safely
+        # negative, evaluate ratio = log(sigmoid(log_odds)) directly without dividing by
+        # (1 - exp(chosen_logps)):
+        #   ratio = -log1p(exp(rejected - chosen - log1mexp(rejected)) * (-expm1(chosen)))
+        # This matches the exact analytical limit at chosen_logps == 0 (ratio = 0,
+        # d(ratio)/d(chosen) = exp(rejected) / (1 - exp(rejected)), d(ratio)/d(rejected) = 0)
+        # instead of producing 0 * inf = NaN in backward.
+        r_safe_bound = -(torch.finfo(chosen_logps.dtype).tiny ** 0.75)
+        use_direct = (chosen_logps >= -1e-4) & (rejected_logps <= r_safe_bound)
+
+        safe_chosen_std = torch.where(use_direct, torch.full_like(chosen_logps, -1.0), chosen_logps)
+        safe_rejected_std = torch.where(use_direct, torch.full_like(rejected_logps, -1.0), rejected_logps)
+        log_odds_std = (safe_chosen_std - safe_rejected_std) - (
+            _log1mexp(safe_chosen_std) - _log1mexp(safe_rejected_std)
         )
-        ratio = F.logsigmoid(log_odds)
+        ratio_std = F.logsigmoid(log_odds_std)
+
+        safe_chosen_dir = torch.where(use_direct, chosen_logps, torch.zeros_like(chosen_logps))
+        safe_rejected_dir = torch.where(use_direct, rejected_logps, torch.full_like(rejected_logps, -1.0))
+        odds_rejected_scaled = torch.exp(safe_rejected_dir - safe_chosen_dir - _log1mexp(safe_rejected_dir))
+        ratio_dir = -torch.log1p(odds_rejected_scaled * (0.0 - torch.expm1(safe_chosen_dir)))
+
+        ratio = torch.where(use_direct, ratio_dir, ratio_std)
         loss = -beta * ratio.sum() / (full_target.shape[0] // 2)
 
         chosen_rewards = beta * chosen_logps
         rejected_rewards = beta * rejected_logps
 
+        # Detached metric so logging log_odds does not reintroduce 0 * inf gradients at chosen_logps == 0.
+        log_odds = (chosen_logps.detach() - rejected_logps.detach()) - (
+            _log1mexp(chosen_logps.detach()) - _log1mexp(rejected_logps.detach())
+        )
         log_odds_ratio = torch.sum(ratio) / (full_target.shape[0] // 2)
         log_odds_chosen = torch.sum(log_odds) / (full_target.shape[0] // 2)
 

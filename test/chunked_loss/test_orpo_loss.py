@@ -310,3 +310,113 @@ def test_compiled_recompile_for_new_batch_size_with_nll_target():
             loss.backward()
             assert torch.isfinite(loss)
             assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_orpo_preference_loss_near_zero_logps_accuracy_and_grads():
+    """Verify ORPO avoids log1p(-exp(x)) cancellation and premature NaN/Inf near logp == 0."""
+    # Covers:
+    # - chosen near 0 where 1 - exp(x) loses precision (-1e-7, -3e-8) or rounds to 0 (-1e-8, -1e-20)
+    # - rejected near 0 where 1 - exp(x) rounds to 0 (-2.0, -1e-8) -> previously inf loss & grad
+    # - both near 0 (-1e-8, -2e-8) -> previously (-inf) - (-inf) = NaN loss & grad
+    # - subnormal chosen (-1e-39, -2.0) where 1 / -expm1(x) overflows fp32 -> previously 0 * inf = NaN
+    chosen_vals = [-1e-7, -3e-8, -1e-8, -1e-20, -2.0, -1e-8, -1e-39]
+    rejected_vals = [-2.0, -2.0, -2.0, -2.0, -1e-8, -2e-8, -2.0]
+    beta = 0.1
+    n_pairs = len(chosen_vals)
+    full_target = torch.zeros((2 * n_pairs, 1), device=device, dtype=torch.long)
+
+    chosen = torch.tensor(chosen_vals, device=device, dtype=torch.float32, requires_grad=True)
+    rejected = torch.tensor(rejected_vals, device=device, dtype=torch.float32, requires_grad=True)
+    loss, _, _, log_odds_ratio, log_odds_chosen = LigerFusedLinearORPOFunction.preference_loss_fn(
+        chosen, rejected, full_target, beta=beta
+    )
+    gw, gl = torch.autograd.grad(loss, (chosen, rejected))
+
+    # Float64 exact reference using log(-expm1(x))
+    chosen64 = torch.tensor(chosen_vals, device=device, dtype=torch.float64, requires_grad=True)
+    rejected64 = torch.tensor(rejected_vals, device=device, dtype=torch.float64, requires_grad=True)
+    log_odds64 = (chosen64 - rejected64) - (torch.log(-torch.expm1(chosen64)) - torch.log(-torch.expm1(rejected64)))
+    ratio64 = F.logsigmoid(log_odds64)
+    loss64 = -beta * ratio64.sum() / n_pairs
+    gw64, gl64 = torch.autograd.grad(loss64, (chosen64, rejected64))
+
+    assert torch.isfinite(loss)
+    assert torch.isfinite(log_odds_ratio)
+    assert torch.isfinite(log_odds_chosen)
+    assert torch.isfinite(gw).all()
+    assert torch.isfinite(gl).all()
+    torch.testing.assert_close(loss, loss64.float(), rtol=1e-5, atol=1e-7)
+    torch.testing.assert_close(log_odds_chosen, log_odds64.mean().float(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw, gw64.float(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(gl, gl64.float(), rtol=1e-5, atol=1e-6)
+
+
+def test_orpo_preference_loss_zero_chosen_logp_exact_grad():
+    """When chosen_logps rounds to 0.0 (confident sequence), backward must match the analytical limit, not NaN."""
+    beta = 0.1
+    chosen = torch.tensor([0.0, 0.0, -2.0], device=device, dtype=torch.float32, requires_grad=True)
+    rejected = torch.tensor([-2.0, -1e-6, -5.0], device=device, dtype=torch.float32, requires_grad=True)
+    full_target = torch.zeros((6, 1), device=device, dtype=torch.long)
+
+    loss, _, _, log_odds_ratio, _ = LigerFusedLinearORPOFunction.preference_loss_fn(
+        chosen, rejected, full_target, beta=beta
+    )
+    gw, gl = torch.autograd.grad(loss, (chosen, rejected))
+
+    assert torch.isfinite(loss)
+    assert torch.isfinite(log_odds_ratio)
+    assert torch.isfinite(gw).all()
+    assert torch.isfinite(gl).all()
+
+    # Exact limit as chosen_logps -> 0^-: dL/d(chosen) = -(beta / n_pairs) * exp(r) / (1 - exp(r)), dL/d(rejected) = 0
+    for idx in (0, 1):
+        r_val = rejected[idx].detach().double()
+        expected_gw = -(beta / 3.0) * torch.exp(r_val) / (-torch.expm1(r_val))
+        torch.testing.assert_close(gw[idx], expected_gw.float(), rtol=1e-5, atol=1e-7)
+        assert gl[idx].item() == 0.0
+
+
+def test_orpo_preference_loss_rejected_zero_grad_sign():
+    """At rejected_logps == 0.0 with chosen_logps < 0, loss diverges to +inf and dL/d(rejected) is +inf (not -inf)."""
+    chosen = torch.tensor([-2.0], device=device, dtype=torch.float32, requires_grad=True)
+    rejected = torch.tensor([0.0], device=device, dtype=torch.float32, requires_grad=True)
+    full_target = torch.zeros((2, 1), device=device, dtype=torch.long)
+
+    loss, *_ = LigerFusedLinearORPOFunction.preference_loss_fn(chosen, rejected, full_target, beta=0.1)
+    gw, gl = torch.autograd.grad(loss, (chosen, rejected))
+
+    assert torch.isposinf(loss)
+    assert torch.isfinite(gw).all()
+    assert torch.isposinf(gl).all()
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_orpo_confident_chosen_sequence_no_nan_grads(compiled):
+    """End-to-end ORPO with one confident chosen sequence (log_softmax -> 0.0) must not poison batch gradients."""
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    B, T, H, V = 4, 8, 16, 32
+    x = torch.randn(B, T, H, device=device, dtype=torch.float32)
+    w = torch.randn(V, H, device=device, dtype=torch.float32)
+    b = torch.zeros(V, device=device, dtype=torch.float32)
+
+    # Pair 0 chosen strongly prefers token 0 (logit margin = 25 -> fp32 log_softmax == 0.0)
+    x[0] = 0.0
+    x[0, :, 0] = 25.0
+    w[:, 0] = 0.0
+    w[0, 0] = 1.0
+    y = torch.randint(1, V, (B, T), device=device, dtype=torch.long)
+    y[0, :] = 0
+
+    x = x.detach().requires_grad_(True)
+    w = w.detach().requires_grad_(True)
+    b = b.detach().requires_grad_(True)
+
+    loss_fn = LigerFusedLinearORPOLoss(beta=0.1, chunk_size=2, compiled=compiled)
+    loss, _ = loss_fn(w, x, y, bias=b)
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert w.grad is not None and torch.isfinite(w.grad).all()
+    assert b.grad is not None and torch.isfinite(b.grad).all()
