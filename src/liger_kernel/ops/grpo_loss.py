@@ -371,11 +371,14 @@ def _grpo_loss_bwd_kernel_seq(
     per_token_loss2 = coef_2 * advantage
     is_unclipped = per_token_loss2 >= per_token_loss1
 
-    # For sequence-level: gradient flows through mean, so scale by coef_1/seq_len
-    # d(loss)/d(logp) = -advantage * coef_1 / seq_len (when unclipped and not delta-clamped)
-    dlogp = -coef_1 * advantage / seq_len * is_unclipped * dloss_sum
+    # For sequence-level: gradient flows through mean, so scale by coef_1/seq_len.
+    # loss = -min(loss1, loss2): loss1 has no gradient once delta-clamped (coef_1 > DELTA);
+    # loss2 has one while coef_2 is not clipped (selected when DELTA < coef_1 <= 1 + EPS_HIGH).
+    d_coef_1 = coef_1
     if DELTA != 0.0:
-        dlogp = dlogp * (coef_1 <= DELTA)
+        d_coef_1 = d_coef_1 * (coef_1 <= DELTA)
+    d_coef_2 = coef_1 * ((coef_1 >= 1 - EPS_LOW) & (coef_1 <= 1 + EPS_HIGH))
+    dlogp = -advantage / seq_len * tl.where(is_unclipped, d_coef_1, d_coef_2) * dloss_sum
 
     if BETA != 0.0:
         REF_LOGP += off_b * L + off_l
@@ -475,11 +478,15 @@ def _grpo_loss_bwd_kernel(
             coef_1_for_loss = coef_1
         per_token_loss1 = coef_1_for_loss * advantage
         per_token_loss2 = coef_2 * advantage
-        mask = per_token_loss2 >= per_token_loss1
-        # Gradient uses original coef_1; zero when delta-clamped (constant → no gradient)
-        dlogp = -coef_1 * advantage * mask
+        is_unclipped = per_token_loss2 >= per_token_loss1
+        # loss = -min(loss1, loss2): the gradient follows the selected branch.
+        # loss1 has no gradient once delta-clamped (coef_1 > DELTA). loss2 has one while
+        # coef_2 is not clipped; with DELTA < 1 + EPS_HIGH it can be selected in that range.
+        d_coef_1 = coef_1
         if DELTA != 0.0:
-            dlogp = dlogp * (coef_1 <= DELTA)
+            d_coef_1 = d_coef_1 * (coef_1 <= DELTA)
+        d_coef_2 = coef_1 * ((coef_1 >= 1 - EPS_LOW) & (coef_1 <= 1 + EPS_HIGH))
+        dlogp = -advantage * tl.where(is_unclipped, d_coef_1, d_coef_2)
 
     elif LOSS_TYPE == 1:  # CISPO: coef_2 is DETACHED, so gradient only flows through logp
         # loss = -coef_2 * advantage * logp, where coef_2 = clamp(coef_1, max=eps_high).detach()
