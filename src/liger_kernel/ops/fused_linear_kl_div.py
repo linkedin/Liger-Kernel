@@ -1,3 +1,5 @@
+import math
+
 from typing import Literal
 from typing import Optional
 
@@ -60,7 +62,8 @@ def _kl_div_kernel(
     n_cols,
     temperature,
     eps,
-    scale,  # pre-computed reduction scale fused into loss and gradients
+    scale,  # pre-computed reduction scale fused into the loss
+    grad_scale,  # scale fused into the gradients: the reduction scale, times a power of two for fp16 gradients
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
 ):
@@ -123,7 +126,7 @@ def _kl_div_kernel(
     # At a dominant argmax, q - softmax * a2 cancels to 0 once softmax rounds to 1 (arXiv 2610.31642). The gradient
     # sums to 0, so take it as minus the sum over the other entries, which don't cancel. Below softmax 1/2 (s >= 2,
     # which includes ties) nothing collapses and this would only pull the others' rounding error into the argmax.
-    d_argmax = scale * (a2_others - a2 * s_others / s) / temperature
+    d_argmax = grad_scale * (a2_others - a2 * s_others / s) / temperature
     loss = 0.0
     gap_excess = 0.0
     centered = 0.0
@@ -147,7 +150,7 @@ def _kl_div_kernel(
         gap_excess += tl.sum(tl.where(q > 0.0, q * _exp_excess(gap), 0.0), axis=0)
         centered += tl.sum(tl.where(q > 0.0, q * expm1(-gap), 0.0), axis=0)
         softmax = tl.exp(x - m) / s
-        d = -scale * (q - softmax * a2) / temperature
+        d = -grad_scale * (q - softmax * a2) / temperature
         d = tl.where((x == m) & (s < 2.0), d_argmax, d)
         tl.store(X_ptr + offsets, d, mask=mask)
 
@@ -174,7 +177,17 @@ def fused_linear_kl_div_forward(
     temperature,
     eps,
     accum_dtype=None,
+    fp16_grads=False,
 ):
+    """Chunked loss and input/weight gradients.
+
+    With ``fp16_grads`` (the logits gradient would be stored in fp16), the logits
+    gradient is multiplied by a power of two ``grad_factor`` before it is stored, so
+    that entries of order 1/(BT * V) do not flush to zero, and both gradients are
+    produced in fp32 and returned still multiplied by ``grad_factor``, which is
+    returned as a fourth value. The caller applies ``grad_output / grad_factor``
+    (e.g. the GradScaler scale) in backward.
+    """
     device = student_input.device
 
     # inputs have shape: BT x H
@@ -191,13 +204,15 @@ def fused_linear_kl_div_forward(
     chunk_size = min(chunk_size, BT)  # a single chunk covers BT when the budget allows; never exceed BT
     num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
 
+    if fp16_grads:
+        accum_dtype = torch.float32
     if accum_dtype is None:
         grad_weight = torch.zeros_like(student_weight, device=device) if student_weight.requires_grad else None
     else:
         grad_weight = (
             torch.zeros_like(student_weight, dtype=accum_dtype, device=device) if student_weight.requires_grad else None
         )
-    grad_input = torch.zeros_like(student_input)
+    grad_input = torch.zeros_like(student_input, dtype=torch.float32 if fp16_grads else None)
     # we use fp32 for the per-row loss accumulator
     loss_1d = torch.zeros((BT,), dtype=torch.float32, device=device)
 
@@ -215,6 +230,20 @@ def fused_linear_kl_div_forward(
         scale = 1.0 / (n_non_ignore * V)
     else:  # "sum"
         scale = 1.0
+
+    # |dL/dlogits| <= 2 * scale / T for normalized targets, and a typical entry is about scale / (T * V). Storing it
+    # in fp16 as is flushes it to zero (issue #1697). Scaled by a power of two to about 2**8 * scale / T, it stays
+    # in fp16's normal range without overflowing; the power of two is divided out exactly in backward.
+    grad_factor = 1.0
+    if fp16_grads and scale > 0.0:
+        grad_factor = 2.0 ** round(math.log2(2.0**8 * abs(temperature) / scale))
+    # fp16 gradient GEMMs write fp32 outputs, so the scaled sums cannot overflow fp16.
+    fp32_out_gemm = (
+        fp16_grads
+        and _ADDMM_SUPPORTS_OUT_DTYPE
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device)[0] >= 8
+    )
 
     for chunk_id in range(num_chunks):
         start_idx = chunk_id * chunk_size
@@ -245,11 +274,23 @@ def fused_linear_kl_div_forward(
             temperature,
             eps,
             scale,
+            grad_scale=scale * grad_factor,
         )
         loss_1d[start_idx:end_idx] = loss_rows
 
         # logits_chunk now holds dL/dlogits, shape: chunk_size x V
-        grad_input[start_idx:end_idx] = logits_chunk @ student_weight
+        if not fp16_grads:
+            grad_input[start_idx:end_idx] = logits_chunk @ student_weight
+        elif fp32_out_gemm:
+            torch.addmm(
+                grad_input[start_idx:end_idx],
+                logits_chunk,
+                student_weight.to(logits_chunk.dtype),
+                out_dtype=torch.float32,
+                out=grad_input[start_idx:end_idx],
+            )
+        else:
+            grad_input[start_idx:end_idx] = logits_chunk.float() @ student_weight.float()
 
         if grad_weight is not None:
             grad_logits_t = logits_chunk.t()
@@ -300,15 +341,32 @@ def fused_linear_kl_div_forward(
                 # accumulators, or a dtype mismatch (e.g. fp32 grad_logits promoted under
                 # AMP). Correct but allocates a parameter-sized fp32 temporary before
                 # summing into grad_weight.
-                grad_weight.add_(torch.mm(grad_logits_t, input_chunk).float())
+                if fp16_grads:
+                    grad_weight.add_(torch.mm(grad_logits_t.float(), input_chunk.float()))
+                else:
+                    grad_weight.add_(torch.mm(grad_logits_t, input_chunk).float())
 
         del logits_chunk  # free the chunk transient before the next chunk's GEMM
 
     loss = loss_1d.sum()
+    if fp16_grads:
+        return loss, grad_input, grad_weight, grad_factor
     grad_weight = (
         grad_weight.to(student_weight.dtype) if grad_weight is not None and accum_dtype is not None else grad_weight
     )
     return loss, grad_input, grad_weight
+
+
+def _forms_fp16_gradients(student_input, student_weight):
+    """Whether the logits gradient would be stored in fp16."""
+    if torch.float16 in (student_input.dtype, student_weight.dtype):
+        return True
+    if student_input.dtype == torch.float64:
+        return False
+    if _TORCH_VERSION >= Version("2.4.0"):
+        device_type = student_input.device.type
+        return torch.is_autocast_enabled(device_type) and torch.get_autocast_dtype(device_type) == torch.float16
+    return torch.is_autocast_enabled() and torch.get_autocast_gpu_dtype() == torch.float16
 
 
 def fused_linear_kl_div_backward(grad_output, grad_input, grad_weight):
@@ -354,7 +412,9 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
 
     Handle the forward and backward pass of the final linear layer via KL by avoiding
     the materialization of the large logits tensor. Since the KL loss is the last layer, we can
-    compute the gradient at the forward pass.
+    compute the gradient at the forward pass. When the logits gradient would be stored in fp16, it is
+    scaled by a power of two first and the gradients are kept in fp32 until backward has applied
+    grad_output (e.g. the GradScaler scale), so that they do not underflow to zero.
 
     The Triton kernel consumes the native-precision GEMM output directly: the FP32
     upcast, temperature scaling, log-softmax, the KL loss and the log-softmax
@@ -410,7 +470,8 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
             shift_labels = shift_labels.contiguous()
             has_label = True
 
-        loss, grad_input, grad_weight = fused_linear_kl_div_forward(
+        fp16_grads = _forms_fp16_gradients(student_input, student_weight)
+        loss, grad_input, grad_weight, *grad_factor = fused_linear_kl_div_forward(
             student_input,
             student_weight,
             target,
@@ -421,7 +482,12 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
             temperature,
             eps,
             accum_dtype,
+            fp16_grads=fp16_grads,
         )
+        ctx.fp16_grads = fp16_grads
+        ctx.grad_factor = grad_factor[0] if fp16_grads else 1.0
+        ctx.input_dtype = student_input.dtype
+        ctx.weight_dtype = student_weight.dtype
         # downcast to dtype and store for backward
         ctx.save_for_backward(
             grad_input.detach(),
@@ -433,5 +499,11 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
     @amp_custom_bwd
     def backward(ctx, grad_output):
         (grad_input, grad_weight) = ctx.saved_tensors
-        grad_input, grad_weight = fused_linear_kl_div_backward(grad_output, grad_input, grad_weight)
+        if ctx.fp16_grads:
+            # The fp32 gradients still carry grad_factor; apply grad_output before rounding to the parameter dtype.
+            grad_scale = grad_output.float() / ctx.grad_factor
+            grad_input = (grad_input * grad_scale).to(ctx.input_dtype)
+            grad_weight = (grad_weight * grad_scale).to(ctx.weight_dtype) if grad_weight is not None else None
+        else:
+            grad_input, grad_weight = fused_linear_kl_div_backward(grad_output, grad_input, grad_weight)
         return (grad_input, grad_weight, None, None, None, None, None, None, None)
