@@ -16,6 +16,8 @@ FlexChunkLoss offers two flexible usage options:
 
 We employ chunking and fused kernel optimizations to enhance performance. By fusing the final linear layer with loss computation and calculating backward gradients during the forward pass, we significantly reduce the need for storing intermediate activations. All operations are implemented in PyTorch, leveraging `torch.compile` to streamline kernel execution without relying on extensive low-level optimizations. Additionally, we minimize `torch.compile` recompilations to reduce overhead and ensure consistent performance gains.
 
+For KTO, `kl` can be a scalar (including a tensor of shape `(1,)`) shared across the batch, or a tensor of shape `(batch_size,)` with one KL baseline per example. The caller computes this baseline; the loss does not estimate it. Per-example KL values are chunked alongside the inputs; changing `chunk_size` does not change the loss or gradients apart from floating-point rounding. The shared scalar baseline used by standard KTO training is unchanged.
+
 ### Extending to custom loss functions
 
 We provide two base classes: `LigerFusedLinearPreferenceBase` for alignment use cases and `LigerFusedLinearDistillationBase` for distillation use cases. These base classes manage chunking, kernel fusions, and Torch compilation.
