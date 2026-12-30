@@ -107,6 +107,22 @@ def _triton_qwen2vl_mrope(
         tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
 
 
+def _contiguous_cos_sin(cos, sin, batch_size, seq_len, head_dim):
+    # the kernel indexes cos/sin as a contiguous (3, batch_size, sl, hd) buffer, so a batch-1 cos/sin must be expanded
+    out = []
+    for t in (cos, sin):
+        if t.ndim != 4 or t.shape[0] != 3 or t.shape[2:] != (seq_len, head_dim):
+            raise ValueError(
+                f"cos/sin must have shape (3, 1 or {batch_size}, {seq_len}, {head_dim}), got {tuple(t.shape)}"
+            )
+        if t.shape[1] != batch_size:
+            if t.shape[1] != 1:
+                raise ValueError(f"cos/sin batch dim must be 1 or {batch_size}, got shape {tuple(t.shape)}")
+            t = t.expand(-1, batch_size, -1, -1)
+        out.append(t.contiguous())
+    return out
+
+
 def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
     # transpose it back to the physical shape because Triton looks at the physical storage
     # note: q and k are incontiguous before the transformation and will become contiguous after transpose
@@ -125,8 +141,14 @@ def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
     # ensure tensors passed into the kernel are contiguous. It will be no-op if they are already contiguous
     q = q.contiguous()
     k = k.contiguous()
-    cos = cos.contiguous()
-    sin = sin.contiguous()
+    # (3, sl, hd) cos/sin are treated as batch 1, each handled by its own ndim
+    if cos.ndim == 3:
+        cos = cos.unsqueeze(1)
+    if sin.ndim == 3:
+        sin = sin.unsqueeze(1)
+    # a broadcast cos/sin is expanded per call; return the original so ctx keeps the one copy shared across layers
+    orig_cos, orig_sin = cos, sin
+    cos, sin = _contiguous_cos_sin(cos, sin, batch_size, seq_len, head_dim)
 
     _triton_qwen2vl_mrope[(n_row,)](
         q,
@@ -146,6 +168,10 @@ def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
         BLOCK_SIZE=BLOCK_SIZE,
         BACKWARD_PASS=False,
     )
+    if orig_cos.shape[1] != batch_size:
+        cos = orig_cos
+    if orig_sin.shape[1] != batch_size:
+        sin = orig_sin
     return q.transpose(1, 2), k.transpose(1, 2), cos, sin
 
 
@@ -165,6 +191,7 @@ def qwen2vl_mrope_backward(dq, dk, cos, sin, mrope_section):
     # ensure dq and dk are contiguous
     dq = dq.contiguous()
     dk = dk.contiguous()
+    cos, sin = _contiguous_cos_sin(cos, sin, batch_size, seq_len, head_dim)
 
     # backward is similar to forward except swapping few ops
     _triton_qwen2vl_mrope[(n_row,)](
@@ -201,8 +228,8 @@ class LigerQwen2VLMRopeFunction(torch.autograd.Function):
         """
         q size: (bsz, n_q_head, seq_len, head_dim)
         k size: (bsz, n_kv_head, seq_len, head_dim)
-        cos size: (3, bsz, seq_len, head_dim)
-        sin size: (3, bsz, seq_len, head_dim)
+        cos size: (3, 1 or bsz, seq_len, head_dim); (3, seq_len, head_dim) is treated as batch 1
+        sin size: same as cos
         """
         q, k, cos, sin = qwen2vl_mrope_forward(q, k, cos, sin, mrope_section)
         ctx.save_for_backward(cos, sin)
@@ -213,8 +240,8 @@ class LigerQwen2VLMRopeFunction(torch.autograd.Function):
         """
         dq size: (bsz, n_q_head, seq_len, head_dim)
         dk size: (bsz, n_kv_head, seq_len, head_dim)
-        cos size: (3, bsz, seq_len, head_dim)
-        sin size: (3, bsz, seq_len, head_dim)
+        cos size: (3, 1 or bsz, seq_len, head_dim)
+        sin size: (3, 1 or bsz, seq_len, head_dim)
         """
         cos, sin = ctx.saved_tensors
         mrope_section = ctx.mrope_section
