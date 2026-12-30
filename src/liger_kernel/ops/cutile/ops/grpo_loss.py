@@ -30,6 +30,7 @@ from cuda.tile.tune import exhaustive_search
 
 from liger_kernel.ops.cutile.ops.cross_entropy import _target_nll
 from liger_kernel.ops.cutile.ops.utils import _next_power_of_2
+from liger_kernel.ops.utils import device_context
 
 LOG2E = 1.4426950408889634
 
@@ -492,7 +493,8 @@ def _grpo_loss_forward_ct(
         str(logits_2d.device),
     )
     kernel = _tuned_fwd_kernel(stream, cache_key, grid, fwd_args)
-    ct.launch(stream, grid, kernel, fwd_args)
+    with device_context(logits.device):
+        ct.launch(stream, grid, kernel, fwd_args)
 
     return loss, logp_cache, is_clipped, kl
 
@@ -544,41 +546,42 @@ def _grpo_loss_backward_ct(
 
     grid = (B, L, 1)
     bwd_kernel = _bwd_occ_small if B <= 2 else _bwd_occ_large
-    ct.launch(
-        torch.cuda.current_stream(),
-        grid,
-        bwd_kernel,
-        (
-            dloss.contiguous(),
-            dlogits_2d,
-            logits_2d,
-            old_logp_arg,
-            ref_logp_arg,
-            completion_ids.contiguous(),
-            advantages.contiguous(),
-            mask_arg,
-            logp_cache,
-            vllm_arg,
-            phi_seq_arg,
-            int(B),
-            int(L),
-            int(N),
-            int(BLOCK_N),
-            float(temperature),
-            float(beta),
-            float(eps_low),
-            float(eps_high),
-            int(loss_type_int),
-            float(sapo_temperature_pos),
-            float(sapo_temperature_neg),
-            float(delta),
-            int(use_bias_correction_kl),
-            int(has_mask),
-            int(has_old_logp),
-            int(has_vllm),
-            int(vllm_is_ratio_stride),
-        ),
-    )
+    with device_context(logits.device):
+        ct.launch(
+            torch.cuda.current_stream(),
+            grid,
+            bwd_kernel,
+            (
+                dloss.contiguous(),
+                dlogits_2d,
+                logits_2d,
+                old_logp_arg,
+                ref_logp_arg,
+                completion_ids.contiguous(),
+                advantages.contiguous(),
+                mask_arg,
+                logp_cache,
+                vllm_arg,
+                phi_seq_arg,
+                int(B),
+                int(L),
+                int(N),
+                int(BLOCK_N),
+                float(temperature),
+                float(beta),
+                float(eps_low),
+                float(eps_high),
+                int(loss_type_int),
+                float(sapo_temperature_pos),
+                float(sapo_temperature_neg),
+                float(delta),
+                int(use_bias_correction_kl),
+                int(has_mask),
+                int(has_old_logp),
+                int(has_vllm),
+                int(vllm_is_ratio_stride),
+            ),
+        )
 
     dlogits = dlogits_2d.reshape(B, L_ADD_1, N)
     dlogits[:, -1, :] = 0
@@ -888,37 +891,38 @@ def _grpo_loss_forward_seq_ct(
     has_mask = int(completion_mask is not None)
     has_vllm = int(vllm_is_ratio is not None)
 
-    ct.launch(
-        torch.cuda.current_stream(),
-        (B, L, 1),
-        _grpo_loss_fwd_seq_ct,
-        (
-            logits_2d,
-            ref_arg,
-            completion_ids.contiguous(),
-            mask_arg,
-            advantages.contiguous(),
-            coef_1_for_loss.contiguous(),
-            coef_1.contiguous(),
-            coef_2.contiguous(),
-            is_clipped_seq.contiguous(),
-            vllm_arg,
-            loss,
-            logp_cache,
-            kl_arg,
-            is_clipped,
-            int(B),
-            int(L),
-            int(N),
-            int(BLOCK_N),
-            float(temperature),
-            float(beta),
-            int(use_bias_correction_kl),
-            has_mask,
-            has_vllm,
-            int(vllm_is_ratio_stride),
-        ),
-    )
+    with device_context(logits.device):
+        ct.launch(
+            torch.cuda.current_stream(),
+            (B, L, 1),
+            _grpo_loss_fwd_seq_ct,
+            (
+                logits_2d,
+                ref_arg,
+                completion_ids.contiguous(),
+                mask_arg,
+                advantages.contiguous(),
+                coef_1_for_loss.contiguous(),
+                coef_1.contiguous(),
+                coef_2.contiguous(),
+                is_clipped_seq.contiguous(),
+                vllm_arg,
+                loss,
+                logp_cache,
+                kl_arg,
+                is_clipped,
+                int(B),
+                int(L),
+                int(N),
+                int(BLOCK_N),
+                float(temperature),
+                float(beta),
+                int(use_bias_correction_kl),
+                has_mask,
+                has_vllm,
+                int(vllm_is_ratio_stride),
+            ),
+        )
     return loss, logp_cache, is_clipped, kl, coef_1, seq_lens
 
 
@@ -959,35 +963,36 @@ def _grpo_loss_backward_seq_ct(
     has_mask = int(completion_mask is not None)
 
     bwd_kernel = _bwd_seq_occ_small if B <= 2 else _bwd_seq_occ_large
-    ct.launch(
-        torch.cuda.current_stream(),
-        (B, L, 1),
-        bwd_kernel,
-        (
-            dloss.contiguous(),
-            dloss_sum,
-            dlogits_2d,
-            logits_2d,
-            ref_arg,
-            completion_ids.contiguous(),
-            advantages.contiguous(),
-            mask_arg,
-            logp_cache,
-            coef_1.contiguous(),
-            seq_lens.contiguous(),
-            int(B),
-            int(L),
-            int(N),
-            int(BLOCK_N),
-            float(temperature),
-            float(beta),
-            int(use_bias_correction_kl),
-            float(eps_low),
-            float(eps_high),
-            float(delta_val),
-            has_mask,
-        ),
-    )
+    with device_context(logits.device):
+        ct.launch(
+            torch.cuda.current_stream(),
+            (B, L, 1),
+            bwd_kernel,
+            (
+                dloss.contiguous(),
+                dloss_sum,
+                dlogits_2d,
+                logits_2d,
+                ref_arg,
+                completion_ids.contiguous(),
+                advantages.contiguous(),
+                mask_arg,
+                logp_cache,
+                coef_1.contiguous(),
+                seq_lens.contiguous(),
+                int(B),
+                int(L),
+                int(N),
+                int(BLOCK_N),
+                float(temperature),
+                float(beta),
+                int(use_bias_correction_kl),
+                float(eps_low),
+                float(eps_high),
+                float(delta_val),
+                has_mask,
+            ),
+        )
     dlogits = dlogits_2d.reshape(B, L_ADD_1, N)
     dlogits[:, -1, :] = 0
     return dlogits

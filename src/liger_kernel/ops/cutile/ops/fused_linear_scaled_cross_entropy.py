@@ -13,6 +13,7 @@ from liger_kernel.ops.fused_linear_scaled_cross_entropy import _accumulate_fp32_
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import _scaled_ce_outputs
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import _validate_accum_dtype
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import _validate_selected_token_ids
+from liger_kernel.ops.utils import device_context
 from liger_kernel.utils import infer_device_arch
 
 ConstInt = ct.Constant[int]
@@ -235,26 +236,27 @@ def fused_scaled_cross_entropy_forward(
         logits_chunk = (_input[start:end] @ weight.t()).contiguous()
         entropy_arg = entropy[start:end] if return_entropy else dummy_entropy
 
-        ct.launch(
-            torch.cuda.current_stream(),
-            (end - start, 1, 1),
-            _fused_scaled_cross_entropy_forward_kernel_ct,
-            (
-                logits_chunk,
-                target[start:end],
-                nll[start:end],
-                entropy_arg,
-                lse[start:end],
-                chunk_ids,
-                selected_arg[start:end],
-                int(V),
-                float(1.0 / temperature),
-                int(ignore_index),
-                int(block_size),
-                int(return_entropy),
-                int(num_selected),
-            ),
-        )
+        with device_context(_input.device):
+            ct.launch(
+                torch.cuda.current_stream(),
+                (end - start, 1, 1),
+                _fused_scaled_cross_entropy_forward_kernel_ct,
+                (
+                    logits_chunk,
+                    target[start:end],
+                    nll[start:end],
+                    entropy_arg,
+                    lse[start:end],
+                    chunk_ids,
+                    selected_arg[start:end],
+                    int(V),
+                    float(1.0 / temperature),
+                    int(ignore_index),
+                    int(block_size),
+                    int(return_entropy),
+                    int(num_selected),
+                ),
+            )
 
     outputs = (nll, entropy, lse)
     return outputs + (selected,) if selected is not None else outputs
@@ -413,29 +415,30 @@ def fused_scaled_cross_entropy_backward(
         grad_logits_chunk = grad_logits_workspace[: end - start]
         torch.mm(input_chunk, weight.t(), out=grad_logits_chunk)
 
-        ct.launch(
-            torch.cuda.current_stream(),
-            (end - start, 1, 1),
-            _fused_scaled_cross_entropy_backward_kernel_ct,
-            (
-                grad_logits_chunk,
-                target[start:end],
-                lse[start:end],
-                entropy[start:end] if entropy is not None else dummy_input_dtype,
-                grad_nll[start:end] if grad_nll is not None else dummy_f32,
-                grad_entropy[start:end] if grad_entropy is not None else dummy_input_dtype,
-                chunk_ids,
-                grad_selected[start:end] if num_selected else dummy_f32.view(1, 1),
-                selected_grad_sum[start:end] if num_selected else dummy_f32,
-                int(V),
-                float(1.0 / temperature),
-                int(ignore_index),
-                int(block_size),
-                int(grad_nll is not None),
-                int(grad_entropy is not None),
-                int(num_selected),
-            ),
-        )
+        with device_context(_input.device):
+            ct.launch(
+                torch.cuda.current_stream(),
+                (end - start, 1, 1),
+                _fused_scaled_cross_entropy_backward_kernel_ct,
+                (
+                    grad_logits_chunk,
+                    target[start:end],
+                    lse[start:end],
+                    entropy[start:end] if entropy is not None else dummy_input_dtype,
+                    grad_nll[start:end] if grad_nll is not None else dummy_f32,
+                    grad_entropy[start:end] if grad_entropy is not None else dummy_input_dtype,
+                    chunk_ids,
+                    grad_selected[start:end] if num_selected else dummy_f32.view(1, 1),
+                    selected_grad_sum[start:end] if num_selected else dummy_f32,
+                    int(V),
+                    float(1.0 / temperature),
+                    int(ignore_index),
+                    int(block_size),
+                    int(grad_nll is not None),
+                    int(grad_entropy is not None),
+                    int(num_selected),
+                ),
+            )
 
         if grad_input is not None:
             torch.mm(grad_logits_chunk, weight, out=grad_input[start:end])

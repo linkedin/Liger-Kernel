@@ -119,6 +119,7 @@ from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dt
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduce import row_reduce
 from liger_kernel.ops.backends._cutedsl._cute_lib.reduction_base import ReductionBase
 from liger_kernel.ops.backends._cutedsl._cute_lib.rmsnorm_fwd import rmsnorm_fwd as _cutedsl_rmsnorm_fwd
+from liger_kernel.ops.utils import device_context
 
 # Same ceiling as the LayerNorm sibling — beyond this the kernel triggers
 # the cluster-reduce path which uses ``cute.arch.ProxyKind`` (missing on
@@ -732,16 +733,17 @@ def _rms_norm_cutedsl_backward(
 
     # The environment-stream argument configured in _get_bwd_kernel is supplied
     # by TVM FFI from the current PyTorch stream, so callers omit it here.
-    compiled(
-        x_flat,
-        w_kernel,
-        dy_flat,
-        rstd,
-        dx,
-        dw_partial,
-        sm_count,
-        ds_flat,
-    )
+    with device_context(x_flat.device):
+        compiled(
+            x_flat,
+            w_kernel,
+            dy_flat,
+            rstd,
+            dx,
+            dw_partial,
+            sm_count,
+            ds_flat,
+        )
 
     if has_weight:
         dw = dw_partial.sum(dim=0)

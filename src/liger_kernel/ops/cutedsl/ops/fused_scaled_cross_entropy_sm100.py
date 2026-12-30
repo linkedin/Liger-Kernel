@@ -31,6 +31,7 @@ from liger_kernel.ops.fused_linear_scaled_cross_entropy import _validate_selecte
 from liger_kernel.ops.fused_linear_scaled_cross_entropy import _validate_temperature
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
+from liger_kernel.ops.utils import device_context
 
 _ALIGNMENT = 64
 _TOKEN_ALIGNMENT = 256
@@ -354,7 +355,8 @@ def _gemm(a, b, epilogue, args, key, *, tma_output=None, reduce_add_output=False
                 tile_n,
             )
         _COMPILE_CACHE[cache_key] = compiled
-    compiled(m_a, m_b, m_output, stream, cute_args)
+    with device_context(a.device):
+        compiled(m_a, m_b, m_output, stream, cute_args)
 
 
 def _pad_matrix(tensor, rows, cols):
@@ -417,15 +419,16 @@ def _forward(x, weight, target, temperature, ignore_index, return_entropy, selec
             ),
             ("forward", return_entropy, num_selected),
         )
-    args = _arguments((partial, target, target_logits, nll, lse, entropy, saved_entropy, selected))
-    stream = _driver_stream(_current_stream(x.device))
-    key = (x.device, "finalize", return_entropy, num_selected)
-    compiled = _COMPILE_CACHE.get(key)
-    if compiled is None:
-        with _compile_guard():
-            compiled = cute.compile(_finalize, *args, Int64(ignore_index), return_entropy, num_selected, stream)
-        _COMPILE_CACHE[key] = compiled
-    compiled(*args, Int64(ignore_index), stream)
+    with device_context(x.device):
+        args = _arguments((partial, target, target_logits, nll, lse, entropy, saved_entropy, selected))
+        stream = _driver_stream(_current_stream(x.device))
+        key = (x.device, "finalize", return_entropy, num_selected)
+        compiled = _COMPILE_CACHE.get(key)
+        if compiled is None:
+            with _compile_guard():
+                compiled = cute.compile(_finalize, *args, Int64(ignore_index), return_entropy, num_selected, stream)
+            _COMPILE_CACHE[key] = compiled
+        compiled(*args, Int64(ignore_index), stream)
     return nll, entropy, selected, x, weight, target, lse, saved_entropy, selected_ids
 
 

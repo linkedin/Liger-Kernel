@@ -93,6 +93,7 @@ from liger_kernel.ops.backends._cutedsl._cute_lib.compile_utils import make_fake
 from liger_kernel.ops.backends._cutedsl._cute_lib.dtype_map import torch2cute_dtype_map
 from liger_kernel.ops.backends._triton.jsd import jsd_loss_and_grad_triton
 from liger_kernel.ops.jsd import LigerJSDFunction
+from liger_kernel.ops.utils import device_context
 
 
 def _max_capability() -> int:
@@ -495,7 +496,8 @@ def _jsd_loss_and_grad_cutedsl(
     compiled = _get_kernel(
         x_flat.dtype, y_flat.dtype, loss.dtype, dx.dtype, V, float(beta), has_label=label_arg is not None
     )
-    compiled(x_flat, y_flat, loss, dx, label_arg, scale, int(ignore_index))
+    with device_context(student_prob.device):
+        compiled(x_flat, y_flat, loss, dx, label_arg, scale, int(ignore_index))
 
     return loss, dx
 
