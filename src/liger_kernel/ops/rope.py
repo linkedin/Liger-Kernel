@@ -116,6 +116,165 @@ def _triton_rope(
         tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
 
 
+@triton.jit
+def _triton_rope_bhsd(
+    q_ptr,
+    k_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_stride_b,
+    q_stride_h,
+    q_stride_s,
+    k_stride_b,
+    k_stride_h,
+    k_stride_s,
+    qo_stride_b,
+    qo_stride_h,
+    qo_stride_s,
+    ko_stride_b,
+    ko_stride_h,
+    ko_stride_s,
+    cos_stride_b,
+    cos_stride_s,
+    sin_stride_b,
+    sin_stride_s,
+    sl,
+    cos_bs: tl.constexpr,
+    n_qh: tl.constexpr,
+    n_kh: tl.constexpr,
+    hd: tl.constexpr,
+    rd: tl.constexpr,
+    pad_rd_half: tl.constexpr,
+    pad_tail: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BACKWARD_PASS: tl.constexpr = False,
+):
+    # Coalesced out-of-place RoPE for contiguous [B, H, S, D] tensors.
+    # Each program owns one (batch, head) and a BLOCK_S tile of consecutive tokens,
+    # avoiding the .transpose(1, 2).contiguous() copies of both Q and K.
+    bh_id = tl.program_id(0).to(tl.int64)
+    s_tile = tl.program_id(1).to(tl.int64)
+
+    total_h = n_qh + n_kh
+    b = bh_id // total_h
+    h_local = bh_id % total_h
+
+    s_offs = s_tile * BLOCK_S + tl.arange(0, BLOCK_S)
+    s_mask = s_offs < sl
+    c_offs = tl.arange(0, pad_rd_half)
+    c_mask = c_offs < (rd // 2)
+    mask = s_mask[:, None] & c_mask[None, :]
+
+    cos_b_off = tl.where(cos_bs == 1, 0, b * cos_stride_b)
+    sin_b_off = tl.where(cos_bs == 1, 0, b * sin_stride_b)
+    cos_val = tl.load(
+        cos_ptr + cos_b_off + s_offs[:, None] * cos_stride_s + c_offs[None, :],
+        mask=mask,
+        other=0,
+    )
+    sin_val = tl.load(
+        sin_ptr + sin_b_off + s_offs[:, None] * sin_stride_s + c_offs[None, :],
+        mask=mask,
+        other=0,
+    )
+
+    if h_local < n_qh:
+        h = h_local
+        in_base = q_ptr + b * q_stride_b + h * q_stride_h
+        out_base = q_out_ptr + b * qo_stride_b + h * qo_stride_h
+        in_off_1 = s_offs[:, None] * q_stride_s + c_offs[None, :]
+        out_off_1 = s_offs[:, None] * qo_stride_s + c_offs[None, :]
+        x1 = tl.load(in_base + in_off_1, mask=mask, other=0).to(sin_val.dtype)
+        x2 = tl.load(in_base + in_off_1 + (rd // 2), mask=mask, other=0).to(sin_val.dtype)
+        if not BACKWARD_PASS:
+            y1 = x1 * cos_val - x2 * sin_val
+            y2 = x2 * cos_val + x1 * sin_val
+        else:
+            y1 = x1 * cos_val + x2 * sin_val
+            y2 = x2 * cos_val - x1 * sin_val
+        tl.store(out_base + out_off_1, y1, mask=mask)
+        tl.store(out_base + out_off_1 + (rd // 2), y2, mask=mask)
+        if rd < hd:
+            t_offs = tl.arange(0, pad_tail)
+            t_mask = s_mask[:, None] & (t_offs[None, :] < (hd - rd))
+            tail = tl.load(in_base + s_offs[:, None] * q_stride_s + rd + t_offs[None, :], mask=t_mask, other=0)
+            tl.store(out_base + s_offs[:, None] * qo_stride_s + rd + t_offs[None, :], tail, mask=t_mask)
+    else:
+        h = h_local - n_qh
+        in_base = k_ptr + b * k_stride_b + h * k_stride_h
+        out_base = k_out_ptr + b * ko_stride_b + h * ko_stride_h
+        in_off_1 = s_offs[:, None] * k_stride_s + c_offs[None, :]
+        out_off_1 = s_offs[:, None] * ko_stride_s + c_offs[None, :]
+        x1 = tl.load(in_base + in_off_1, mask=mask, other=0).to(sin_val.dtype)
+        x2 = tl.load(in_base + in_off_1 + (rd // 2), mask=mask, other=0).to(sin_val.dtype)
+        if not BACKWARD_PASS:
+            y1 = x1 * cos_val - x2 * sin_val
+            y2 = x2 * cos_val + x1 * sin_val
+        else:
+            y1 = x1 * cos_val + x2 * sin_val
+            y2 = x2 * cos_val - x1 * sin_val
+        tl.store(out_base + out_off_1, y1, mask=mask)
+        tl.store(out_base + out_off_1 + (rd // 2), y2, mask=mask)
+        if rd < hd:
+            t_offs = tl.arange(0, pad_tail)
+            t_mask = s_mask[:, None] & (t_offs[None, :] < (hd - rd))
+            tail = tl.load(in_base + s_offs[:, None] * k_stride_s + rd + t_offs[None, :], mask=t_mask, other=0)
+            tl.store(out_base + s_offs[:, None] * ko_stride_s + rd + t_offs[None, :], tail, mask=t_mask)
+
+
+def _rope_bhsd_fast(q, k, cos, sin, rotary_dim, backward):
+    batch_size, n_q_head, seq_len, head_dim = q.shape
+    n_kv_head = k.shape[1]
+    cos = cos.contiguous()
+    sin = sin.contiguous()
+    q_out = torch.empty_like(q, memory_format=torch.contiguous_format)
+    k_out = torch.empty_like(k, memory_format=torch.contiguous_format)
+    if batch_size == 0 or seq_len == 0:
+        return q_out, k_out, cos, sin
+    pad_rd_half = triton.next_power_of_2(rotary_dim // 2)
+    pad_tail = triton.next_power_of_2(max(head_dim - rotary_dim, 1))
+    block_s = 16 if pad_rd_half <= 64 else max(1, 1024 // pad_rd_half)
+    grid = (batch_size * (n_q_head + n_kv_head), triton.cdiv(seq_len, block_s))
+    _triton_rope_bhsd[grid](
+        q,
+        k,
+        q_out,
+        k_out,
+        cos,
+        sin,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        q_out.stride(0),
+        q_out.stride(1),
+        q_out.stride(2),
+        k_out.stride(0),
+        k_out.stride(1),
+        k_out.stride(2),
+        cos.stride(0),
+        cos.stride(1),
+        sin.stride(0),
+        sin.stride(1),
+        seq_len,
+        cos.shape[0],
+        n_q_head,
+        n_kv_head,
+        head_dim,
+        rotary_dim,
+        pad_rd_half,
+        pad_tail,
+        BLOCK_S=block_s,
+        BACKWARD_PASS=backward,
+        num_warps=4,
+    )
+    return q_out, k_out, cos, sin
+
+
 def _resolve_rotary_dim(cos, head_dim, rotary_dim):
     # By default the rotary width is the width of cos/sin, which holds for the duplicated
     # `cat(freqs, freqs)` layout (Llama, partial RoPE). A caller whose cos/sin are not duplicated
@@ -162,6 +321,12 @@ def rope_forward(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=
     if cos.ndim == 2:
         cos = cos.unsqueeze(0)
         sin = sin.unsqueeze(0)
+
+    # Fast path for contiguous [B, H, S, D] inputs with seq_len > 1: avoids two
+    # full-tensor .transpose(1, 2).contiguous() copies and returns contiguous [B, H, S, D].
+    if q.is_contiguous() and k.is_contiguous() and q.shape[2] > 1:
+        rotary_dim = _resolve_rotary_dim(cos, q.shape[-1], rotary_dim)
+        return _rope_bhsd_fast(q, k, cos, sin, rotary_dim, backward=False)
 
     # Kernel indexes [B, S, H, D]. A size-1 sequence needs its token stride
     # rebuilt; contiguous() alone leaves stride(1) == head_dim.
@@ -224,6 +389,11 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
     if cos.ndim == 2:
         cos = cos.unsqueeze(0)
         sin = sin.unsqueeze(0)
+
+    if dq.is_contiguous() and dk.is_contiguous() and dq.shape[2] > 1:
+        rotary_dim = _resolve_rotary_dim(cos, dq.shape[-1], rotary_dim)
+        dq_out, dk_out, _, _ = _rope_bhsd_fast(dq, dk, cos, sin, rotary_dim, backward=True)
+        return dq_out, dk_out
 
     dq, dq_row_stride = _token_row(dq.transpose(1, 2))
     dk, dk_row_stride = _token_row(dk.transpose(1, 2))
