@@ -129,7 +129,9 @@ def jsd_loss_and_grad_triton(
     BLOCK_SIZE = min(_JSD_TRITON_BLOCK_SIZE, _next_pow2(V))
     has_label = shift_labels is not None
 
-    loss = torch.zeros((BT, V), dtype=torch.float32, device=student_prob.device)
+    # empty, not zeros: _jsd_kernel stores loss for every element, including
+    # zeros for ignored rows, so a zero-fill would be a wasted (BT, V) pass.
+    loss = torch.empty((BT, V), dtype=torch.float32, device=student_prob.device)
     label_arg = shift_labels if has_label else torch.empty(1, device=student_prob.device)
 
     _jsd_kernel[(BT,)](
