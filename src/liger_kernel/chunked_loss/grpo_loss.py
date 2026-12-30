@@ -33,6 +33,11 @@ def get_gamma_weights(
     Computed in log space and detached (via ``@torch.no_grad``) so ``phi_seq`` acts purely
     as a gradient-scaling coefficient. Returns a (B, 1) tensor.
     TRL reference: ``trl.trainer.grpo_trainer.GRPOTrainer.get_gamma_weights``.
+
+    A per-token ``importance_sampling_ratio`` (B, T) only counts on the tokens selected by
+    ``mask``. Callers pass ``vespo_token_mask(attention_mask, importance_sampling_ratio)`` as
+    ``mask`` so tokens dropped by vLLM ``token_mask`` correction (ratio 0) are left out, as TRL
+    does with its ``vespo_mask``. A sequence-level ratio (B, 1) is applied once per sequence.
     """
     lower_clamp = math.log(1e-8)
 
@@ -41,6 +46,9 @@ def get_gamma_weights(
 
     if importance_sampling_ratio is not None:
         log_is_ratio = torch.clamp(torch.log(importance_sampling_ratio), lower_clamp, 20.0)
+        if log_is_ratio.shape[-1] != 1:
+            # Token-level ratio: padding and dropped tokens must not move the sequence weight.
+            log_is_ratio = log_is_ratio * mask
         seq_log_ratio = seq_log_ratio + torch.sum(log_is_ratio, dim=-1, keepdim=True)
 
     log_w_seq = torch.clamp(seq_log_ratio, lower_clamp, 20.0)
@@ -53,6 +61,18 @@ def get_gamma_weights(
     log_phi = lambda_seq + k_seq * log_w_seq - lambda_seq * w_seq
     phi_seq = torch.exp(log_phi).nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
     return phi_seq
+
+
+def vespo_token_mask(mask: torch.Tensor, importance_sampling_ratio: Optional[torch.Tensor]) -> torch.Tensor:
+    """Tokens that take part in the VESPO loss.
+
+    vLLM ``token_mask`` correction drops a token by zeroing its importance sampling ratio. TRL removes such
+    tokens from both the sequence weight and the per-token loss (``vespo_mask = mask * (ratio > 0)``).
+    A sequence-level ratio (B, 1) or no ratio leaves ``mask`` unchanged.
+    """
+    if importance_sampling_ratio is None or importance_sampling_ratio.shape[-1] == 1:
+        return mask
+    return mask * (importance_sampling_ratio > 0).to(mask.dtype)
 
 
 def sapo_loss_fn(importance_ratio: torch.Tensor, temperature: float) -> torch.Tensor:
@@ -185,10 +205,13 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
             # Reference: TRL grpo_trainer.get_gamma_weights. The vllm correction for
             # distribution mismatch is folded into phi_seq via ``importance_sampling_ratio``
             # rather than multiplying per_token_loss.
+            # Tokens dropped by vLLM token_mask correction (ratio 0) are left out of both the
+            # sequence weight and the policy gradient (TRL's vespo_mask).
+            vespo_mask = vespo_token_mask(attention_mask, vllm_is_ratio)
             phi_seq = get_gamma_weights(
                 advantages=advantages,
                 log_ratio_per_token=log_ratio,
-                mask=attention_mask,
+                mask=vespo_mask,
                 importance_sampling_ratio=vllm_is_ratio,
                 k_pos=vespo_k_pos,
                 lambda_pos=vespo_lambda_pos,
@@ -196,6 +219,7 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
                 lambda_neg=vespo_lambda_neg,
             )
             per_token_loss = -phi_seq * advantages.unsqueeze(1) * per_token_logps
+            per_token_loss = per_token_loss * vespo_mask.to(per_token_loss.dtype)
         else:
             # Apply delta (two-sided clipping from INTELLECT-2) to coef_1
             if delta is not None:
