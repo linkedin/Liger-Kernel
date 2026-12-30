@@ -188,7 +188,7 @@ def fused_linear_kl_div_forward(
 
     inc_factor = triton.cdiv(V, _CHUNK_MEM_CONST * H)
     chunk_size = triton.next_power_of_2(triton.cdiv(BT, inc_factor))
-    chunk_size = min(chunk_size, BT)  # a single chunk covers BT when the budget allows; never exceed BT
+    chunk_size = max(min(chunk_size, BT), 1)  # never exceed BT; stay >= 1 so an empty batch (BT == 0) runs zero chunks
     num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
 
     if accum_dtype is None:

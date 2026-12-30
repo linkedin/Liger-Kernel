@@ -622,3 +622,21 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+@pytest.mark.parametrize("reduction", ["batchmean", "mean", "sum"])
+@pytest.mark.parametrize("with_labels", [False, True])
+def test_empty_batch(reduction, with_labels):
+    # BT == 0 can reach the loss when a rank or micro-batch ends up with no tokens.
+    H, V = 32, 64
+    student_input = torch.randn(0, H, device=device, requires_grad=True)
+    student_weight = torch.randn(V, H, device=device, requires_grad=True)
+    target = torch.randn(0, V, device=device).softmax(dim=-1)
+    label = torch.empty(0, dtype=torch.long, device=device) if with_labels else None
+
+    loss = liger_fused_linear_kl_div(student_input, student_weight, target, label, reduction=reduction)
+    assert loss.item() == 0.0
+
+    loss.backward()
+    assert student_input.grad.shape == (0, H)
+    assert torch.count_nonzero(student_weight.grad) == 0

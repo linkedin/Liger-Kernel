@@ -324,7 +324,7 @@ def fused_linear_jsd_forward(
     chunk_mem_const = _CHUNK_MEM_CONST_B300 if _cc > 100 else (_CHUNK_MEM_CONST_B200 if _cc == 100 else 1)
     inc_factor = triton.cdiv(V, chunk_mem_const * H)
     chunk_size = triton.next_power_of_2(triton.cdiv(BT, inc_factor))  # ceil(BT / inc_factor)
-    chunk_size = min(chunk_size, BT)
+    chunk_size = max(min(chunk_size, BT), 1)  # BT == 0 (empty batch) leaves num_chunks at 0 instead of dividing by 0
     num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
 
     if accum_dtype is None:
