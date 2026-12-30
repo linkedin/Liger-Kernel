@@ -130,6 +130,15 @@ def fused_linear_cross_entropy_forward(
     # TODO: evaluate how CUDA synchronization caused by .item() affects the speed
     target_mask = target != ignore_index
     total_n_non_ignore = target_mask.sum().item()
+    # This kernel does an unguarded tl.load(X_ptr + y) / tl.store(X_ptr + y),
+    # so an out-of-bounds target silently corrupts adjacent GPU memory.
+    # LigerCrossEntropyLoss already guards this; the fused path must too.
+    if total_n_non_ignore > 0:
+        bounds_check_targets = target[target_mask]
+        assert bounds_check_targets.max() < V, (
+            f"Target {bounds_check_targets.max()} is out of bounds. Expected < {V}"
+        )
+        assert bounds_check_targets.min() >= 0, f"Target {bounds_check_targets.min()} is out of bounds. Expected >= 0"
     total_sum_non_ignore_ce_weight = total_n_non_ignore
     ce_weight_sum = 0.0
     if ce_weight is not None:

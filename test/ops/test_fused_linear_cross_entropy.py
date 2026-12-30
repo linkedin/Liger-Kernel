@@ -86,6 +86,17 @@ def _flce_ref(
 @pytest.mark.parametrize("backend", _REGISTERED_BACKENDS or ["__none__"])
 @pytest.mark.parametrize("shape", FLCE_TEST_SHAPES)
 @pytest.mark.parametrize("dtype", FLCE_TEST_DTYPES)
+def test_fused_linear_cross_entropy_rejects_out_of_bounds_target_before_kernel():
+    # An OOB target must raise a clear AssertionError before the Triton
+    # kernel launches an unguarded tl.load/tl.store on it.
+    BT, V, H = 4, 17, 32
+    _input = torch.randn(BT, H, dtype=torch.float32)
+    weight = torch.randn(V, H, dtype=torch.float32)
+    oob = torch.tensor([0, 1, 2, V], dtype=torch.long)  # V is out of range
+    with pytest.raises(AssertionError, match="out of bounds"):
+        flce_ops.fused_linear_cross_entropy_forward(_input, weight, oob)
+
+
 def test_fused_linear_cross_entropy_correctness(backend, shape, dtype):
     """Forward + backward parity against the PyTorch FLCE reference."""
     if backend == "__none__":
