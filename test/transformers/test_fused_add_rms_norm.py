@@ -286,3 +286,23 @@ def test_torch_compile_dynamic_batch_matches_eager(dtype):
             actual = compiled(x, residual)
         for got, want in zip(actual, expected):
             torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+
+
+def test_fused_add_rms_norm_large_fp32_no_overflow():
+    from liger_kernel.ops.fused_add_rms_norm import fused_add_rms_norm_forward
+
+    torch.manual_seed(0)
+    x = torch.randn(32, 256, device=device, dtype=torch.float32) * 1e20
+    r = x.clone()
+    w = torch.ones(256, device=device, dtype=torch.float32)
+
+    s_ref = (x + r).double()
+    ref_y = (s_ref * torch.rsqrt(s_ref.square().mean(-1, keepdim=True) + 1e-6)).float()
+
+    res = fused_add_rms_norm_forward(x, r, w, eps=1e-6, offset=0.0, casting_mode=0)
+    y, rstd = res[0], res[2]
+    assert torch.isfinite(y).all()
+    assert torch.isfinite(rstd).all()
+    rel_l2 = (y.double() - ref_y.double()).norm() / ref_y.double().norm()
+    assert rel_l2.item() < 1e-5
+    torch.testing.assert_close(y, ref_y, atol=1e-5, rtol=1e-5)
