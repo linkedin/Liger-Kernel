@@ -273,7 +273,7 @@ class LigerFusedLinearDistillationBase(torch.autograd.Function):
         if compiled:
             accumulate_chunk = torch.compile(accumulate_chunk)
 
-        num_chunks = max(1, student_input.shape[0] // CHUNK_SIZE)
+        num_chunks = max(1, (student_input.shape[0] + CHUNK_SIZE - 1) // CHUNK_SIZE)
         _student_input_chunks = torch.chunk(student_input, chunks=num_chunks, dim=0)
         _teacher_input_chunks = torch.chunk(teacher_input, chunks=num_chunks, dim=0)
         _target_chunks = torch.chunk(target, chunks=num_chunks, dim=0)
