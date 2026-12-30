@@ -109,3 +109,22 @@ def test_liger_group_norm_low_precision_statistics(shape, num_groups, offset, dt
 
     assert torch.isfinite(liger_output).all()
     assert torch.allclose(liger_output.float(), torch_output, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("width", [513, 32771])
+def test_group_norm_shifted_statistics(width):
+    # Both constant and low-variance groups lose precision in E[x^2] - E[x]^2.
+    x = torch.full((2, 4, width), 4096.0, device=device)
+    x[1, :, 0::2] += 0.25
+    x[1, :, 1::2] -= 0.25
+    layer = LigerGroupNorm(4, 2, eps=1e-6).to(device)
+    actual = layer(x)
+    expected = torch.nn.functional.group_norm(x.double(), 2, eps=1e-6)
+    torch.testing.assert_close(actual, expected.float(), atol=1e-3, rtol=1e-4)
+
+
+def test_group_norm_constant_group():
+    x = torch.full((2, 4, 25, 10), 5.3, device=device)
+    layer = LigerGroupNorm(4, 2, eps=1e-6, bias=True).to(device)
+    expected = layer.bias.view(1, -1, 1, 1).expand_as(x)
+    torch.testing.assert_close(layer(x), expected, atol=5e-4, rtol=0)
