@@ -162,13 +162,87 @@ def _kldiv_kernel_backward_scaled(
         tl.store(dx_ptr + offsets, res.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
+_KLDIV_FLAT_BLOCK_SIZE = 1024
+_KLDIV_FLAT_NUM_WARPS = 4
+
+
+@triton.jit
+def _kldiv_forward_none_flat_kernel(
+    y_ptr,
+    gt_ptr,
+    loss_ptr,
+    n_elements,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+    log_target: tl.constexpr = False,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    eps = tl.cast(eps, tl.float32)
+
+    y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    y_true = tl.load(gt_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+
+    if not log_target:
+        loss = y_true * (tl.log(tl.maximum(y_true, eps)) - y)
+    else:
+        loss = tl.exp(y_true) * (y_true - y)
+
+    tl.store(loss_ptr + offsets, loss, mask=mask)
+
+
+@triton.jit
+def _kldiv_backward_scaled_flat_kernel(
+    target_ptr,
+    grad_output_ptr,
+    dx_ptr,
+    n_elements,
+    scale,
+    BLOCK_SIZE: tl.constexpr,
+    log_target: tl.constexpr,
+    APPLY_SCALE: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    g = tl.load(grad_output_ptr).to(tl.float32)
+    target = tl.load(target_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    if not log_target:
+        res = target * -1
+    else:
+        res = -tl.exp(target)
+    res = res * g
+    if APPLY_SCALE:
+        res = res * scale
+    tl.store(dx_ptr + offsets, res.to(dx_ptr.dtype.element_ty), mask=mask)
+
+
 def kldiv_forward_triton(y_pred, y_true, log_target, reduction, eps):  # [BT, V]
     BT, V = y_pred.shape
+    reduction = _str_to_reduction_mode[reduction]
+
+    if reduction == _REDUCTION_MODE_NONE.value and y_pred.is_contiguous() and y_true.is_contiguous():
+        output_tensor = torch.empty((BT, V), device=y_pred.device, dtype=torch.float32)
+        n_elements = output_tensor.numel()
+        if n_elements > 0:
+            grid = (triton.cdiv(n_elements, _KLDIV_FLAT_BLOCK_SIZE),)
+            _kldiv_forward_none_flat_kernel[grid](
+                y_pred,
+                y_true,
+                output_tensor,
+                n_elements,
+                eps=eps,
+                BLOCK_SIZE=_KLDIV_FLAT_BLOCK_SIZE,
+                num_warps=_KLDIV_FLAT_NUM_WARPS,
+                log_target=log_target,
+            )
+        return output_tensor
+
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
     num_warps = 32 if infer_device() == "xpu" else get_num_warps(BLOCK_SIZE)
 
     grid = (BT,)
-    reduction = _str_to_reduction_mode[reduction]
 
     out_size = (BT, V) if reduction == _REDUCTION_MODE_NONE.value else (BT,)
     output_tensor = torch.zeros(out_size, device=y_pred.device, dtype=torch.float32)
@@ -301,20 +375,36 @@ class LigerKLDivLossFunction(torch.autograd.Function):
                 else 1.0
             )
             dx = torch.empty_like(y_true, dtype=ctx.input_dtype)
-            BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
-            _kldiv_kernel_backward_scaled[(BT,)](
-                y_true,
-                y_true.stride(0),
-                grad_output.reshape(1).to(torch.float32),
-                dx,
-                dx.stride(0),
-                V,
-                scale,
-                BLOCK_SIZE=BLOCK_SIZE,
-                num_warps=get_num_warps(BLOCK_SIZE),
-                log_target=ctx.log_target,
-                APPLY_SCALE=denom is not None,
-            )
+            n_elements = dx.numel()
+            if n_elements > 0:
+                if y_true.is_contiguous():
+                    grid = (triton.cdiv(n_elements, _KLDIV_FLAT_BLOCK_SIZE),)
+                    _kldiv_backward_scaled_flat_kernel[grid](
+                        y_true,
+                        grad_output.reshape(1).to(torch.float32),
+                        dx,
+                        n_elements,
+                        scale,
+                        BLOCK_SIZE=_KLDIV_FLAT_BLOCK_SIZE,
+                        num_warps=_KLDIV_FLAT_NUM_WARPS,
+                        log_target=ctx.log_target,
+                        APPLY_SCALE=denom is not None,
+                    )
+                else:
+                    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+                    _kldiv_kernel_backward_scaled[(BT,)](
+                        y_true,
+                        y_true.stride(0),
+                        grad_output.reshape(1).to(torch.float32),
+                        dx,
+                        dx.stride(0),
+                        V,
+                        scale,
+                        BLOCK_SIZE=BLOCK_SIZE,
+                        num_warps=get_num_warps(BLOCK_SIZE),
+                        log_target=ctx.log_target,
+                        APPLY_SCALE=denom is not None,
+                    )
             return dx, None, None, None, None
 
         grad_dtype = torch.promote_types(torch.float32, torch.promote_types(ctx.input_dtype, y_true.dtype))
