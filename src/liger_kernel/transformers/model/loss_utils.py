@@ -6,6 +6,11 @@ from typing import Tuple
 import torch
 import torch.nn as nn
 
+try:
+    from torch.distributed.tensor import DTensor
+except ImportError:  # torch built without distributed support
+    DTensor = None
+
 import liger_kernel.transformers.functional as F
 
 from liger_kernel.transformers.functional import CrossEntropyOutput
@@ -92,6 +97,13 @@ def LigerForCausalLMLoss(
     shift_labels = shift_labels.view(-1)
     # Enable model parallelism
     shift_labels = shift_labels.to(hidden_states.device)
+
+    # FSDP2 keeps the main weights as fp32 DTensor shards. The fused kernel cannot consume a
+    # DTensor, and an uncast full_tensor() silently promotes the lm_head GEMMs to fp32, which is
+    # much slower than bf16. Unshard the weight and cast it back to the compute dtype.
+    if DTensor is not None and isinstance(lm_head_weight, DTensor):
+        lm_head_weight = lm_head_weight.full_tensor().to(hidden_states.dtype)
+
     result = fixed_fused_linear_cross_entropy(
         hidden_states,
         lm_head_weight,
