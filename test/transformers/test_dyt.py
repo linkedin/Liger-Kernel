@@ -49,6 +49,8 @@ device = infer_device()
         (4, 16, 2048),
         (1, 1, 1023),  # Minimal batch/seq with near power-of-2 hidden
         (3, 7, 256),  # Prime numbers for batch/seq
+        (8, 32, 64),  # Short-row 2D packed path (power-of-2 N)
+        (8, 25, 129),  # Short-row 2D packed path (non-power-of-2 N)
     ],
 )
 @pytest.mark.parametrize(
