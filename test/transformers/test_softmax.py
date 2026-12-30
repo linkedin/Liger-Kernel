@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -165,3 +167,42 @@ def test_dominant_entry_does_not_collapse(V, dtype, rtol):
     liger_softmax(_input).backward(dy)
 
     assert_grad_close_per_row(_input.grad, _ref.grad, rtol)
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this device")
+@pytest.mark.parametrize("V", [4096, 100003])
+def test_softmax_backward_bf16_fp32_accumulation(V):
+    """Constant upstream gradients must cancel to ~0 in bf16 without fp32 dot-product drift (#1885)."""
+    torch.manual_seed(0)
+    x = torch.randn(32, V, dtype=torch.bfloat16, device=device)
+    x[:, :2] = math.log(0.1 * V)
+    x.requires_grad_(True)
+
+    y = liger_softmax(x)
+    y.backward(torch.ones_like(y))
+
+    assert x.grad.abs().max().item() < 5e-5
+
+
+@pytest.mark.parametrize("V", [4096, 100003])
+def test_softmax_backward_fp16_no_overflow(V):
+    """Large fp16 upstream gradients must not overflow tl.sum(dy * y) or (dy_k - dy) to inf/NaN (#1885)."""
+    torch.manual_seed(0)
+    x = torch.randn(2, V, dtype=torch.float16, device=device) * 4.0
+    x[:, -1] = -50.0
+    valid = 3000 if V <= 65536 else 60000
+    x[0].fill_(-1e4)
+    x[0, :valid] = 0.0
+
+    dy = torch.full_like(x, -35000.0)
+    dy.scatter_(1, x.argmax(dim=-1, keepdim=True), 35000.0)
+    dy[0].fill_(65504.0)
+
+    x_ref = x.double().requires_grad_(True)
+    torch.softmax(x_ref, dim=-1).backward(dy.double())
+
+    x_liger = x.clone().requires_grad_(True)
+    liger_softmax(x_liger).backward(dy)
+
+    assert torch.isfinite(x_liger.grad).all()
+    torch.testing.assert_close(x_liger.grad.double(), x_ref.grad, rtol=1e-2, atol=5e-3)

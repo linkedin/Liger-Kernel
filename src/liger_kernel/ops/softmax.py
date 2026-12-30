@@ -77,8 +77,8 @@ def _softmax_single_block_backward_kernel(
     offs = tl.arange(0, BLOCK_SIZE)
     mask = offs < n_cols
 
-    dy = tl.load(dy_ptr + row_id * dy_stride + offs, mask=mask, other=0.0)
-    y = tl.load(y_ptr + row_id * y_stride + offs, mask=mask, other=0.0, cache_modifier=".ca")
+    dy = tl.load(dy_ptr + row_id * dy_stride + offs, mask=mask, other=0.0).to(tl.float32)
+    y = tl.load(y_ptr + row_id * y_stride + offs, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
     dot = tl.sum(dy * y, axis=0)
     dx = y * (dy - dot)
     # At the argmax k, dy - dot cancels to 0 once y_k rounds to 1 (arXiv 2610.31642). Using 1 - y_k = sum of the
@@ -88,7 +88,7 @@ def _softmax_single_block_backward_kernel(
     dy_k = tl.sum(tl.where(is_max, dy, 0.0), axis=0)
     dx_k = y_k * tl.sum(tl.where(is_max, 0.0, y * (dy_k - dy)), axis=0)
     dx = tl.where(is_max, dx_k, dx)
-    tl.store(dx_ptr + row_id * dx_stride + offs, dx, mask=mask, cache_modifier=".wb")
+    tl.store(dx_ptr + row_id * dx_stride + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask, cache_modifier=".wb")
 
 
 @triton.jit
@@ -110,8 +110,8 @@ def _softmax_multi_block_backward_kernel(
     for start in tl.range(0, n_cols, BLOCK_SIZE):
         idx = start + offs
         mask = idx < n_cols
-        dy_blk = tl.load(dy_ptr + row_id * dy_stride + idx, mask=mask, other=0.0)
-        y_blk = tl.load(y_ptr + row_id * y_stride + idx, mask=mask, other=0.0, cache_modifier=".ca")
+        dy_blk = tl.load(dy_ptr + row_id * dy_stride + idx, mask=mask, other=0.0).to(tl.float32)
+        y_blk = tl.load(y_ptr + row_id * y_stride + idx, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
         acc += tl.sum(dy_blk * y_blk, axis=0)
         blk_max = tl.max(tl.where(mask, y_blk, -1.0), axis=0)
         argmax = tl.where(blk_max > y_k, tl.min(tl.where(y_blk == blk_max, idx, n_cols)), argmax)
@@ -122,15 +122,15 @@ def _softmax_multi_block_backward_kernel(
     for start in tl.range(0, n_cols, BLOCK_SIZE):
         idx = start + offs
         mask = idx < n_cols
-        dy_blk = tl.load(dy_ptr + row_id * dy_stride + idx, mask=mask, other=0.0)
-        y_blk = tl.load(y_ptr + row_id * y_stride + idx, mask=mask, other=0.0, cache_modifier=".ca")
+        dy_blk = tl.load(dy_ptr + row_id * dy_stride + idx, mask=mask, other=0.0).to(tl.float32)
+        y_blk = tl.load(y_ptr + row_id * y_stride + idx, mask=mask, other=0.0, cache_modifier=".ca").to(tl.float32)
         dx_blk = y_blk * (dy_blk - acc)
         dx_k += tl.sum(tl.where(idx == argmax, 0.0, y_blk * (dy_k - dy_blk)), axis=0)
-        tl.store(dx_ptr + row_id * dx_stride + idx, dx_blk, mask=mask, cache_modifier=".wb")
+        tl.store(dx_ptr + row_id * dx_stride + idx, dx_blk.to(dx_ptr.dtype.element_ty), mask=mask, cache_modifier=".wb")
 
     # Same argmax correction as the single-block kernel, overwriting what the loop stored there.
     tl.debug_barrier()
-    tl.store(dx_ptr + row_id * dx_stride + argmax, y_k * dx_k)
+    tl.store(dx_ptr + row_id * dx_stride + argmax, (y_k * dx_k).to(dx_ptr.dtype.element_ty))
 
 
 def _softmax_forward(x: torch.Tensor) -> Tuple[torch.Tensor, int, int, bool]:
