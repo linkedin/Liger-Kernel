@@ -6,6 +6,7 @@ import triton.language as tl
 
 from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import torch_to_triton_dtype
 from liger_kernel.utils import infer_device
 from liger_kernel.utils import is_npu_available
 
@@ -138,8 +139,8 @@ def _group_norm_backward_kernel(
     UPSTREAM_ptr += batch_idx * X_row_stride
 
     # Mean and rstd are the same shape so have the same strides
-    mean = tl.load(Mean_ptr + batch_idx * Mean_ptr_row_stride + group_idx * Mean_ptr_col_stride)
-    rstd = tl.load(RSTD_ptr + batch_idx * Mean_ptr_row_stride + group_idx * Mean_ptr_col_stride)
+    mean = tl.load(Mean_ptr + batch_idx * Mean_ptr_row_stride + group_idx * Mean_ptr_col_stride).to(tl.float32)
+    rstd = tl.load(RSTD_ptr + batch_idx * Mean_ptr_row_stride + group_idx * Mean_ptr_col_stride).to(tl.float32)
 
     c1 = 0.0
     c2 = 0.0
@@ -150,7 +151,7 @@ def _group_norm_backward_kernel(
         dW = 0.0
         dB = 0.0
         # Move the pointers to the correct channel
-        W = tl.load(W_ptr + channel_idx)
+        W = tl.load(W_ptr + channel_idx).to(tl.float32)
         for i in tl.range(0, hidden_size, BLOCK_SIZE):
             hidden_size_offsets = i + block_range
             mask = hidden_size_offsets < hidden_size
@@ -158,12 +159,12 @@ def _group_norm_backward_kernel(
                 X_ptr + channel_idx * X_col_stride + hidden_size_offsets,
                 mask=mask,
                 other=0.0,
-            )
+            ).to(tl.float32)
             UPSTREAM_grad = tl.load(
                 UPSTREAM_ptr + channel_idx * X_col_stride + hidden_size_offsets,
                 mask=mask,
                 other=0.0,
-            )
+            ).to(tl.float32)
 
             x_hat = (X - mean) * rstd
             dW += tl.sum(UPSTREAM_grad * x_hat)
@@ -174,8 +175,8 @@ def _group_norm_backward_kernel(
             c2 += tl.sum(wdy)
 
         # Need to ensure additions to the same channel are atomic
-        tl.atomic_add(DW_ptr + channel_idx, dW.to(dtype))
-        tl.atomic_add(DB_ptr + channel_idx, dB.to(dtype))
+        tl.atomic_add(DW_ptr + channel_idx, dW.to(DW_ptr.dtype.element_ty))
+        tl.atomic_add(DB_ptr + channel_idx, dB.to(DB_ptr.dtype.element_ty))
 
     N = hidden_size * channels_per_group
     c1 = c1 / N
@@ -183,7 +184,7 @@ def _group_norm_backward_kernel(
 
     for channel_idx in tl.range(group_idx * channels_per_group, (group_idx + 1) * channels_per_group):
         # Move the pointers to the correct channel
-        W = tl.load(W_ptr + channel_idx)
+        W = tl.load(W_ptr + channel_idx).to(tl.float32)
         for i in range(0, hidden_size, BLOCK_SIZE):
             hidden_size_offsets = i + block_range
             mask = hidden_size_offsets < hidden_size
@@ -191,17 +192,17 @@ def _group_norm_backward_kernel(
                 X_ptr + channel_idx * X_col_stride + hidden_size_offsets,
                 mask=mask,
                 other=0.0,
-            )
+            ).to(tl.float32)
             UPSTREAM_grad = tl.load(
                 UPSTREAM_ptr + channel_idx * X_col_stride + hidden_size_offsets,
                 mask=mask,
                 other=0.0,
-            )
+            ).to(tl.float32)
 
             x_hat = (X - mean) * rstd
             wdy = W * UPSTREAM_grad
             dx = (wdy - (x_hat * c1 + c2)) * rstd
-            tl.store(DX_ptr + channel_idx * X_col_stride + hidden_size_offsets, dx, mask=mask)
+            tl.store(DX_ptr + channel_idx * X_col_stride + hidden_size_offsets, dx.to(dtype), mask=mask)
 
 
 def group_norm_forward(X, num_channels, num_groups, W, B, eps):
@@ -253,9 +254,9 @@ def group_norm_backward(dY, X, W, B, Mean, RSTD, num_channels, num_groups):
         dtype=X.dtype,
         device=X.device,
     )
-    DW = torch.zeros((num_channels), dtype=W.dtype, device=W.device)
-    DB = torch.zeros((num_channels), dtype=B.dtype, device=B.device)
-    triton_dtype = tl.float32 if X.dtype == torch.float32 else tl.bfloat16
+    DW = torch.zeros((num_channels), dtype=torch.float32, device=W.device)
+    DB = torch.zeros((num_channels), dtype=torch.float32, device=B.device)
+    triton_dtype = torch_to_triton_dtype[X.dtype]
 
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(hidden_size))
     _group_norm_backward_kernel[(batch_size, num_groups)](
@@ -278,7 +279,7 @@ def group_norm_backward(dY, X, W, B, Mean, RSTD, num_channels, num_groups):
     )
 
     # Return tensors in the original shape
-    return DX.view(*shape), DW, DB
+    return DX.view(*shape), DW.to(W.dtype), DB.to(B.dtype)
 
 
 class LigerGroupNormFunction(torch.autograd.Function):
