@@ -755,3 +755,101 @@ def test_ce_true_class_grad_confident_predictions(dtype, reduction, label_smooth
         f"cutedsl true-class grad error {cutedsl_err:.3e} exceeds torch's {torch_err:.3e} "
         f"(reduction={reduction}, label_smoothing={label_smoothing}, dtype={dtype})"
     )
+
+
+# =============================================================================
+# G. retain_graph=True backward safety & peak memory preservation (#1868)
+# =============================================================================
+@cuda_required
+@pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_ce_retain_graph_repeated_backward_non_unit_scale(dtype, reduction):
+    """Repeated backward(retain_graph=True) with unit and non-unit scalar scales must not
+    mutate ctx.saved_tensors[0] or any earlier backward's returned gradient, even when a
+    final retain_graph=False backward subsequently runs in place."""
+    set_seed()
+    BT, V = 16, 256
+    base = torch.randn(BT, V, device="cuda", dtype=torch.float32)
+    target = torch.randint(0, V, (BT,), device="cuda", dtype=torch.long)
+
+    ref_in = base.to(dtype).detach().double().requires_grad_(True)
+    ref_loss = F.cross_entropy(ref_in, target, reduction=reduction)
+    ref_unit = torch.autograd.grad(ref_loss, ref_in)[0].float()
+
+    x = base.to(dtype).detach().requires_grad_(True)
+    loss = _run_or_skip(lambda: _apply(_cutedsl_ce(), x, target, reduction=reduction)[0])
+
+    g_unit = torch.autograd.grad(loss, x, retain_graph=True)[0]
+    g_unit_snap = g_unit.clone()
+    g_half_1 = torch.autograd.grad(0.5 * loss, x, retain_graph=True)[0]
+    g_half_1_snap = g_half_1.clone()
+    g_half_2 = torch.autograd.grad(0.5 * loss, x, retain_graph=True)[0]
+    # Final non-retained backward exercises the in-place fast path and must not overwrite g_unit or g_half_*.
+    g_final = torch.autograd.grad(-2.0 * loss, x, retain_graph=False)[0]
+
+    assert g_unit.dtype == dtype
+    assert g_half_1.dtype == dtype
+    assert g_half_2.dtype == dtype
+    assert g_final.dtype == dtype
+    assert torch.equal(g_unit, g_unit_snap), "unit-scale retained gradient was mutated by a later backward"
+    assert torch.equal(g_half_1, g_half_1_snap), "first scaled retained gradient was mutated by a later backward"
+    assert torch.equal(g_half_1, g_half_2), "second scaled retained backward diverged from first"
+
+    atol, rtol = _TOL[dtype]
+    _assert_close(g_unit.float(), ref_unit, atol, rtol, "grad(1.0)")
+    _assert_close(g_half_1.float(), 0.5 * ref_unit, atol, rtol, "grad(0.5, 1st)")
+    _assert_close(g_half_2.float(), 0.5 * ref_unit, atol, rtol, "grad(0.5, 2nd)")
+    _assert_close(g_final.float(), -2.0 * ref_unit, atol, rtol, "grad(-2.0, final)")
+
+
+@cuda_required
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_ce_non_retained_scaled_backward_stays_in_place(dtype):
+    """Standard single-use backward with grad_output != 1.0 must keep the 1x-logits in-place
+    fast path without allocating a second BT x V buffer."""
+    set_seed()
+    BT, V = 2048, 32000
+    x = torch.randn(BT, V, device="cuda", dtype=dtype, requires_grad=True)
+    target = torch.randint(0, V, (BT,), device="cuda", dtype=torch.long)
+    logits_bytes = x.numel() * x.element_size()
+
+    # Warm up compilation cache before measuring peak memory.
+    warm_x = torch.randn(8, 256, device="cuda", dtype=dtype, requires_grad=True)
+    warm_t = torch.randint(0, 256, (8,), device="cuda", dtype=torch.long)
+    (0.5 * _apply(_cutedsl_ce(), warm_x, warm_t)[0]).backward()
+    del warm_x, warm_t
+
+    loss = _apply(_cutedsl_ce(), x, target)[0]
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base_mem = torch.cuda.memory_allocated()
+    (0.5 * loss).backward()
+    torch.cuda.synchronize()
+    peak_extra = torch.cuda.max_memory_allocated() - base_mem
+    assert peak_extra < 0.5 * logits_bytes, (
+        f"Expected in-place scaled backward (<0.5x logits={0.5 * logits_bytes}), got extra={peak_extra}"
+    )
+
+
+@cuda_required
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_ce_direct_cross_entropy_backward_preserves_input(dtype):
+    """Calling cross_entropy_backward directly outside autograd must not mutate its input buffer."""
+    mod = _cutedsl_ce_module()
+    set_seed()
+    buf = torch.randn(8, 128, device="cuda", dtype=dtype)
+    orig = buf.clone()
+
+    out_unit = mod.cross_entropy_backward(buf, torch.tensor(1.0, device="cuda", dtype=dtype))
+    out_scaled = mod.cross_entropy_backward(buf, torch.tensor(0.5, device="cuda", dtype=torch.float32))
+    row_scale = torch.linspace(0.25, 2.0, 8, device="cuda", dtype=torch.float32)
+    out_row = mod.cross_entropy_backward(buf, row_scale)
+
+    assert torch.equal(buf, orig)
+    assert out_unit.data_ptr() != buf.data_ptr()
+    assert out_unit.dtype == dtype
+    assert out_scaled.dtype == dtype
+    assert out_row.dtype == dtype
+    assert torch.equal(out_unit, orig)
+    torch.testing.assert_close(out_scaled.float(), (orig.float() * 0.5).to(dtype).float())
+    torch.testing.assert_close(out_row.float(), (orig.float() * row_scale.unsqueeze(1)).to(dtype).float())
