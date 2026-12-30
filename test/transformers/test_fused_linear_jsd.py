@@ -616,3 +616,31 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+@pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
+def test_teacher_probability_underflows_where_student_has_mass(beta):
+    # The teacher is 110 logits above the student's favorite token, so the teacher probability there underflows to 0
+    # in float32 while the student keeps most of its mass on it. Loss and gradient must still match a float64 reference.
+    student = torch.tensor([[3.0, 0.0, 0.0, 0.0]], device=device)
+    teacher = torch.tensor([[0.0, 110.0, 0.0, 0.0]], device=device)
+    weight = torch.eye(4, device=device)
+
+    x = student.clone().requires_grad_(True)
+    loss = liger_fused_linear_jsd(x, weight, teacher, weight, jsd_beta=beta)
+    loss.backward()
+
+    x_ref = student.double().clone().requires_grad_(True)
+    log_q = torch.log_softmax(x_ref, -1)
+    log_p = torch.log_softmax(teacher.double(), -1)
+    if beta == 0.0:
+        expected = (log_p.exp() * (log_p - log_q)).sum()
+    elif beta == 1.0:
+        expected = (log_q.exp() * (log_q - log_p)).sum()
+    else:
+        log_m = torch.logaddexp(log_p + math.log(beta), log_q + math.log1p(-beta))
+        expected = beta * (log_p.exp() * (log_p - log_m)).sum() + (1 - beta) * (log_q.exp() * (log_q - log_m)).sum()
+    expected.backward()
+
+    torch.testing.assert_close(loss.double(), expected, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(x.grad.double(), x_ref.grad, rtol=1e-4, atol=1e-5)
