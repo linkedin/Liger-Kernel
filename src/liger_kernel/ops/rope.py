@@ -180,8 +180,8 @@ def rope_forward(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=
 
     n_row = batch_size * seq_len
 
-    cos = cos.contiguous()
-    sin = sin.contiguous()
+    cos, cos_row_stride = _token_row(cos)
+    sin, sin_row_stride = _token_row(sin)
     cos_batch_size = cos.shape[0]
 
     _triton_rope[(n_row,)](
@@ -190,9 +190,9 @@ def rope_forward(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=
         k,
         k_row_stride,
         cos,
-        cos.stride(-2),
+        cos_row_stride,
         sin,
-        sin.stride(-2),
+        sin_row_stride,
         seq_len,
         batch_size,
         cos_batch_size,
@@ -241,8 +241,8 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
 
     n_row = batch_size * seq_len
 
-    cos = cos.contiguous()
-    sin = sin.contiguous()
+    cos, cos_row_stride = _token_row(cos)
+    sin, sin_row_stride = _token_row(sin)
 
     # backward is similar to forward except swapping few ops
     _triton_rope[(n_row,)](
@@ -251,9 +251,9 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
         dk,
         dk_row_stride,
         cos,
-        cos.stride(-2),
+        cos_row_stride,
         sin,
-        sin.stride(-2),
+        sin_row_stride,
         seq_len,
         batch_size,
         cos_batch_size,
