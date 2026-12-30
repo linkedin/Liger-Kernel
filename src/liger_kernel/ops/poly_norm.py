@@ -28,7 +28,7 @@ def _poly_norm_forward_kernel(
     X_row_stride,
     W_ptr,  # weight: [3] for [w0, w1, w2]
     B_ptr,  # bias: scalar
-    RSTD_ptr,  # cache rstd for backward: shape (n_rows, 3)
+    RSTD_ptr,  # scaled inverse RMS values and inverse row scale
     RSTD_row_stride,
     n_cols,
     eps,
@@ -63,6 +63,13 @@ def _poly_norm_forward_kernel(
     w2 = tl.load(W_ptr + 2)
     b = tl.load(B_ptr)
 
+    # For u = x / scale, norm(x**p, eps) = norm(u**p, eps / scale**(2*p)).
+    # Keep the reciprocal normal even at the FP32 limit. Then |u| < 35.
+    scale = tl.minimum(tl.maximum(tl.max(tl.abs(X_row), axis=0), 1.0), 1.0e37)
+    inv_scale = 1.0 / scale
+    X_row *= inv_scale
+    inv_square = inv_scale * inv_scale
+
     # Compute x³, x², x
     X_pow3 = X_row * X_row * X_row
     X_pow2 = X_row * X_row
@@ -72,24 +79,28 @@ def _poly_norm_forward_kernel(
     # Force fp32 eps: Inductor may use fp64 under torch.compile and tank throughput.
     eps = tl.cast(eps, tl.float32)
 
+    eps_1 = eps * inv_square
+    eps_2 = eps_1 * inv_square
+    eps_3 = eps_2 * inv_square
     mean_square_3 = tl.sum(X_pow3 * X_pow3, axis=0) / n_cols
-    rstd_3 = rsqrt(mean_square_3 + eps)
+    rstd_3 = rsqrt(mean_square_3 + eps_3)
     norm_x3 = X_pow3 * rstd_3
 
     # Compute norm(x²)
     mean_square_2 = tl.sum(X_pow2 * X_pow2, axis=0) / n_cols
-    rstd_2 = rsqrt(mean_square_2 + eps)
+    rstd_2 = rsqrt(mean_square_2 + eps_2)
     norm_x2 = X_pow2 * rstd_2
 
     # Compute norm(x)
     mean_square_1 = tl.sum(X_pow1 * X_pow1, axis=0) / n_cols
-    rstd_1 = rsqrt(mean_square_1 + eps)
+    rstd_1 = rsqrt(mean_square_1 + eps_1)
     norm_x1 = X_pow1 * rstd_1
 
     # Cache rstd values for backward
     tl.store(RSTD_ptr + 0, rstd_3)
     tl.store(RSTD_ptr + 1, rstd_2)
     tl.store(RSTD_ptr + 2, rstd_1)
+    tl.store(RSTD_ptr + 3, inv_scale)
 
     # Compute output: y = w₀·norm(x³) + w₁·norm(x²) + w₂·norm(x) + b
     Y_row = w0 * norm_x3 + w1 * norm_x2 + w2 * norm_x1 + b
@@ -118,14 +129,9 @@ def _poly_norm_backward_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """
-    PolyNorm Backward Kernel Gradient:
-        ∂L/∂x_i = Σ_p w_p * [p*x_i^(p-1) * grad_i/D_p - (p/d)*x_i^(2p-1) * S_p/(D_p³)]
-
-    where:
-        - D_p = RMS(x^p) = 1/rstd_p
-        - S_p = sum(grad * x^p) over the row
-        - d = n_cols
-        - p ∈ {3, 2, 1}
+    For u=x/scale and z=norm(u**p), each term contributes
+    w * p * u**(p-1) * rstd / scale * (dy - z * mean(dy*z)).
+    Use the normalized values for dW as well to avoid unscaled powers.
     """
     row_block_id = tl.program_id(0).to(tl.int64)
     row_start = row_block_id * rows_per_program
@@ -158,39 +164,27 @@ def _poly_norm_backward_kernel(
         rstd_2 = tl.load(rstd_base + 1).to(tl.float32)
         rstd_1 = tl.load(rstd_base + 2).to(tl.float32)
 
-        # Compute powers
-        X_pow3 = X_row * X_row * X_row
-        X_pow2 = X_row * X_row
-        X_pow1 = X_row
+        inv_scale = tl.load(rstd_base + 3)
+        u = X_row * inv_scale
+        u2 = u * u
+        z3 = u2 * u * rstd_3
+        z2 = u2 * rstd_2
+        z1 = u * rstd_1
 
-        # Accumulate bias gradient: dB = sum(dY)
         dB_acc += tl.sum(dY_row, axis=0)
+        dw0 = tl.sum(dY_row * z3, axis=0)
+        dw1 = tl.sum(dY_row * z2, axis=0)
+        dw2 = tl.sum(dY_row * z1, axis=0)
+        dW0_acc += dw0
+        dW1_acc += dw1
+        dW2_acc += dw2
 
-        # Compute gradient w.r.t. input using closed-form formula
-        # For p=3: ∂L/∂x from w0 * norm(x³)
-        S_3 = tl.sum(dY_row * X_pow3, axis=0)  # scalar
-        grad_x_3 = w0 * (
-            3.0 * X_pow2 * rstd_3 * dY_row
-            - (3.0 / n_cols) * X_row * X_row * X_row * X_row * X_row * (rstd_3 * rstd_3 * rstd_3) * S_3
-        )
-
-        # For p=2: ∂L/∂x from w1 * norm(x²)
-        S_2 = tl.sum(dY_row * X_pow2, axis=0)  # scalar
-        grad_x_2 = w1 * (
-            2.0 * X_row * rstd_2 * dY_row - (2.0 / n_cols) * X_row * X_row * X_row * (rstd_2 * rstd_2 * rstd_2) * S_2
-        )
-
-        # For p=1: ∂L/∂x from w2 * norm(x)
-        S_1 = tl.sum(dY_row * X_pow1, axis=0)  # scalar
-        grad_x_1 = w2 * (1.0 * rstd_1 * dY_row - (1.0 / n_cols) * X_row * (rstd_1 * rstd_1 * rstd_1) * S_1)
-
-        # Accumulate weight gradients using closed-form: dW_p = rstd_p * S_p
-        dW0_acc += rstd_3 * S_3
-        dW1_acc += rstd_2 * S_2
-        dW2_acc += rstd_1 * S_1
+        grad_x_3 = 3.0 * w0 * rstd_3 * u2 * (dY_row - z3 * (dw0 / n_cols))
+        grad_x_2 = 2.0 * w1 * rstd_2 * u * (dY_row - z2 * (dw1 / n_cols))
+        grad_x_1 = w2 * rstd_1 * (dY_row - z1 * (dw2 / n_cols))
 
         # Total gradient
-        dX_row = grad_x_3 + grad_x_2 + grad_x_1
+        dX_row = (grad_x_3 + grad_x_2 + grad_x_1) * inv_scale
 
         # Store gradient
         tl.store(dx_base + col_offsets, dX_row, mask=mask)
@@ -225,9 +219,9 @@ def poly_norm_forward(X, W, B, eps=1e-6):
     n_rows, n_cols = X.shape
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
-    # RSTD is to cache rstd for each row
+    # Cache three scaled inverse RMS values and the inverse row scale.
     Y = torch.empty((n_rows, n_cols), dtype=X.dtype, device=X.device)
-    RSTD = torch.empty((n_rows, 3), dtype=torch.float32, device=X.device)
+    RSTD = torch.empty((n_rows, 4), dtype=torch.float32, device=X.device)
 
     # Check constraints
     assert W.shape[0] == 3, "Weight tensor must have shape (3,)"
@@ -296,13 +290,15 @@ def poly_norm_backward(dY, X, W, RSTD, BLOCK_SIZE, num_warps, in_place):
     if in_place is True:
         dX = dY
     else:
-        dX = torch.zeros_like(dY)
+        dX = torch.empty_like(dY)
 
-    _dW = torch.empty((sm_count, 3), dtype=torch.float32, device=W.device)
-    _dB = torch.empty((sm_count,), dtype=torch.float32, device=W.device)
+    # Allow multiple resident programs per SM for short rows.
+    programs = max(1, min(n_rows, sm_count * max(1, 16 // num_warps)))
+    _dW = torch.empty((programs, 3), dtype=torch.float32, device=W.device)
+    _dB = torch.empty((programs,), dtype=torch.float32, device=W.device)
 
-    rows_per_program = math.ceil(n_rows / sm_count)
-    grid = (sm_count,)
+    rows_per_program = math.ceil(n_rows / programs)
+    grid = (programs,)
 
     # XPU-specific optimization
     kernel_args = {}
