@@ -1121,3 +1121,31 @@ def test_dominant_target_does_not_collapse(reduction, dtype, rtol):
         return liger_fused_linear_cross_entropy(x, weight, y, reduction=reduction)
 
     assert_cross_entropy_does_not_collapse(fused_linear_cross_entropy, dtype, rtol, device, reduction)
+
+
+@pytest.mark.parametrize(
+    "BT, H, V, label_smoothing",
+    [
+        (65536, 32, 16, 0.0),  # the kept targets' ce_weight sums past the fp16 max
+        (8, 32, 65536, 0.1),  # the whole ce_weight sums past the fp16 max (used by label smoothing)
+    ],
+)
+def test_correctness_with_fp16_ce_weight_sum_above_fp16_max(BT, H, V, label_smoothing):
+    torch.manual_seed(0)
+    x = torch.randn(BT, H, device=device)
+    weight = torch.randn(V, H, device=device) / H**0.5
+    target = torch.randint(0, V, (BT,), device=device)
+    ce_weight = torch.ones(V, device=device, dtype=torch.float16)
+
+    ref_x, ref_weight = x.clone().requires_grad_(True), weight.clone().requires_grad_(True)
+    ref = torch.nn.functional.cross_entropy(
+        ref_x @ ref_weight.T, target, weight=ce_weight.float(), label_smoothing=label_smoothing
+    )
+    ref.backward()
+
+    _x, _weight = x.clone().requires_grad_(True), weight.clone().requires_grad_(True)
+    out = LigerFusedLinearCrossEntropyLoss(ce_weight=ce_weight, label_smoothing=label_smoothing)(_weight, _x, target)
+    out.backward()
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(_x.grad, ref_x.grad, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(_weight.grad, ref_weight.grad, rtol=1e-4, atol=1e-6)
