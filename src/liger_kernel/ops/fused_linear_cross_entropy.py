@@ -13,6 +13,7 @@ from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
+from liger_kernel.ops.utils import fused_linear_backward
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.utils import infer_device
 
@@ -418,8 +419,6 @@ def fused_linear_cross_entropy_forward(
 def fused_linear_cross_entropy_backward(grad_output, grad_input, grad_weight, grad_bias):
     # If cross entropy is the last layer, grad_output is 1.0. Skip the mul to save time
     if not torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
-        # We use a Triton kernel instead of a PyTorch operation because modifying inputs in-place
-        # for gradient storage and backward multiple times causes anomalies with PyTorch but not with Triton.
         BT, H = grad_input.shape
         n_rows = BT
         BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(H))
@@ -607,9 +606,8 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
                 **ctx.fwd_kwargs,
             )
         else:
-            (grad_input, grad_weight, grad_bias) = ctx.saved_tensors
-            grad_input, grad_weight, grad_bias = fused_linear_cross_entropy_backward(
-                grad_output, grad_input, grad_weight, grad_bias
+            grad_input, grad_weight, grad_bias = fused_linear_backward(
+                ctx, grad_output, fused_linear_cross_entropy_backward
             )
         gradients = (
             grad_input,

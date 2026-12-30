@@ -12,6 +12,7 @@ from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
 from liger_kernel.ops.utils import expm1
+from liger_kernel.ops.utils import fused_linear_backward
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.ops.utils import log1p
 from liger_kernel.utils import infer_device
@@ -537,6 +538,5 @@ class LigerFusedLinearJSDFunction(torch.autograd.Function):
     @staticmethod
     @amp_custom_bwd
     def backward(ctx, grad_output):
-        (grad_input, grad_weight) = ctx.saved_tensors
-        grad_input, grad_weight = fused_linear_jsd_backward(grad_output, grad_input, grad_weight)
+        grad_input, grad_weight = fused_linear_backward(ctx, grad_output, fused_linear_jsd_backward)
         return (grad_input, grad_weight, None, None, None, None, None, None, None, None, None)
