@@ -182,18 +182,30 @@ class _LigerKLDivCuTeDSLForward(ReductionBase):
         idX = cute.make_identity_tensor(shape)
         gY, gT, cX = [cute.local_tile(mT_, tiler_mn, (bidx, 0)) for mT_ in (mY, mT, idX)]
 
-        smem = cutlass.utils.SmemAllocator()
-        sY = smem.allocate_tensor(mY.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16)
-        sT = smem.allocate_tensor(mT.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16)
-        tv_layout = tiled_copy.layout_tv_tiled
-        reduction_buffer, mbar_ptr = self._allocate_reduction_buffer_and_mbar(smem, tv_layout)
-
         thr_copy = tiled_copy.get_slice(tidx)
         tYgY = thr_copy.partition_S(gY)
-        tYsY = thr_copy.partition_D(sY)
         tTgT = thr_copy.partition_S(gT)
-        tTsT = thr_copy.partition_D(sT)
         tXcX = thr_copy.partition_S(cX)[(0, None), None, None]
+
+        # Hardware cp.async only supports 32/64/128-bit transfers; for odd-width
+        # 16-bit tensors (vecsize == 1 -> 16-bit copy), fall back to predicated
+        # synchronous loads into zero-initialized registers instead of cp.async.
+        use_async_y = const_expr(tYgY.shape[0][0] * mY.element_type.width >= 32)
+        use_async_t = const_expr(tTgT.shape[0][0] * mT.element_type.width >= 32)
+
+        smem = cutlass.utils.SmemAllocator()
+        if const_expr(use_async_y):
+            sY = smem.allocate_tensor(
+                mY.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
+            )
+            tYsY = thr_copy.partition_D(sY)
+        if const_expr(use_async_t):
+            sT = smem.allocate_tensor(
+                mT.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
+            )
+            tTsT = thr_copy.partition_D(sT)
+        tv_layout = tiled_copy.layout_tv_tiled
+        reduction_buffer, mbar_ptr = self._allocate_reduction_buffer_and_mbar(smem, tv_layout)
 
         tYrY, tTrT = [cute.make_rmem_tensor_like(thr) for thr in (tYgY, tTgT)]
 
@@ -202,14 +214,26 @@ class _LigerKLDivCuTeDSLForward(ReductionBase):
         copy = partial(copy_utils.copy, pred=tXpX)
 
         row = tXcX[0][0]
+        if const_expr(not use_async_y):
+            tYrY.fill(0)
+        if const_expr(not use_async_t):
+            tTrT.fill(0)
         if row < shape[0]:
-            copy(tYgY, tYsY, is_async=True)
-            copy(tTgT, tTsT, is_async=True)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
-
-        cute.autovec_copy(tYsY, tYrY)
-        cute.autovec_copy(tTsT, tTrT)
+            if const_expr(use_async_y):
+                copy(tYgY, tYsY, is_async=True)
+            else:
+                copy(tYgY, tYrY, is_async=False)
+            if const_expr(use_async_t):
+                copy(tTgT, tTsT, is_async=True)
+            else:
+                copy(tTgT, tTrT, is_async=False)
+        if const_expr(use_async_y or use_async_t):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+        if const_expr(use_async_y):
+            cute.autovec_copy(tYsY, tYrY)
+        if const_expr(use_async_t):
+            cute.autovec_copy(tTsT, tTrT)
         y = tYrY.load().to(cute.Float32)
         t = tTrT.load().to(cute.Float32)
 
