@@ -104,7 +104,7 @@ def _moe_router_histogram_kernel(
 
     # Load all (token, k) expert assignments for this tile as a 2-D block.
     # Using 2-D indexing avoids div/mod and is faster for non-power-of-2 K.
-    tok_offs = tile_id * TOKENS_PER_TILE + tl.arange(0, TOKENS_PER_TILE)
+    tok_offs = tile_id.to(tl.int64) * TOKENS_PER_TILE + tl.arange(0, TOKENS_PER_TILE)
     k_offs = tl.arange(0, K_POW2)
     tok_mask = tok_offs < T
     load_mask = tok_mask[:, None] & (k_offs[None, :] < K)
@@ -241,10 +241,10 @@ def _moe_router_scatter_kernel(
     IS_POW2_K: tl.constexpr = K == K_POW2
     tl.static_assert(BLOCK_SIZE <= 32768)
 
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     offs_local = tl.arange(0, BLOCK_SIZE)
     offs_global = pid_m * BLOCK_SIZE + offs_local
-    mask = offs_global < T * K_POW2
+    mask = offs_global < tl.cast(T, tl.int64) * K_POW2
 
     # Load expert ids and pack with local offsets for sorting.
     if IS_POW2_K:
@@ -296,15 +296,15 @@ def _moe_router_scatter_kernel(
         presort_offs = kv_pairs & 0xFFFF
         entry_idx = pid_m * BLOCK_SIZE + presort_offs  # flat (t, k) index in [0, TK)
         tl.store(s_reverse_scatter_idx_ptr + entry_idx, s_reverse, mask=mask)
-        tl.store(s_scatter_idx_ptr + s_reverse, entry_idx, mask=mask)
-        tl.store(x_gather_idx_ptr + s_reverse, entry_idx // K_POW2, mask=mask)
+        tl.store(s_scatter_idx_ptr + s_reverse, entry_idx.to(tl.int32), mask=mask)
+        tl.store(x_gather_idx_ptr + s_reverse, (entry_idx // K_POW2).to(tl.int32), mask=mask)
     else:
         presort_offs = kv_pairs & 0xFFFF
         token_i_global_s = pid_m * TOKENS_PER_BLOCK + presort_offs // K_POW2
         entry_idx = token_i_global_s * K + presort_offs % K_POW2
         tl.store(s_reverse_scatter_idx_ptr + entry_idx, s_reverse, mask=mask)
-        tl.store(s_scatter_idx_ptr + s_reverse, entry_idx, mask=mask)
-        tl.store(x_gather_idx_ptr + s_reverse, token_i_global_s, mask=mask)
+        tl.store(s_scatter_idx_ptr + s_reverse, entry_idx.to(tl.int32), mask=mask)
+        tl.store(x_gather_idx_ptr + s_reverse, token_i_global_s.to(tl.int32), mask=mask)
 
 
 # ---------------------------------------------------------------------------
@@ -383,18 +383,18 @@ def _fused_up_proj_swiglu_kernel(
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    row_start = tl.load(tile_row_start_ptr + pid_m)
+    # int64 prevents row_start + m_offs and row_offs * stride overflow when TK is large (see #1246, #1731).
+    row_start = tl.load(tile_row_start_ptr + pid_m).to(tl.int64)
     # int64 prevents expert_idx * stride_w_E overflow at large E*I*H (see #1246).
     expert_idx = tl.load(tile_expert_ptr + pid_m).to(tl.int64)
     n_start = pid_n * BLOCK_N
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
+    expert_end = tl.load(expert_start_ptr + expert_idx + 1).to(tl.int64)
 
     m_offs = tl.arange(0, BLOCK_M)
     n_offs = tl.arange(0, BLOCK_N)
     k_offs = tl.arange(0, BLOCK_K)
 
-    # int64 prevents row_offs * stride overflow when TK is large (see #1246).
-    row_offs = (row_start + m_offs).to(tl.int64)
+    row_offs = row_start + m_offs
     row_mask = row_offs < expert_end
 
     acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -488,18 +488,18 @@ def _fused_down_proj_kernel(
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    row_start = tl.load(tile_row_start_ptr + pid_m)
+    # int64 prevents row_start + m_offs and row_offs * stride overflow when TK is large (see #1246, #1731).
+    row_start = tl.load(tile_row_start_ptr + pid_m).to(tl.int64)
     # int64 prevents expert_idx * stride_w_E overflow at large E*I*H (see #1246).
     expert_idx = tl.load(tile_expert_ptr + pid_m).to(tl.int64)
     n_start = pid_n * BLOCK_N
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
+    expert_end = tl.load(expert_start_ptr + expert_idx + 1).to(tl.int64)
 
     m_offs = tl.arange(0, BLOCK_M)
     n_offs = tl.arange(0, BLOCK_N)
     k_offs = tl.arange(0, BLOCK_K)
 
-    # int64 prevents row_offs * stride overflow when TK is large (see #1246).
-    row_offs = (row_start + m_offs).to(tl.int64)
+    row_offs = row_start + m_offs
     row_mask = row_offs < expert_end
     n_idx = n_start + n_offs
     n_mask = n_idx < H_dim
@@ -644,18 +644,18 @@ def _moe_bwd_down_proj_kernel(
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    row_start = tl.load(tile_row_start_ptr + pid_m)
+    # int64 prevents row_start + m_offs and row_offs * stride overflow when TK is large (see #1246, #1731).
+    row_start = tl.load(tile_row_start_ptr + pid_m).to(tl.int64)
     # int64 prevents expert_idx * stride_w_E overflow at large E*I*H (see #1246).
     expert_idx = tl.load(tile_expert_ptr + pid_m).to(tl.int64)
     n_start = pid_n * BLOCK_N
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
+    expert_end = tl.load(expert_start_ptr + expert_idx + 1).to(tl.int64)
 
     m_offs = tl.arange(0, BLOCK_M)
     n_offs = tl.arange(0, BLOCK_N)
     k_offs = tl.arange(0, BLOCK_K)
 
-    # int64 prevents row_offs * stride overflow when TK is large (see #1246).
-    row_offs = (row_start + m_offs).to(tl.int64)
+    row_offs = row_start + m_offs
     row_mask = row_offs < expert_end
     n_idx = n_start + n_offs
     n_mask = n_idx < I_dim
@@ -754,8 +754,8 @@ def _moe_bwd_dW2_kernel(
     expert_idx = (pid0 // N_M_TILES).to(tl.int64)
     m_tile = pid0 % N_M_TILES
 
-    expert_start = tl.load(expert_start_ptr + expert_idx)
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
+    expert_start = tl.load(expert_start_ptr + expert_idx).to(tl.int64)
+    expert_end = tl.load(expert_start_ptr + expert_idx + 1).to(tl.int64)
     M_e = expert_end - expert_start
     if M_e == 0:
         return
@@ -774,10 +774,11 @@ def _moe_bwd_dW2_kernel(
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    for k in tl.range(0, M_e, BLOCK_K):
-        k_idx = k + k_offs
+    num_k_tiles = tl.cdiv(M_e, BLOCK_K).to(tl.int32)
+    for tile_k in tl.range(0, num_k_tiles):
+        k_idx = tile_k.to(tl.int64) * BLOCK_K + k_offs
         k_mask = k_idx < M_e
-        row_offs = (expert_start + k_idx).to(tl.int64)
+        row_offs = expert_start + k_idx
 
         wact_ptrs = weighted_act_ptr + row_offs[None, :] * stride_wact_TK + i_idx[:, None] * stride_wact_I
         wact_tile = tl.load(wact_ptrs, mask=k_mask[None, :] & i_mask[:, None], other=0.0)
@@ -839,18 +840,18 @@ def _moe_bwd_dX_expanded_kernel(
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
 
-    row_start = tl.load(tile_row_start_ptr + pid_m)
+    # int64 prevents row_start + m_offs and row_offs * stride overflow when TK is large (see #1246, #1731).
+    row_start = tl.load(tile_row_start_ptr + pid_m).to(tl.int64)
     # int64 prevents expert_idx * stride_w_E overflow at large E*I*H (see #1246).
     expert_idx = tl.load(tile_expert_ptr + pid_m).to(tl.int64)
     n_start = pid_n * BLOCK_N
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
+    expert_end = tl.load(expert_start_ptr + expert_idx + 1).to(tl.int64)
 
     m_offs = tl.arange(0, BLOCK_M)
     n_offs = tl.arange(0, BLOCK_N)
     k_offs = tl.arange(0, BLOCK_K)
 
-    # int64 prevents row_offs * stride overflow when TK is large (see #1246).
-    row_offs = (row_start + m_offs).to(tl.int64)
+    row_offs = row_start + m_offs
     row_mask = row_offs < expert_end
     h_idx = n_start + n_offs
     h_mask = h_idx < H_dim
@@ -930,8 +931,8 @@ def _moe_bwd_dW1_kernel(
     expert_idx = (pid0 // N_M_TILES).to(tl.int64)
     m_tile = pid0 % N_M_TILES
 
-    expert_start = tl.load(expert_start_ptr + expert_idx)
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
+    expert_start = tl.load(expert_start_ptr + expert_idx).to(tl.int64)
+    expert_end = tl.load(expert_start_ptr + expert_idx + 1).to(tl.int64)
     M_e = expert_end - expert_start
     if M_e == 0:
         return
@@ -950,10 +951,11 @@ def _moe_bwd_dW1_kernel(
 
     acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
 
-    for k in tl.range(0, M_e, BLOCK_K):
-        k_idx = k + k_offs
+    num_k_tiles = tl.cdiv(M_e, BLOCK_K).to(tl.int32)
+    for tile_k in tl.range(0, num_k_tiles):
+        k_idx = tile_k.to(tl.int64) * BLOCK_K + k_offs
         k_mask = k_idx < M_e
-        row_offs = (expert_start + k_idx).to(tl.int64)
+        row_offs = expert_start + k_idx
 
         # int64 prevents token_idx * stride_T overflow at large T*H (see #1246).
         token_idx = tl.load(x_gather_idx_ptr + row_offs, mask=k_mask, other=0).to(tl.int64)
