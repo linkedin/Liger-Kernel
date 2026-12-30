@@ -177,4 +177,4 @@ class LigerLlama4RopeFunction(torch.autograd.Function):
         BLOCK_SIZE = getattr(ctx, "BLOCK_SIZE", None)
         # Use imag_sign=-1.0 for conjugate without materializing a new tensor
         dq_out, dk_out = llama4_rope_forward(dq, dk, freqs_cis, BLOCK_SIZE, imag_sign=-1.0)
-        return dq_out, dk_out, None
+        return dq_out, dk_out, None, None
