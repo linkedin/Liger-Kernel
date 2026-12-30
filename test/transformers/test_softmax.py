@@ -3,6 +3,7 @@ import torch
 
 from test.utils import COLLAPSE_DTYPES
 from test.utils import FP64_SAFE_COLLAPSE_MARGINS
+from test.utils import as_float64
 from test.utils import assert_grad_close_per_row
 from test.utils import assert_verbose_allclose
 from test.utils import dominant_target_logits
@@ -158,10 +159,20 @@ def test_dominant_entry_does_not_collapse(V, dtype, rtol):
     set_seed()
     x, _ = dominant_target_logits(FP64_SAFE_COLLAPSE_MARGINS, V=V, dtype=dtype, device=device)
     dy = torch.randn_like(x)
-    _ref = x.double().requires_grad_(True)
-    torch.softmax(_ref, -1).backward(dy.double())
+    # On MPS the fp64 comparison must run on CPU (as_float64). At the largest
+    # margin, torch's fp64 autograd still uses y*(dy - sum(y*dy)) and loses the
+    # argmax gradient to cancellation (1.1% error vs mpmath), so compute that
+    # one entry with the cancellation-free identity instead: y_k * sum_{j!=k} y_j*(dy_k-dy_j).
+    x64 = as_float64(x)
+    dy64 = as_float64(dy)
+    y_ref = torch.softmax(x64, -1)
+    ref_grad = y_ref * (dy64 - (y_ref * dy64).sum(-1, keepdim=True))
+    argmax = y_ref.argmax(-1, keepdim=True)
+    y_k = y_ref.gather(-1, argmax)
+    dy_k = dy64.gather(-1, argmax)
+    ref_grad.scatter_(-1, argmax, y_k * (y_ref * (dy_k - dy64)).sum(-1, keepdim=True))
 
     _input = x.clone().requires_grad_(True)
     liger_softmax(_input).backward(dy)
 
-    assert_grad_close_per_row(_input.grad, _ref.grad, rtol)
+    assert_grad_close_per_row(_input.grad, ref_grad, rtol)
