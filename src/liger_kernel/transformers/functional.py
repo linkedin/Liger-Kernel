@@ -395,6 +395,12 @@ def liger_relu_squared(x):
 
 
 def liger_rms_norm(X, W, eps, offset: float = 0.0, casting_mode: str = "llama", in_place: bool = True):
+    """Apply RMSNorm via `LigerRMSNormFunction`.
+
+    Note: `casting_mode='none'` accumulates `sum(X_i^2)` in `X.dtype`; in fp16, rows with `sum(X_i^2) > 65504`
+    overflow `mean_square` to `+inf` (`rstd = 0.0`), silently zeroing outputs and gradients. Use `'llama'`
+    (default, fp32 reduction) or `'gemma'` (full fp32 compute) when fp16 sums of squares can exceed `65504`.
+    """
     return LigerRMSNormFunction.apply(X, W, eps, offset, casting_mode, in_place)
 
 
