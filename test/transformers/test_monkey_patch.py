@@ -42,6 +42,7 @@ from liger_kernel.transformers.model.smollm3 import lce_forward as smolllm3_lce_
 from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel
 from liger_kernel.transformers.monkey_patch import _apply_liger_kernel_to_instance
+from liger_kernel.utils import infer_device
 
 # We only support transformers >= 5.0.0
 transformer_version = version.parse(transformers.__version__)
@@ -1363,6 +1364,7 @@ def test_apply_liger_kernel_to_instance_for_mllama_for_conditional_generation():
                 intermediate_size=64,
                 hidden_act="silu",
                 num_hidden_layers=2,
+                cross_attention_layers=[1],
                 **get_mllama_rope_config(),  # Version-aware rope configuration
             ),
             vision_config=transformers.models.mllama.configuration_mllama.MllamaVisionConfig(
@@ -1391,6 +1393,9 @@ def test_apply_liger_kernel_to_instance_for_mllama_for_conditional_generation():
             assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            if hasattr(layer, "cross_attn"):
+                assert inspect.getsource(layer.cross_attn.q_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+                assert inspect.getsource(layer.cross_attn.k_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         assert inspect.getsource(dummy_model_instance.model.vision_model.layernorm_pre.forward) != inspect.getsource(
             LigerLayerNorm.forward
@@ -1409,6 +1414,8 @@ def test_apply_liger_kernel_to_instance_for_mllama_for_conditional_generation():
                 LigerLayerNorm.forward
             )
 
+        assert any(hasattr(layer, "cross_attn") for layer in language_model.layers)
+
         # Test applying kernels to the model instance
         _apply_liger_kernel_to_instance(model=dummy_model_instance)
 
@@ -1419,6 +1426,9 @@ def test_apply_liger_kernel_to_instance_for_mllama_for_conditional_generation():
             assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            if hasattr(layer, "cross_attn"):
+                assert inspect.getsource(layer.cross_attn.q_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+                assert inspect.getsource(layer.cross_attn.k_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
         assert inspect.getsource(dummy_model_instance.model.vision_model.layernorm_pre.forward) == inspect.getsource(
             LigerLayerNorm.forward
@@ -2119,6 +2129,23 @@ def test_apply_liger_kernel_to_instance_for_deepseek_v4():
         for layer in dummy_model_instance.model.layers:
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+
+        layers = dummy_model_instance.model.layers
+        norms = [dummy_model_instance.model.norm]
+        for layer in layers:
+            norms.extend([layer.self_attn.q_a_norm, layer.self_attn.kv_norm])
+            assert not isinstance(layer.self_attn.q_b_norm, LigerRMSNorm)
+        norms.extend(
+            [
+                layers[0].self_attn.compressor.kv_norm,
+                layers[1].self_attn.compressor.kv_norm,
+                layers[1].self_attn.compressor.indexer.kv_norm,
+            ]
+        )
+        for norm in norms:
+            assert norm.forward.__func__ is LigerRMSNorm.forward
+            assert norm.casting_mode == "gemma" and norm.offset == 0.0
+            assert norm.in_place is False
 
         try:
             print(dummy_model_instance)
@@ -3457,6 +3484,45 @@ def test_apply_liger_kernel_to_instance_for_phi3():
             pytest.fail(f"An exception occured in extra_expr: {type(e).__name__} - {e}")
 
 
+@pytest.mark.skipif(infer_device() == "cpu", reason="Liger RMSNorm requires an accelerator")
+@pytest.mark.parametrize(
+    "model_type",
+    [
+        pytest.param("olmo2", marks=pytest.mark.skipif(not is_olmo2_available(), reason="Requires OLMo2")),
+        pytest.param("olmo3", marks=pytest.mark.skipif(not is_olmo3_available(), reason="Requires OLMo3")),
+    ],
+)
+def test_olmo_instance_qk_norm_parity(model_type):
+    config = transformers.AutoConfig.for_model(
+        model_type,
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        rms_norm_eps=1e-5,
+    )
+    device = infer_device()
+    model = AutoModelForCausalLM.from_config(config).to(device)
+    attention = model.model.layers[0].self_attn
+
+    def run(norm, x, grad):
+        x = x.detach().requires_grad_(True)
+        y = norm(x)
+        return y.detach(), *torch.autograd.grad(y, (x, norm.weight), grad.clone())
+
+    norms = [attention.q_norm, attention.k_norm]
+    inputs = [torch.randn(2, 8, norm.weight.numel(), device=device) for norm in norms]
+    grads = [torch.randn_like(x) for x in inputs]
+    expected = [run(*args) for args in zip(norms, inputs, grads)]
+    with patch(f"transformers.models.{model_type}.modeling_{model_type}"):
+        _apply_liger_kernel_to_instance(model=model, rope=False, swiglu=False, fused_linear_cross_entropy=False)
+    for norm, x, grad, ref in zip(norms, inputs, grads, expected):
+        assert norm.in_place is False
+        torch.testing.assert_close(run(norm, x, grad), ref, atol=1e-5, rtol=1e-4)
+
+
 @pytest.mark.skipif(not is_olmo2_available(), reason="olmo2 module not available")
 def test_apply_liger_kernel_to_instance_for_olmo2():
     # Ensure any monkey patching is cleaned up for subsequent tests
@@ -3483,6 +3549,8 @@ def test_apply_liger_kernel_to_instance_for_olmo2():
             assert inspect.getsource(layer.post_feedforward_layernorm.forward) != inspect.getsource(
                 LigerRMSNorm.forward
             )
+            assert inspect.getsource(layer.self_attn.q_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.k_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
         _apply_liger_kernel_to_instance(model=dummy_model_instance)
@@ -3496,6 +3564,8 @@ def test_apply_liger_kernel_to_instance_for_olmo2():
             assert inspect.getsource(layer.post_feedforward_layernorm.forward) == inspect.getsource(
                 LigerRMSNorm.forward
             )
+            assert inspect.getsource(layer.self_attn.q_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.k_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
         try:
             print(dummy_model_instance)
@@ -3529,6 +3599,8 @@ def test_apply_liger_kernel_to_instance_for_olmo3():
             assert inspect.getsource(layer.post_feedforward_layernorm.forward) != inspect.getsource(
                 LigerRMSNorm.forward
             )
+            assert inspect.getsource(layer.self_attn.q_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.k_norm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
         _apply_liger_kernel_to_instance(model=dummy_model_instance)
@@ -3542,6 +3614,8 @@ def test_apply_liger_kernel_to_instance_for_olmo3():
             assert inspect.getsource(layer.post_feedforward_layernorm.forward) == inspect.getsource(
                 LigerRMSNorm.forward
             )
+            assert inspect.getsource(layer.self_attn.q_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.k_norm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
         try:
             print(dummy_model_instance)
@@ -4309,6 +4383,8 @@ def test_apply_liger_kernel_to_instance_for_hunyuan_v1_moe():
             assert inspect.getsource(layer.mlp.experts.forward) != inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.query_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.key_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
         _apply_liger_kernel_to_instance(model=dummy_model_instance)
@@ -4320,6 +4396,8 @@ def test_apply_liger_kernel_to_instance_for_hunyuan_v1_moe():
             assert inspect.getsource(layer.mlp.experts.forward) == inspect.getsource(LigerExperts.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.query_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.key_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
         try:
             print(dummy_model_instance)
@@ -4352,6 +4430,8 @@ def test_apply_liger_kernel_to_instance_for_hunyuan_v1_dense():
             assert inspect.getsource(layer.mlp.forward) != inspect.getsource(LigerSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.query_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.key_layernorm.forward) != inspect.getsource(LigerRMSNorm.forward)
 
         # Test applying kernels to the model instance
         _apply_liger_kernel_to_instance(model=dummy_model_instance)
@@ -4363,6 +4443,8 @@ def test_apply_liger_kernel_to_instance_for_hunyuan_v1_dense():
             assert inspect.getsource(layer.mlp.forward) == inspect.getsource(LigerSwiGLUMLP.forward)
             assert inspect.getsource(layer.input_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
             assert inspect.getsource(layer.post_attention_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.query_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
+            assert inspect.getsource(layer.self_attn.key_layernorm.forward) == inspect.getsource(LigerRMSNorm.forward)
 
         try:
             print(dummy_model_instance)
