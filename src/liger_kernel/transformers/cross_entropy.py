@@ -49,14 +49,14 @@ class LigerCrossEntropyLoss(torch.nn.Module):
         self.in_place = in_place
 
     def forward(self, _input: torch.Tensor, target: torch.Tensor):
-        # Only the Triton backend implements loss_dtype and in_place, so other backends never see the kwargs by default.
+        # Keep optional kwargs away from backends that do not implement them.
         extra = {}
         if self.loss_dtype is not None or self.in_place:
             device = _input.device if _input.is_cuda else None
             impl_name = resolve_impl("cross_entropy", device=device).impl_name
-            if impl_name not in ("nvidia-triton", "ascend-triton"):
+            if impl_name not in ("nvidia-triton", "ascend-triton", "ascend-tilelang"):
                 raise ValueError(
-                    f"loss_dtype and in_place are only supported by the Triton cross_entropy backend, but '{impl_name}' was selected."
+                    f"loss_dtype and in_place are only supported by the Triton and Ascend TileLang cross_entropy backends, but '{impl_name}' was selected."
                 )
             if self.loss_dtype is not None:
                 extra["loss_dtype"] = self.loss_dtype
