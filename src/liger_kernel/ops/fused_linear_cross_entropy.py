@@ -1,3 +1,5 @@
+import math
+
 import torch
 import triton
 
@@ -70,6 +72,7 @@ def fused_linear_cross_entropy_forward(
     compute_gradients=None,
     weight_requires_grad=None,
     chunk_mem_const: int = _CHUNK_MEM_CONST,
+    skip_grad_norm_eps: float = 0.0,
 ):
     assert isinstance(return_z_loss, bool), f"return_z_loss must be True or False. Got: {return_z_loss}"
     assert isinstance(return_token_accuracy, bool), (
@@ -80,6 +83,15 @@ def fused_linear_cross_entropy_forward(
     )
     if isinstance(chunk_mem_const, bool) or not isinstance(chunk_mem_const, int) or chunk_mem_const < 1:
         raise ValueError(f"chunk_mem_const must be a positive integer. Got: {chunk_mem_const!r}")
+    if not (0.0 <= skip_grad_norm_eps < 2.0):
+        raise ValueError(f"skip_grad_norm_eps must be in [0.0, 2.0). Got: {skip_grad_norm_eps!r}")
+    if skip_grad_norm_eps > 0.0 and (
+        label_smoothing > 0.0 or lse_square_scale != 0.0 or ce_weight is not None or use_token_scaling
+    ):
+        raise ValueError(
+            "skip_grad_norm_eps > 0 is only supported for standard cross-entropy "
+            "(label_smoothing=0, lse_square_scale=0, ce_weight=None, use_token_scaling=False)."
+        )
     device = _input.device
     # ``compute_gradients`` / ``weight_requires_grad`` let backward re-enter this
     # function with *detached* saved tensors (whose ``.requires_grad`` is False) and
@@ -143,6 +155,11 @@ def fused_linear_cross_entropy_forward(
         ce_weight_sum = ce_weight.sum().item()
         if ce_weight.stride(-1) != 1:
             ce_weight = ce_weight.contiguous()
+
+    skip_loss_thresh = None
+    if skip_grad_norm_eps > 0.0 and input_requires_grad:
+        tau = -math.log1p(-0.5 * skip_grad_norm_eps)
+        skip_loss_thresh = (tau / total_n_non_ignore) if (reduction == "mean" and total_n_non_ignore > 0) else tau
 
     use_mm_out = _can_use_mm_out(_input, weight)
     # A promoted bias needs the original out-of-place add. Do not reserve an
@@ -315,14 +332,37 @@ def fused_linear_cross_entropy_forward(
                 grad_logits_chunk.dtype
             )
 
-        if input_requires_grad:
-            if use_mm_out and grad_logits_chunk.dtype == grad_input.dtype:
-                torch.mm(grad_logits_chunk, weight, out=grad_input[start_idx:end_idx])
+        # Certified L1 gradient-norm skipping: ||p - e_y||_1 == 2 * (1 - exp(-loss)).
+        # Compact only active rows before both backward GEMMs (grad_input and grad_weight).
+        active_idx = None
+        grad_logits_proj = grad_logits_chunk
+        input_proj = _input_chunk
+        if skip_loss_thresh is not None and input_requires_grad:
+            # Only skip proven-small losses; NaNs must propagate, not disappear.
+            active_mask = (target_chunk != ignore_index) & ~(loss_1d_slice < skip_loss_thresh)
+            active_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+            n_active = int(active_idx.numel())
+            if n_active == 0:
+                del grad_logits_proj, input_proj, grad_logits_chunk, _input_chunk, target_chunk
+                continue
+            if n_active < (end_idx - start_idx):
+                grad_logits_proj = grad_logits_chunk.index_select(0, active_idx)
+                input_proj = _input_chunk.index_select(0, active_idx)
             else:
-                grad_input[start_idx:end_idx] = grad_logits_chunk @ weight
+                active_idx = None
+
+        if input_requires_grad:
+            if active_idx is not None:
+                grad_input[start_idx:end_idx].index_copy_(
+                    0, active_idx, (grad_logits_proj @ weight).to(grad_input.dtype)
+                )
+            elif use_mm_out and grad_logits_proj.dtype == grad_input.dtype:
+                torch.mm(grad_logits_proj, weight, out=grad_input[start_idx:end_idx])
+            else:
+                grad_input[start_idx:end_idx] = grad_logits_proj @ weight
 
         if grad_weight is not None and input_requires_grad:
-            grad_logits_t = grad_logits_chunk.t()
+            grad_logits_t = grad_logits_proj.t()
             if (
                 _ADDMM_SUPPORTS_OUT_DTYPE
                 and grad_weight.device.type == "cuda"
@@ -330,12 +370,7 @@ def fused_linear_cross_entropy_forward(
                 and grad_weight.dtype == torch.float32
                 and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
             ):
-                # FP32 accumulator (accum_dtype=torch.float32, or fp32 params under AMP).
-                # Unlike torch.mm, torch.addmm's out_dtype path does not participate in
-                # autocast operand casting, so under AMP (fp32 params, no bias) _input_chunk
-                # can stay fp32 while grad_logits is the autocast dtype. addmm requires mat1
-                # and mat2 to share a dtype, so align _input_chunk before accumulating.
-                input_chunk = _input_chunk
+                input_chunk = input_proj
                 if input_chunk.dtype != grad_logits_t.dtype:
                     input_chunk = input_chunk.to(grad_logits_t.dtype)
                 torch.addmm(
@@ -352,13 +387,7 @@ def fused_linear_cross_entropy_forward(
                 and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
                 and grad_weight.dtype == grad_logits_t.dtype
             ):
-                # Low-precision accumulator (accum_dtype=None with bf16/fp16 params) whose
-                # dtype already matches grad_logits. Accumulate straight into grad_weight with
-                # addmm(out=grad_weight); this mirrors the CuTe backend's direct bf16 addmm and
-                # avoids the legacy path's parameter-sized bf16->fp32 temporary + cast per chunk.
-                # In-place out ops are not autocast, so -- as torch.mm's autocast used to do --
-                # align _input_chunk (which may be promoted fp32 under bf16 AMP) to grad_logits.
-                input_chunk = _input_chunk
+                input_chunk = input_proj
                 if input_chunk.dtype != grad_logits_t.dtype:
                     input_chunk = input_chunk.to(grad_logits_t.dtype)
                 torch.addmm(
@@ -369,23 +398,20 @@ def fused_linear_cross_entropy_forward(
                 )
                 del input_chunk
             else:
-                # Legacy fallback: unsupported torch/device (no out_dtype), fp64 accumulators,
-                # or a dtype mismatch (e.g. fp32 grad_logits promoted under AMP). Correct but
-                # allocates a parameter-sized fp32 temporary before summing into grad_weight.
-                grad_weight += torch.mm(grad_logits_chunk.t(), _input_chunk).float()
+                grad_weight += torch.mm(grad_logits_proj.t(), input_proj).float()
             del grad_logits_t
 
         if bias is not None and input_requires_grad:
             torch.add(
                 input=grad_bias,
-                other=grad_logits_chunk.sum(dim=0),
+                other=grad_logits_proj.sum(dim=0),
                 out=grad_bias,
                 alpha=1.0,
             )
 
         # In particular, no transposed/scaled gradient or CE argument tuple may
         # keep the previous chunk alive when the fallback allocates new logits.
-        del grad_logits_chunk, _input_chunk, target_chunk
+        del grad_logits_proj, input_proj, grad_logits_chunk, _input_chunk, target_chunk
 
     # Release even the persistent buffer before allocating a dtype-converted dW.
     del logits_storage
@@ -489,6 +515,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
         ce_impl=None,
         ce_mode=None,
         chunk_mem_const: int = _CHUNK_MEM_CONST,
+        skip_grad_norm_eps: float = 0.0,
     ):
         """
         Fusing the last linear layer with cross-entropy loss
@@ -514,6 +541,14 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
             Default: False.
         return_token_accuracy (bool): When `return_token_accuracy` is `True`, computes and returns per-token accuracy without materializing logits. Default: `False`
         return_predicted_tokens (bool): When `return_predicted_tokens` is `True`, returns per-token predicted class indices (argmax) without materializing logits. Default: `False`
+        skip_grad_norm_eps (float): opt-in approximation to backward only. Drops rows whose
+            unweighted per-token CE implies ||p - one_hot(target)||_1 < eps, before
+            reduction/upstream-gradient scaling. This is not a bound on parameter-gradient
+            error. Softcapping contracts the raw-logit gradient, so the same criterion is
+            conservative there. Floating-point losses make this a numerical criterion,
+            not a rigorous real-arithmetic certificate. Forward losses are unchanged.
+            Requires standard CE (no class weights, smoothing, z-loss, or token scaling).
+            Default: 0.0 (disabled).
         chunk_mem_const (int): transient-logits budget multiplier. Defaults to
             `1`; larger values trade memory for fewer chunk reductions.
         """
@@ -546,8 +581,9 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
                 return_predicted_tokens=return_predicted_tokens,
                 ce_impl=ce_impl,
                 ce_mode=ce_mode,
-                compute_gradients=False if ctx.defer_grads else None,
+                compute_gradients=False if ctx.defer_grads else needs_grad,
                 chunk_mem_const=chunk_mem_const,
+                skip_grad_norm_eps=skip_grad_norm_eps,
             )
         )
 
@@ -567,6 +603,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
                 ce_impl=ce_impl,
                 ce_mode=ce_mode,
                 chunk_mem_const=chunk_mem_const,
+                skip_grad_norm_eps=skip_grad_norm_eps,
             )
             ctx.weight_requires_grad = weight.requires_grad
         else:
@@ -630,5 +667,6 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
             None,  # ce_impl
             None,  # ce_mode
             None,  # chunk_mem_const
+            None,  # skip_grad_norm_eps
         )
         return gradients[: len(ctx.needs_input_grad)]
