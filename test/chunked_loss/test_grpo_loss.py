@@ -279,7 +279,7 @@ class TorchLMHeadGRPO(torch.nn.Module):
             normalizer = LigerFusedLinearPPOBase._compute_dapo_normalizer(attention_mask)
             loss = (per_token_loss * attention_mask).sum() / normalizer
         elif self.loss_type == "luspo":
-            loss = (per_token_loss * attention_mask.sum(-1, keepdim=True)).mean()
+            loss = (per_token_loss * attention_mask).sum(-1).mean()
         else:
             raise ValueError(f"Unknown loss type: {self.loss_type}")
 
@@ -735,6 +735,42 @@ def test_correctness_with_bias_correction_kl(loss_type, importance_sampling_leve
     )
 
 
+def test_luspo_ignores_padding_tokens():
+    """Values at padded positions reach neither the LUSPO loss nor its gradient, also when the KL
+    term makes the per-token loss vary along the sequence."""
+    torch.manual_seed(0)
+    B, T = 4, 16
+    lengths = torch.tensor([T, 11, 8, 3], device=device)
+    mask = (torch.arange(T, device=device)[None, :] < lengths[:, None]).float()
+    logps = torch.randn(B, T, device=device) - 2.0
+    ref_logps = logps + 0.1 * torch.randn(B, T, device=device)
+    old_logps = logps + 0.1 * torch.randn(B, T, device=device)
+    advantages = torch.randn(B, device=device)
+
+    def loss_and_grad(per_token_logps):
+        per_token_logps = per_token_logps.clone().requires_grad_(True)
+        loss, _ = LigerFusedLinearGRPOFunction.ppo_loss_fn(
+            per_token_logps,
+            mask,
+            advantages,
+            full_attention_mask=mask,
+            ref_per_token_logps=ref_logps,
+            old_per_token_logps=old_logps,
+            beta=0.1,
+            loss_type="luspo",
+            importance_sampling_level="sequence",
+        )
+        loss.backward()
+        return loss, per_token_logps.grad
+
+    loss, grad = loss_and_grad(logps)
+    noisy_padding = torch.where(mask.bool(), logps, logps + 5.0 * torch.randn(B, T, device=device))
+    loss_noisy, _ = loss_and_grad(noisy_padding)
+
+    assert_verbose_allclose(loss, loss_noisy)
+    assert torch.count_nonzero(grad[mask == 0]) == 0
+
+
 @pytest.mark.parametrize("loss_type", ["bnpo", "grpo", "dapo", "cispo", "sapo", "luspo", "vespo"])
 @pytest.mark.parametrize("beta", [0.0, 0.1])
 def test_correctness_with_vllm_is_ratio(loss_type, beta):
@@ -1072,7 +1108,7 @@ def test_reduce_grpo_loss_matches_reference(loss_type):
     elif loss_type == "dr_grpo":
         expected = (per_token_loss * mask_f).sum() / (per_token_loss.size(0) * max_completion_length)
     elif loss_type == "luspo":
-        expected = (per_token_loss * mask_f.sum(-1, keepdim=True)).mean()
+        expected = (per_token_loss * mask_f).sum(-1).mean()
     else:  # dapo/cispo
         expected = (per_token_loss * mask_f).sum() / mask_f.sum().clamp(min=1.0)
 
