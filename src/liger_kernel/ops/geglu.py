@@ -22,13 +22,13 @@ else:
 
 
 @triton.jit
-def _geglu_tanh_forward_kernel(a, b, c, stride, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+def _geglu_tanh_forward_kernel(a, b, c, stride_a, stride_b, stride_c, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr):
     program_id = tl.program_id(0).to(tl.int64)
 
     # locate start index
-    a += program_id * stride
-    b += program_id * stride
-    c += program_id * stride
+    a += program_id * stride_a
+    b += program_id * stride_b
+    c += program_id * stride_c
 
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
@@ -47,13 +47,15 @@ def _geglu_tanh_forward_kernel(a, b, c, stride, n_cols: tl.constexpr, BLOCK_SIZE
 
 
 @triton.jit
-def _geglu_tanh_backward_kernel(dc, a, b, stride, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+def _geglu_tanh_backward_kernel(
+    dc, a, b, stride_dc, stride_a, stride_b, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
+):
     program_id = tl.program_id(0).to(tl.int64)
 
     # locate start index
-    dc += program_id * stride
-    a += program_id * stride
-    b += program_id * stride
+    dc += program_id * stride_dc
+    a += program_id * stride_a
+    b += program_id * stride_b
 
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
@@ -85,11 +87,14 @@ def _geglu_tanh_backward_kernel(dc, a, b, stride, n_cols: tl.constexpr, BLOCK_SI
 
 
 def geglu_forward(a, b):
+    """Run GeGLU on tensors viewable as rows with contiguous columns."""
     ori_shape = a.shape
 
     n_cols = ori_shape[-1]
     a = a.view(-1, n_cols)
     b = b.view(-1, n_cols)
+    if n_cols > 1 and (a.stride(-1) != 1 or b.stride(-1) != 1):
+        raise ValueError("GeGLU forward requires contiguous columns in a and b")
     c = torch.empty_like(a)
     n_rows = a.shape[0]
 
@@ -100,6 +105,8 @@ def geglu_forward(a, b):
             a,
             b,
             c,
+            a.stride(-2),
+            b.stride(-2),
             c.stride(-2),
             n_cols=n_cols,
             BLOCK_SIZE=BLOCK_SIZE,
@@ -109,10 +116,18 @@ def geglu_forward(a, b):
 
 
 def geglu_backward(a, b, dc):
+    """Write gradients into the non-overlapping activation views a and b."""
     ori_shape = dc.shape
     n_cols = ori_shape[-1]
     dc = dc.view(-1, n_cols)
     n_rows = dc.shape[0]
+    if a.ndim != 2 or b.ndim != 2:
+        a = a.view(-1, n_cols)
+        b = b.view(-1, n_cols)
+    if n_cols > 1 and (a.stride(-1) != 1 or b.stride(-1) != 1 or dc.stride(-1) != 1):
+        raise ValueError("GeGLU backward requires contiguous columns in a, b, and dc")
+    if n_rows > 1 and (a.stride(-2) < n_cols or b.stride(-2) < n_cols):
+        raise ValueError("GeGLU backward requires non-overlapping rows in a and b")
 
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
@@ -122,6 +137,8 @@ def geglu_backward(a, b, dc):
             a,
             b,
             dc.stride(-2),
+            a.stride(-2),
+            b.stride(-2),
             n_cols=n_cols,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
