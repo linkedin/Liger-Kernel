@@ -80,7 +80,8 @@ def _mhc_mm_norm_fwd_kernel(
     m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     acc = tl.zeros((BLOCK_N, BLOCK_M), tl.float32)
-    sumsq = tl.zeros((BLOCK_N,), tl.float32)
+    max_abs = tl.zeros((BLOCK_N,), tl.float32)
+    scaled_sumsq = tl.zeros((BLOCK_N,), tl.float32)
 
     for k0 in tl.static_range(0, K, BLOCK_K):
         k_offs = k0 + tl.arange(0, BLOCK_K)
@@ -90,12 +91,15 @@ def _mhc_mm_norm_fwd_kernel(
             mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
             other=0.0,
         )
-        if CAST_FP32:
-            x = x.to(tl.float32)
-            sumsq += tl.sum(x * x, axis=1)
-        else:
-            x_f = x.to(tl.float32)
-            sumsq += tl.sum(x_f * x_f, axis=1)
+        x_f = x.to(tl.float32)
+
+        # Online max-abs rescaling prevents x^2 overflow on large finite FP32/BF16 rows.
+        tile_max = tl.max(tl.abs(x_f), axis=1)
+        new_max = tl.maximum(max_abs, tile_max)
+        ratio = tl.where(new_max > 0.0, max_abs / new_max, 0.0)
+        scaled_sumsq = scaled_sumsq * (ratio * ratio)
+        x_scaled = tl.where(new_max[:, None] > 0.0, x_f / new_max[:, None], 0.0)
+        scaled_sumsq += tl.sum(x_scaled * x_scaled, axis=1)
 
         phi = tl.load(
             phi_ptr + k_offs[:, None] * stride_phik + m_offs[None, :] * stride_phim,
@@ -104,11 +108,21 @@ def _mhc_mm_norm_fwd_kernel(
         )
         if CAST_FP32:
             phi = phi.to(tl.float32)
+            acc = acc * ratio[:, None] + tl.dot(x_scaled, phi)
+        else:
+            acc += tl.dot(x, phi)
 
-        acc += tl.dot(x, phi)
+        max_abs = new_max
 
-    invr = tl.rsqrt(sumsq / K + eps)
-    out = acc * invr[:, None]
+    inv_max = tl.where(max_abs > 0.0, 1.0 / max_abs, 0.0)
+    eps_scaled = (eps * inv_max) * inv_max
+    inv_rms_scaled = tl.rsqrt(scaled_sumsq / K + eps_scaled)
+    zero_invr = tl.rsqrt(tl.full((BLOCK_N,), eps, tl.float32))
+    invr = tl.where(max_abs > 0.0, inv_rms_scaled * inv_max, zero_invr)
+    if CAST_FP32:
+        out = tl.where(max_abs[:, None] > 0.0, acc * inv_rms_scaled[:, None], 0.0)
+    else:
+        out = acc * invr[:, None]
 
     tl.store(
         mix_ptr + n_offs[:, None] * stride_mn + m_offs[None, :] * stride_mm,
@@ -242,11 +256,8 @@ def _mhc_mm_norm_bwd_fused_kernel(
         mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
         other=0.0,
     )
-    if CAST_FP32:
-        x = x.to(tl.float32)
-        x_f = x
-    else:
-        x_f = x.to(tl.float32)
+    x_f = x.to(tl.float32)
+    x_norm = x_f * invr[:, None]
 
     acc = tl.zeros((BLOCK_N, BLOCK_K), tl.float32)
     g_acc = tl.zeros((BLOCK_N,), tl.float32)
@@ -276,23 +287,23 @@ def _mhc_mm_norm_bwd_fused_kernel(
         if CAST_FP32:
             phi = phi.to(tl.float32)
             grad_z = grad_mix * invr[:, None]
+            dphi = tl.dot(tl.trans(x_norm), grad_mix)
         else:
             grad_z = (grad_mix * invr[:, None]).to(phi.dtype)
+            dphi = tl.dot(tl.trans(x_norm.to(phi.dtype)), grad_mix.to(phi.dtype))
 
         acc += tl.dot(grad_z, tl.trans(phi))
 
-        dphi = tl.dot(tl.trans(x), grad_z)
         tl.atomic_add(
             grad_phi_ptr + k_offs[:, None] * stride_gpk + m_offs[None, :] * stride_gpm,
             dphi,
             mask=(k_offs[:, None] < K) & (m_offs[None, :] < M),
         )
 
-    g = g_acc / invr
-    invr3 = invr * invr * invr
-    factor = (-g * invr3) / K
-
-    gx = acc + x_f * factor[:, None]
+    # Simplify -(g_acc / invr) * invr^3 / K * x to -(g_acc / K) * invr * (x * invr)
+    # to avoid division by invr and invr^3 underflow on large-magnitude rows.
+    scale = (-g_acc / K) * invr
+    gx = acc + x_norm * scale[:, None]
 
     if CAST_FP32:
         tl.store(
