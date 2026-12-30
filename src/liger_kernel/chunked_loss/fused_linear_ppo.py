@@ -488,8 +488,7 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
                 normalizer = torch.as_tensor(
                     float(num_items_in_batch), device=attention_mask.device, dtype=torch.float32
                 )
-            normalizer = normalizer / world_size
-            return torch.clamp(normalizer, min=1.0)
+            return normalizer.clamp_min(1.0) / world_size
 
         normalizer = attention_mask.to(torch.float32).sum()
         if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -498,8 +497,7 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
             normalizer = normalizer.clone()
             dist.all_reduce(normalizer, op=dist.ReduceOp.SUM)
 
-        normalizer = normalizer / world_size
-        return torch.clamp(normalizer, min=1.0)
+        return normalizer.clamp_min(1.0) / world_size
 
     @staticmethod
     def _compute_loss_from_logps(

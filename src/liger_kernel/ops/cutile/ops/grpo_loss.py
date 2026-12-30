@@ -805,15 +805,13 @@ def _compute_dapo_normalizer(completion_mask, num_items_in_batch=None):
             normalizer = num_items_in_batch.to(device=completion_mask.device, dtype=torch.float32)
         else:
             normalizer = torch.as_tensor(float(num_items_in_batch), device=completion_mask.device, dtype=torch.float32)
-        normalizer = normalizer / world_size
-        return torch.clamp(normalizer, min=1.0)
+        return normalizer.clamp_min(1.0) / world_size
 
     normalizer = completion_mask.to(torch.float32).sum()
     if world_size > 1:
         normalizer = normalizer.clone()
         torch.distributed.all_reduce(normalizer, op=torch.distributed.ReduceOp.SUM)
-        normalizer = normalizer / world_size
-    return torch.clamp(normalizer, min=1.0)
+    return normalizer.clamp_min(1.0) / world_size
 
 
 def _reduce_loss(per_token_loss, mask, loss_type, max_completion_length, B, L, num_items_in_batch=None):

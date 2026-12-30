@@ -7,6 +7,7 @@ from liger_kernel.chunked_loss.functional import liger_fused_linear_grpo
 from liger_kernel.chunked_loss.fused_linear_ppo import LigerFusedLinearPPOBase
 from liger_kernel.chunked_loss.grpo_loss import LigerFusedLinearGRPOFunction
 from liger_kernel.chunked_loss.grpo_loss import k3_loss_fn
+from liger_kernel.ops.grpo_loss import _compute_dapo_normalizer
 from liger_kernel.transformers.grpo_loss import _reduce_grpo_loss
 from liger_kernel.transformers.grpo_loss import triton_grpo_loss
 from liger_kernel.utils import infer_device
@@ -803,6 +804,31 @@ def test_correctness_with_vllm_is_ratio(loss_type, beta):
     loss3.backward()
     loss4.backward()
     assert_verbose_allclose(input3.grad, input4.grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "normalizer",
+    [LigerFusedLinearPPOBase._compute_dapo_normalizer, _compute_dapo_normalizer],
+    ids=["chunked", "triton"],
+)
+@pytest.mark.parametrize("global_tokens", [0, 1, 3, 8])
+def test_dapo_normalizer_with_masked_ranks(monkeypatch, normalizer, global_tokens):
+    # DDP averages over all ranks, even when only one rank has a valid token.
+    world_size = 4
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    mask = torch.zeros(1, 4)
+    expected = max(global_tokens, 1) / world_size
+
+    def all_reduce(count, op):
+        assert op == torch.distributed.ReduceOp.SUM
+        count.add_(global_tokens)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    assert normalizer(mask).item() == expected
+    assert normalizer(mask, num_items_in_batch=global_tokens).item() == expected
+    assert normalizer(mask, num_items_in_batch=torch.tensor(global_tokens)).item() == expected
 
 
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo", "vespo"])
