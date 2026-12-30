@@ -487,6 +487,49 @@ def test_amp(autocast_dtype, atol, rtol):
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA")
+@pytest.mark.parametrize(
+    "dtype,accum_dtype",
+    [
+        pytest.param(torch.float32, None, id="fp16-autocast"),
+        pytest.param(torch.float16, torch.float32, id="fp16-inputs"),
+    ],
+)
+def test_fp16_loss_scaling_preserves_small_gradients(dtype, accum_dtype):
+    tokens, hidden, vocab = 512, 64, 4096
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(tokens, hidden, device="cuda", generator=generator).to(dtype).requires_grad_()
+    w = (torch.randn(vocab, hidden, device="cuda", generator=generator) * 0.02).to(dtype).requires_grad_()
+    with torch.inference_mode():
+        tx = torch.randn(tokens, hidden, device="cuda", generator=generator).to(dtype)
+    tw = (torch.randn(vocab, hidden, device="cuda", generator=generator) * 0.02).to(dtype)
+
+    temperature = 1.5
+    labels = torch.zeros(tokens, dtype=torch.long, device="cuda")
+    labels[::5] = -100
+    loss_fn = LigerFusedLinearJSD(temperature=temperature, accum_dtype=accum_dtype)
+    with torch.autocast("cuda", dtype=torch.float16, enabled=dtype == torch.float32):
+        loss = loss_fn(x, w, tx, tw, labels)
+
+    upstream, scale = -2.5, 2**16
+    (loss * upstream * scale).backward()
+
+    ref_x = x.detach().double().requires_grad_()
+    ref_w = w.detach().double().requires_grad_()
+    valid = labels != -100
+    q = ((ref_x[valid] @ ref_w.T) / temperature).log_softmax(dim=-1)
+    p = ((tx[valid].double() @ tw.double().T) / temperature).log_softmax(dim=-1)
+    m = torch.logaddexp(q, p) - math.log(2)
+    ref_loss = (q.exp() * (q - m) + p.exp() * (p - m)).sum(dim=-1).mean() / 2
+    (ref_loss * upstream).backward()
+
+    torch.testing.assert_close(loss.double(), ref_loss, atol=0, rtol=1e-3)
+    for name, actual, expected in (("input", x.grad, ref_x.grad), ("weight", w.grad, ref_w.grad)):
+        assert torch.isfinite(actual).all(), f"non-finite {name} gradient"
+        relative_error = ((actual.double() / scale - expected).norm() / expected.norm()).item()
+        assert relative_error < 3e-3, f"{name} gradient relative L2 error: {relative_error:.3g}"
+
+
 def _float32_projection_reference(student_input, student_weight, teacher_input, teacher_weight, beta, temperature):
     """Reference whose projection is *not* rounded to the input dtype.
 
