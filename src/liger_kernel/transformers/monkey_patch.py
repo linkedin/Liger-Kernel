@@ -2960,8 +2960,6 @@ def apply_liger_kernel_to_smolvlm(
             model.forward = MethodType(smolvlm_lce_forward, model)
         else:
             modeling_smolvlm.SmolVLMForConditionalGeneration.forward = smolvlm_lce_forward
-    if rms_norm:
-        modeling_smolvlm.SmolVLMRMSNorm = LigerRMSNorm
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
