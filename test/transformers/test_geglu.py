@@ -291,6 +291,35 @@ def _make_gemma4_config(
     )
 
 
+@pytest.mark.parametrize("leaf", [True, False])
+def test_torch_compile_leaf_and_nonleaf_inputs(leaf):
+    """Compiled GeGLU must compile and match eager, including on leaf inputs.
+
+    The eager backward overwrites the saved a and b with their gradients. Under torch.compile that is an
+    error for leaf tensors that require grad, so the compiled backward writes fresh buffers.
+    """
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    a0 = torch.randn(4, 16, 512, device=device, dtype=torch.float32, requires_grad=True)
+    b0 = torch.randn(4, 16, 512, device=device, dtype=torch.float32, requires_grad=True)
+    grad = torch.randn(4, 16, 512, device=device, dtype=torch.float32)
+
+    def run(fn, a0, b0):
+        a, b = (a0, b0) if leaf else (a0 * 1, b0 * 1)
+        out = fn(a, b)
+        out.backward(grad)
+        return out
+
+    a1 = a0.detach().clone().requires_grad_(True)
+    b1 = b0.detach().clone().requires_grad_(True)
+    expected = run(lambda a, b: torch.nn.functional.gelu(a, approximate="tanh") * b, a1, b1)
+    actual = run(torch.compile(lambda a, b: LigerGELUMulFunction.apply(a, b)), a0, b0)
+
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(a0.grad, a1.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b0.grad, b1.grad, atol=1e-5, rtol=1e-5)
+
+
 def test_gemma4_mlp_no_doubling_without_layer_idx():
     """layer_idx=None (default) → standard intermediate_size, no doubling."""
     cfg = _make_gemma4_config(use_double_wide_mlp=True, num_kv_shared_layers=8)
