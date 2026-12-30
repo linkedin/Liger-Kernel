@@ -540,6 +540,7 @@ def _test_correctness_functional(
     "B, T, V",
     [
         (2, 4096, 32000),  # llama
+        (2, 1024, 16000),  # aligned vocabulary with a masked 16K block
         (3, 423, 32000),  # weird shapes
     ],
 )
