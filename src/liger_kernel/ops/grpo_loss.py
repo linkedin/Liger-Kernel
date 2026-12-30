@@ -25,6 +25,12 @@ _str_to_loss_type = {
 }
 
 
+def _grpo_fwd_launch_kwargs(n_cols: int) -> dict:
+    block_n = min(8192, max(1024, triton.next_power_of_2(n_cols)))
+    num_warps = 8 if block_n >= 4096 else 4
+    return {"BLOCK_N": block_n, "num_stages": 2, "num_warps": num_warps}
+
+
 @triton.jit
 def _selective_log_softmax_kernel(
     LOGITS,
@@ -54,17 +60,18 @@ def _selective_log_softmax_kernel(
             return
 
     ids = tl.load(INPUT_IDS)
+    inv_temp: tl.constexpr = 1.0 / TEMPERATURE
     m_i = float("-inf")
     l_others = 0.0
     for start in range(0, N, BLOCK_N):
         cols = start + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
+        logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) * inv_temp
         new_m_i = tl.maximum(m_i, tl.max(logits))
         alpha = tl.exp(m_i - new_m_i)
         l_others = l_others * alpha + tl.sum(tl.where(cols != ids, tl.exp(logits - new_m_i), 0.0))
         m_i = new_m_i
 
-    x = tl.load(LOGITS + ids).to(tl.float32) / TEMPERATURE
+    x = tl.load(LOGITS + ids).to(tl.float32) * inv_temp
     tl.store(LOG_P, -target_nll(x, m_i, l_others))
 
 
@@ -78,7 +85,7 @@ def fused_selective_log_softmax(logits: torch.Tensor, input_ids: torch.Tensor, t
     if mask is not None:
         mask = mask[:, -L:]
     log_p = torch.zeros(B, L, dtype=torch.float32, device=logits.device)
-    kwargs = {"BLOCK_N": 2048, "num_stages": 4, "num_warps": 1}
+    kwargs = _grpo_fwd_launch_kwargs(N)
     _selective_log_softmax_kernel[(B, L)](
         logits,
         input_ids,
@@ -147,17 +154,18 @@ def _grpo_loss_fwd_kernel(
     IS_CLIPPED += off_b * L + off_l
 
     idx = tl.load(INPUT_IDS)
+    inv_temp: tl.constexpr = 1.0 / TEMPERATURE
     m_i = float("-inf")
     l_others = 0.0
     for start in range(0, N, BLOCK_N):
         cols = start + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
+        logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) * inv_temp
         new_m_i = tl.maximum(m_i, tl.max(logits))
         alpha = tl.exp(m_i - new_m_i)
         l_others = l_others * alpha + tl.sum(tl.where(cols != idx, tl.exp(logits - new_m_i), 0.0))
         m_i = new_m_i
 
-    x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
+    x = tl.load(LOGITS + idx).to(tl.float32) * inv_temp
     logp = -target_nll(x, m_i, l_others)
     if OLD_LOGP is None:
         old_logp = logp
@@ -358,7 +366,8 @@ def _grpo_loss_bwd_kernel_seq(
     seq_len = tl.load(SEQ_LEN).to(tl.float32)
 
     idx = tl.load(INPUT_IDS)
-    x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
+    inv_temp: tl.constexpr = 1.0 / TEMPERATURE
+    x = tl.load(LOGITS + idx).to(tl.float32) * inv_temp
     lse = x - logp
 
     advantage = tl.load(ADVANTAGES).to(tl.float32)
@@ -387,7 +396,7 @@ def _grpo_loss_bwd_kernel_seq(
         else:
             dlogp += BETA * -expm1(ref_logp - logp) * dloss
 
-    dlogp = dlogp / TEMPERATURE
+    dlogp = dlogp * inv_temp
     if dlogp == 0.0:
         for start_n in tl.range(0, N, BLOCK_N):
             cols = start_n + tl.arange(0, BLOCK_N)
@@ -396,7 +405,7 @@ def _grpo_loss_bwd_kernel_seq(
     tl.debug_barrier()
     for start_n in tl.range(0, N, BLOCK_N):
         cols = start_n + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=-float("inf")).to(tl.float32) / TEMPERATURE
+        logits = tl.load(LOGITS + cols, mask=cols < N, other=-float("inf")).to(tl.float32) * inv_temp
         probs = tl.exp(logits - lse)
         # 1 - p_y from the accurate logp; 1 - probs is 0 once p_y rounds to 1
         dlogits = tl.where(cols == idx, -expm1(logp), -probs) * dlogp
@@ -456,7 +465,8 @@ def _grpo_loss_bwd_kernel(
     logp = tl.load(LOGP).to(tl.float32)
 
     idx = tl.load(INPUT_IDS)
-    x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
+    inv_temp: tl.constexpr = 1.0 / TEMPERATURE
+    x = tl.load(LOGITS + idx).to(tl.float32) * inv_temp
     lse = x - logp
     if OLD_LOGP is None:
         old_logp = logp
@@ -523,7 +533,7 @@ def _grpo_loss_bwd_kernel(
         else:
             dlogp += BETA * -expm1(ref_logp - logp)
 
-    dlogp = dlogp * dloss / TEMPERATURE
+    dlogp = dlogp * dloss * inv_temp
     if dlogp == 0.0:
         for start_n in tl.range(0, N, BLOCK_N):
             cols = start_n + tl.arange(0, BLOCK_N)
@@ -532,7 +542,7 @@ def _grpo_loss_bwd_kernel(
     tl.debug_barrier()
     for start_n in tl.range(0, N, BLOCK_N):
         cols = start_n + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=-float("inf")).to(tl.float32) / TEMPERATURE
+        logits = tl.load(LOGITS + cols, mask=cols < N, other=-float("inf")).to(tl.float32) * inv_temp
         probs = tl.exp(logits - lse)
         # 1 - p_y from the accurate logp; 1 - probs is 0 once p_y rounds to 1
         dlogits = tl.where(cols == idx, -expm1(logp), -probs) * dlogp
@@ -759,7 +769,7 @@ class GrpoLossFunction(torch.autograd.Function):
             )
         else:
             # Token-level: use optimized Triton kernel with LOSS_TYPE branching
-            kwargs = {"BLOCK_N": 2048, "num_stages": 2, "num_warps": 1}
+            kwargs = _grpo_fwd_launch_kwargs(N)
             logp = torch.zeros_like(loss)
             _grpo_loss_fwd_kernel[(B, L)](
                 logits,
