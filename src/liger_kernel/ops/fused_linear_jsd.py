@@ -8,12 +8,14 @@ import triton.language as tl
 
 from packaging.version import Version
 
+from liger_kernel.ops.utils import accumulate_mm_fp32
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
 from liger_kernel.ops.utils import expm1
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.ops.utils import log1p
+from liger_kernel.ops.utils import mm_fp32_out
 from liger_kernel.utils import infer_device
 
 # The hard limit of TRITON_MAX_TENSOR_NUMEL is 1048576 https://github.com/triton-lang/triton/blob/ba42a5c68fd0505f8c42f4202d53be0f8d9a5fe0/python/triton/language/core.py#L19
@@ -75,7 +77,7 @@ def _project_to_float32(inputs, weight):
         and inputs.dtype in (torch.float16, torch.bfloat16)
         and weight.dtype == inputs.dtype
     ):
-        return torch.mm(inputs, weight.t(), out_dtype=torch.float32)
+        return mm_fp32_out(inputs, weight.t())
     return (inputs @ weight.t()).to(torch.float32)
 
 
@@ -173,6 +175,9 @@ def _jsd_kernel(
     # p = softmax(teacher), q = softmax(student). Everything is computed from the logit gap log(q / p) instead of
     # from rounded probabilities (arXiv 2610.31642, Eq. 9), so gradients stay accurate as the student approaches the
     # teacher and are exactly 0 when they match.
+    # Keep loop accumulators in fp32 when Inductor supplies fp64 scalars (see #1794).
+    log_beta = tl.cast(log_beta, tl.float32)
+    log1m_beta = tl.cast(log1m_beta, tl.float32)
     row = tl.program_id(0).to(tl.int64)
     s_ptr += row * s_stride
     t_ptr += row * t_stride
@@ -411,16 +416,7 @@ def fused_linear_jsd_forward(
                     and grad_weight.dtype == torch.float32
                     and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
                 ):
-                    input_chunk = student_input_chunk
-                    if input_chunk.dtype != grad_logits_t.dtype:
-                        input_chunk = input_chunk.to(grad_logits_t.dtype)
-                    torch.addmm(
-                        grad_weight,
-                        grad_logits_t,
-                        input_chunk,
-                        out_dtype=torch.float32,
-                        out=grad_weight,
-                    )
+                    accumulate_mm_fp32(grad_weight, grad_logits_t, student_input_chunk)
                 else:
                     grad_weight.add_(torch.mm(grad_logits_t, student_input_chunk).float())
 

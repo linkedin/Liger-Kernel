@@ -30,6 +30,28 @@ def is_hip() -> bool:
     return torch.version.hip is not None
 
 
+_COMPILED_MM_SUPPORTS_OUT_DTYPE = Version(torch.__version__.split("+")[0]) >= Version("2.10.0")
+
+
+def mm_fp32_out(left, right):
+    """Return an fp32 product without first rounding to the low-precision operand dtype."""
+    if left.is_cuda and (not _is_compiling() or _COMPILED_MM_SUPPORTS_OUT_DTYPE):
+        return torch.mm(left, right, out_dtype=torch.float32)
+    # Inductor on 2.8/2.9 lacks mm.dtype. Prevent autocast from undoing the promotion.
+    with torch.autocast(device_type=left.device.type, enabled=False):
+        return torch.mm(left.float(), right.float())
+
+
+def accumulate_mm_fp32(accumulator, left, right):
+    """Accumulate aligned CUDA operands without tracing addmm.dtype_out (#1327)."""
+    if right.dtype != left.dtype:
+        right = right.to(left.dtype)
+    if _is_compiling():
+        accumulator.add_(mm_fp32_out(left, right))
+    else:
+        torch.addmm(accumulator, left, right, out_dtype=torch.float32, out=accumulator)
+
+
 def _is_compiling() -> bool:
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
     return bool(is_compiling is not None and is_compiling())

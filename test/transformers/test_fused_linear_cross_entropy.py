@@ -10,6 +10,8 @@ from test.utils import assert_verbose_allclose
 from test.utils import set_seed
 
 from liger_kernel.ops import LigerFusedLinearCrossEntropyFunction
+from liger_kernel.ops.fused_linear_cross_entropy import _ADDMM_SUPPORTS_OUT_DTYPE
+from liger_kernel.ops.utils import _COMPILED_MM_SUPPORTS_OUT_DTYPE
 from liger_kernel.transformers.functional import CrossEntropyOutput
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
@@ -430,6 +432,44 @@ def test_correctness_functional(B, T, H, V, scalar, dtype, bias, ce_weight, atol
     y2.backward(grad_output)
 
     assert torch.allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(
+    not _ADDMM_SUPPORTS_OUT_DTYPE or not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="Requires torch >= 2.8 and a CUDA device with compute capability >= 8.0",
+)
+def test_compile_bf16_fp32_accum():
+    # Regression test for #1327. fp32 weights under bf16 autocast give an fp32 dW accumulator fed by bf16 chunk
+    # products. 2e-4 (torch >= 2.10) separates exact fp32 chunks from bf16-rounded ones (>~1e-3); 5e-3 is looser.
+    B, H, V = 4096, 256, 1024
+    x = torch.randn(B, H, device=device, dtype=torch.float32)
+    weight = torch.randn(V, H, device=device, dtype=torch.float32)
+    target = torch.randint(0, V, (B,), device=device)
+
+    def step(x, weight, target):
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            return liger_fused_linear_cross_entropy(x, weight, target, reduction="sum")
+
+    def run(fn):
+        x_, w_ = x.clone().requires_grad_(True), weight.clone().requires_grad_(True)
+        loss = fn(x_, w_, target)
+        loss.backward()
+        return loss, x_.grad, w_.grad
+
+    expected = run(step)
+    # Capture scalar token counts from .item() instead of breaking the graph before accumulation.
+    with torch._dynamo.config.patch(capture_scalar_outputs=True):
+        actual = run(torch.compile(step))
+
+    assert actual[2].dtype == torch.float32
+    assert expected[2].abs().max() > 5, "dW must be large enough for bf16 rounding to be visible"
+    assert_verbose_allclose(actual[0], expected[0], atol=1e-2, rtol=1e-3)
+    assert_verbose_allclose(actual[1], expected[1], atol=5e-2, rtol=5e-2)
+    rel_err = (actual[2] - expected[2]).norm() / expected[2].norm()
+    # torch < 2.10: Inductor folds the fp32->bf16 input cast into the fallback's .float(), so dW uses unrounded inputs.
+    # There 5e-3 only checks the compiled path runs and dW is right to ~bf16 input rounding, not eager parity.
+    dw_tol = 2e-4 if _COMPILED_MM_SUPPORTS_OUT_DTYPE else 5e-3
+    assert rel_err < dw_tol, f"dW relative error vs eager too large: {rel_err.item():.3e}"
 
 
 @pytest.mark.parametrize(
@@ -1121,3 +1161,45 @@ def test_dominant_target_does_not_collapse(reduction, dtype, rtol):
         return liger_fused_linear_cross_entropy(x, weight, y, reduction=reduction)
 
     assert_cross_entropy_does_not_collapse(fused_linear_cross_entropy, dtype, rtol, device, reduction)
+
+
+@pytest.mark.skipif(not _ADDMM_SUPPORTS_OUT_DTYPE, reason="Requires torch >= 2.8")
+def test_compiled_mm_fp32_fullgraph():
+    from liger_kernel.ops.utils import accumulate_mm_fp32
+
+    device_type = "cuda" if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8 else "cpu"
+    # 257 rounds to 256 in bf16. A cast after mm or an autocast back to bf16 loses the unit.
+    left = torch.ones(16, 257, device=device_type, dtype=torch.bfloat16)
+    right = torch.ones(32, 257, device=device_type, dtype=torch.bfloat16)
+    with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+        actual = torch.ones(16, 32, device=device_type)
+        torch.compile(accumulate_mm_fp32, fullgraph=True)(actual, left, right.t())
+    torch.testing.assert_close(actual, torch.full((16, 32), 258.0, device=device_type), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+    reason="Requires a CUDA device with compute capability >= 8.0",
+)
+def test_compiled_mm_fp32_out_fallback_under_autocast(monkeypatch):
+    from liger_kernel.ops import utils
+
+    monkeypatch.setattr(utils, "_COMPILED_MM_SUPPORTS_OUT_DTYPE", False)
+    a = torch.randn(1024, 4096, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(4096, 256, device="cuda", dtype=torch.bfloat16)
+    expected = a.float() @ b.float()
+
+    def accumulate(acc, a, b):
+        acc.add_(utils.mm_fp32_out(a, b))
+
+    torch._dynamo.reset()
+    try:
+        acc = torch.zeros(1024, 256, device="cuda", dtype=torch.float32)
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            torch.compile(accumulate)(acc, a, b)
+    finally:
+        torch._dynamo.reset()
+
+    rel = lambda x: ((x - expected).norm() / expected.norm()).item()  # noqa: E731
+    assert rel(acc) < 1e-6
+    assert rel((a @ b).float()) > 1e-4, "bf16-output product must be distinguishable from the fp32 product"
