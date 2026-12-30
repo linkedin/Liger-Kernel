@@ -622,3 +622,25 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+def test_torch_compile_matches_eager():
+    """Inductor passes temperature, eps and the reduction scale as fp64 scalars. The kernel casts them
+    to fp32, so the compiled path must match eager."""
+    torch._dynamo.reset()
+    set_seed(0)
+    BT, H, V = 64, 64, 512
+    weight = torch.randn(V, H, device=device)
+    target = torch.softmax(torch.randn(BT, V, device=device), dim=-1)
+    x1 = torch.randn(BT, H, device=device, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+
+    def fn(x):
+        return liger_fused_linear_kl_div(x, weight, target, temperature=2.0)
+
+    expected = fn(x1)
+    actual = torch.compile(fn)(x2)
+    expected.backward()
+    actual.backward()
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(x2.grad, x1.grad, atol=1e-5, rtol=1e-4)
