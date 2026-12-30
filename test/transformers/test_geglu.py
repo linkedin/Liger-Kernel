@@ -368,3 +368,48 @@ def test_gemma4_mlp_no_doubling_when_zero_kv_shared():
     for layer_idx in [0, 15, 31]:
         mlp = LigerGEGLUMLPForGemma4(cfg, layer_idx=layer_idx)
         assert mlp.intermediate_size == cfg.intermediate_size
+
+
+@pytest.mark.parametrize(
+    "a_shape, b_shape",
+    [
+        ((4, 8, 256), (1, 8, 256)),
+        ((1, 8, 256), (4, 8, 256)),
+        ((4, 8, 256), (8, 256)),
+    ],
+)
+def test_geglu_broadcast_operands_forward_and_backward(a_shape, b_shape):
+    """Broadcastable (a, b) shapes must match PyTorch GELU-mul without OOB reads or writes."""
+    torch.manual_seed(0)
+    poison = [torch.full((4, 8, 256), 100.0, device=device, dtype=torch.float32) for _ in range(8)]
+    del poison
+
+    a_base = torch.randn(*a_shape, device=device, dtype=torch.float32)
+    b_base = torch.randn(*b_shape, device=device, dtype=torch.float32)
+
+    a_ref = a_base.clone().requires_grad_(True)
+    b_ref = b_base.clone().requires_grad_(True)
+    a_test = a_base.clone().requires_grad_(True)
+    b_test = b_base.clone().requires_grad_(True)
+
+    ref_out = torch.nn.functional.gelu(a_ref, approximate="tanh") * b_ref
+    test_out = liger_geglu(a_test, b_test)
+
+    assert test_out.shape == ref_out.shape
+    torch.testing.assert_close(test_out, ref_out, atol=1e-4, rtol=1e-4)
+
+    dc = torch.randn_like(ref_out)
+    ref_out.backward(dc)
+    test_out.backward(dc.clone())
+
+    assert a_test.grad.shape == a_ref.grad.shape
+    assert b_test.grad.shape == b_ref.grad.shape
+    torch.testing.assert_close(a_test.grad, a_ref.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(b_test.grad, b_ref.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_geglu_incompatible_shapes_raise_value_error():
+    a = torch.randn(4, 8, 256, device=device, dtype=torch.float32)
+    b = torch.randn(3, 8, 256, device=device, dtype=torch.float32)
+    with pytest.raises(ValueError, match="Incompatible shapes"):
+        liger_geglu(a, b)

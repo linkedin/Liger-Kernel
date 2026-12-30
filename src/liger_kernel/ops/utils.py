@@ -207,6 +207,39 @@ def get_npu_core_count(default: int = 20) -> int:
         return default
 
 
+def broadcast_binary_operands(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Broadcast two binary-op tensors to a common contiguous shape when their shapes differ.
+
+    Returns ``(a, b)`` untouched when ``a.shape == b.shape`` (zero hot-path overhead).
+    Raises ``ValueError`` when shapes are not broadcast-compatible.
+    """
+    if a.shape == b.shape:
+        return a, b
+    try:
+        a_bc, b_bc = torch.broadcast_tensors(a, b)
+    except RuntimeError as exc:
+        raise ValueError(f"Incompatible shapes for binary op: {tuple(a.shape)} and {tuple(b.shape)}") from exc
+    if a_bc.shape != a.shape:
+        a_bc = a_bc.contiguous()
+    if b_bc.shape != b.shape:
+        b_bc = b_bc.contiguous()
+    return a_bc, b_bc
+
+
+def reduce_grad_to_shape(grad: torch.Tensor, target_shape: torch.Size) -> torch.Tensor:
+    """Sum ``grad`` over any dimensions broadcast from ``target_shape``."""
+    if grad.shape == target_shape:
+        return grad
+    ndim_diff = grad.ndim - len(target_shape)
+    reduce_dims = list(range(ndim_diff))
+    for i, (g_dim, t_dim) in enumerate(zip(grad.shape[ndim_diff:], target_shape)):
+        if t_dim == 1 and g_dim != 1:
+            reduce_dims.append(i + ndim_diff)
+    if reduce_dims:
+        grad = grad.sum(dim=reduce_dims, keepdim=True)
+    return grad.reshape(target_shape)
+
+
 def set_large_grf_mode(kernel_args: dict):
     """Set large GRF mode for XPU devices."""
     # On XPU triton installed along with pytorch-xpu will be called `pytorch-triton-xpu`,

@@ -73,6 +73,8 @@ from liger_kernel.ops._nvidia_shared import to_local_if_dtensor as _to_local_if_
 from liger_kernel.ops.backends._cutedsl._cute_lib.rmsnorm_fwd import rmsnorm_fwd as _cutedsl_rmsnorm_fwd
 from liger_kernel.ops.backends._cutedsl.rms_norm import _BWD_MAX_TILE_CUTEDSL
 from liger_kernel.ops.backends._cutedsl.rms_norm import _rms_norm_cutedsl_backward
+from liger_kernel.ops.utils import broadcast_binary_operands
+from liger_kernel.ops.utils import reduce_grad_to_shape
 
 # The FORWARD stages a full row of X AND of the residual R in dynamic shared
 # memory (``sX``/``sRes`` in :mod:`._cute_lib.rmsnorm_fwd`, reload_from="smem"
@@ -126,6 +128,7 @@ def _fused_add_rms_norm_cutedsl_forward(
     (saved for the backward), ``W_kernel`` is the kernel weight (raw for Gemma), and ``RSTD``
     is fp32.
     """
+    X, R = broadcast_binary_operands(X, R)
     shape = X.shape
     N = shape[-1]
 
@@ -276,8 +279,12 @@ class _LigerFusedAddRMSNormCuTeDSLFunction(torch.autograd.Function):
         else:
             casting_mode_int = casting_mode
 
+        orig_X_shape = X.shape
+        orig_R_shape = R.shape
         Y, S, W_kernel, RSTD = _fused_add_rms_norm_cutedsl_forward(X, R, W, eps, offset, casting_mode_int)
 
+        ctx.orig_X_shape = orig_X_shape
+        ctx.orig_R_shape = orig_R_shape
         ctx.in_place = in_place
         ctx.weight_dtype = W.dtype
         ctx.casting_mode = casting_mode_int
@@ -304,6 +311,8 @@ class _LigerFusedAddRMSNormCuTeDSLFunction(torch.autograd.Function):
         )
         dW = dW.to(ctx.weight_dtype)
 
+        dX = reduce_grad_to_shape(dX, ctx.orig_X_shape)
+        dR = reduce_grad_to_shape(dR, ctx.orig_R_shape)
         # forward arity: (X, R, W, eps, offset, casting_mode, in_place)
         return dX, dR, dW, None, None, None, None
 

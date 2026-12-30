@@ -5,10 +5,12 @@ import torch
 import triton
 import triton.language as tl
 
+from liger_kernel.ops.utils import broadcast_binary_operands
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import ensure_contiguous
 from liger_kernel.ops.utils import get_npu_core_count
+from liger_kernel.ops.utils import reduce_grad_to_shape
 from liger_kernel.ops.utils import set_large_grf_mode
 from liger_kernel.ops.utils import torch_to_triton_dtype
 from liger_kernel.utils import is_npu_available
@@ -235,6 +237,7 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
     else:
         assert casting_mode in _str_to_casting_mode.values(), f"Invalid casting mode: {casting_mode}"
 
+    X, R = broadcast_binary_operands(X, R)
     shape = X.shape
     dim = shape[-1]
     X = X.view(-1, dim)
@@ -394,9 +397,13 @@ class LigerFusedAddRMSNormFunction(torch.autograd.Function):
         W: (H,)
         """
         # TODO: add row_mode
+        orig_X_shape = X.shape
+        orig_R_shape = R.shape
         Y, S, RSTD, BLOCK_SIZE, num_warps, num_stages, casting_mode = fused_add_rms_norm_forward(
             X, R, W, eps, offset, casting_mode
         )
+        ctx.orig_X_shape = orig_X_shape
+        ctx.orig_R_shape = orig_R_shape
         ctx.offset = offset
         ctx.casting_mode = casting_mode
         ctx.in_place = in_place
@@ -429,4 +436,6 @@ class LigerFusedAddRMSNormFunction(torch.autograd.Function):
             needs_dw=needs_dw,
         )
 
+        dX = reduce_grad_to_shape(dX, ctx.orig_X_shape)
+        dR = reduce_grad_to_shape(dR, ctx.orig_R_shape)
         return dX, dR, dW, None, None, None, None, None

@@ -286,3 +286,58 @@ def test_torch_compile_dynamic_batch_matches_eager(dtype):
             actual = compiled(x, residual)
         for got, want in zip(actual, expected):
             torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "x_shape, r_shape",
+    [
+        ((4, 8, 256), (1, 8, 256)),
+        ((1, 8, 256), (4, 8, 256)),
+        ((4, 8, 256), (8, 256)),
+    ],
+)
+@pytest.mark.parametrize("in_place", [False, True])
+def test_broadcast_operands_forward_and_backward(x_shape, r_shape, in_place):
+    """Broadcastable (X, R) shapes must match PyTorch reference without OOB reads or writes."""
+    torch.manual_seed(0)
+    # Seed the caching allocator so OOB reads hit distinct sentinel values.
+    poison = [torch.full((4, 8, 256), 100.0, device=device, dtype=torch.float32) for _ in range(8)]
+    del poison
+
+    X_base = torch.randn(*x_shape, device=device, dtype=torch.float32)
+    R_base = torch.randn(*r_shape, device=device, dtype=torch.float32)
+
+    X_ref = X_base.clone().requires_grad_(True)
+    R_ref = R_base.clone().requires_grad_(True)
+    X_test = X_base.clone().requires_grad_(True)
+    R_test = R_base.clone().requires_grad_(True)
+
+    ref_rms = LlamaAddRMSNorm(hidden_size=256).to(device).float()
+    liger_rms = LigerFusedAddRMSNorm(hidden_size=256, in_place=in_place).to(device).float()
+
+    ref_y, ref_s = ref_rms(X_ref, R_ref)
+    liger_y, liger_s = liger_rms(X_test, R_test)
+
+    assert liger_y.shape == ref_y.shape
+    assert liger_s.shape == ref_s.shape
+    assert_verbose_allclose(ref_y, liger_y, atol=1e-4, rtol=1e-5)
+    assert_verbose_allclose(ref_s, liger_s, atol=1e-4, rtol=1e-5)
+
+    dy = torch.randn_like(ref_y)
+    ds = torch.randn_like(ref_s)
+    torch.autograd.backward((ref_y, ref_s), (dy, ds))
+    torch.autograd.backward((liger_y, liger_s), (dy.clone(), ds.clone()))
+
+    assert X_test.grad.shape == X_ref.grad.shape
+    assert R_test.grad.shape == R_ref.grad.shape
+    assert_verbose_allclose(X_ref.grad, X_test.grad, atol=1e-4, rtol=1e-5)
+    assert_verbose_allclose(R_ref.grad, R_test.grad, atol=1e-4, rtol=1e-5)
+    assert_verbose_allclose(ref_rms.weight.grad, liger_rms.weight.grad, atol=1e-4, rtol=1e-5)
+
+
+def test_incompatible_shapes_raise_value_error():
+    m = LigerFusedAddRMSNorm(hidden_size=256).to(device).float()
+    X = torch.randn(4, 8, 256, device=device, dtype=torch.float32)
+    R = torch.randn(3, 8, 256, device=device, dtype=torch.float32)
+    with pytest.raises(ValueError, match="Incompatible shapes"):
+        m(X, R)
