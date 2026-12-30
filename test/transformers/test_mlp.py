@@ -356,3 +356,84 @@ def test_correctness_falconh1mlp_inference_mode(bsz, seq_len, hidden_size, inter
         y2 = liger_mlp(_input)
 
     _assert_close(y1, y2, falcon_h1_threshold(dtype))
+
+
+@pytest.mark.parametrize(
+    "dtype_order",
+    [
+        pytest.param(
+            (torch.bfloat16, torch.float32),
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        (torch.float16, torch.float32),
+        pytest.param(
+            (torch.float32, torch.bfloat16),
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+        pytest.param(
+            (torch.bfloat16, torch.float16),
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+)
+def test_mlp_autotune_distinct_dtype_cache_keys(dtype_order, monkeypatch):
+    """Running different dtypes on identical shapes in the same process must
+    use distinct Triton autotune cache entries (regression for BF16/FP16 -> FP32
+    shared-memory OutOfResources crash)."""
+    from liger_kernel.ops.mlp import _swiglu_kernel_backward_dI
+    from liger_kernel.ops.mlp import _swiglu_kernel_forward
+    from liger_kernel.ops.mlp import _swiglu_kernel_forward_inference
+
+    bsz, seq_len, hidden_size, intermediate_size = 2, 256, 256, 512
+    config = LlamaConfig(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        hidden_act="silu",
+        num_attention_heads=1,
+    )
+
+    for kernel in (_swiglu_kernel_forward, _swiglu_kernel_forward_inference, _swiglu_kernel_backward_dI):
+        monkeypatch.setattr(kernel, "cache", {})
+
+    for dtype in dtype_order:
+        x = torch.randn(bsz, seq_len, hidden_size, device=device, dtype=dtype)
+        G = torch.randn(intermediate_size, hidden_size, device=device, dtype=dtype)
+        U = torch.randn(intermediate_size, hidden_size, device=device, dtype=dtype)
+        D = torch.randn(hidden_size, intermediate_size, device=device, dtype=dtype)
+
+        ref_mlp = LlamaMLP(config=config).to(device=device, dtype=dtype)
+        ref_mlp.gate_proj.weight.data = G.clone()
+        ref_mlp.up_proj.weight.data = U.clone()
+        ref_mlp.down_proj.weight.data = D.clone()
+
+        liger_mlp = LigerMLP(config=config).to(device=device, dtype=dtype)
+        liger_mlp.gate_proj.weight.data = G.clone()
+        liger_mlp.up_proj.weight.data = U.clone()
+        liger_mlp.down_proj.weight.data = D.clone()
+
+        # Inference forward (disable param grad so store_preact=False exercises _swiglu_kernel_forward_inference)
+        liger_mlp.requires_grad_(False)
+        with torch.no_grad():
+            y_ref_inf = ref_mlp(x)
+            y_liger_inf = liger_mlp(x)
+        _assert_close(y_ref_inf, y_liger_inf)
+        liger_mlp.requires_grad_(True)
+
+        # Training forward + backward
+        x_ref = x.clone().requires_grad_(True)
+        x_liger = x.clone().requires_grad_(True)
+        y_ref = ref_mlp(x_ref)
+        y_liger = liger_mlp(x_liger)
+        _assert_close(y_ref, y_liger)
+
+        dy = torch.randn_like(y_ref)
+        y_ref.backward(dy)
+        y_liger.backward(dy)
+        _assert_close(x_ref.grad, x_liger.grad)
+        _assert_close(ref_mlp.gate_proj.weight.grad, liger_mlp.gate_proj.weight.grad)
+        _assert_close(ref_mlp.up_proj.weight.grad, liger_mlp.up_proj.weight.grad)
+        _assert_close(ref_mlp.down_proj.weight.grad, liger_mlp.down_proj.weight.grad)
+
+    assert len(_swiglu_kernel_forward.cache) == 2
+    assert len(_swiglu_kernel_forward_inference.cache) == 2
+    assert len(_swiglu_kernel_backward_dI.cache) == 2

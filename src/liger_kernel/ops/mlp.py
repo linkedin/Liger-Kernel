@@ -74,7 +74,7 @@ def _host_descriptor_pre_hook_fwd(nargs):
         for w in [4, 8]
         for s in [2, 3]
     ],
-    key=["dim", "hidden_dim", "bucket_M"],
+    key=["dim", "hidden_dim", "bucket_M", "dtype_id"],
 )
 # grid = [ceil(S/Block_M) * ceil(hidden_dim/Block_N), B]
 @triton.jit
@@ -97,6 +97,7 @@ def _swiglu_kernel_forward(
     BLOCK_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     gate_multiplier: tl.constexpr,
+    dtype_id: tl.constexpr,
 ):
     pid = tl.program_id(0)
     b = tl.program_id(1)
@@ -168,7 +169,7 @@ def _host_descriptor_pre_hook_fwd_inference(nargs):
         for w in [4, 8]
         for s in [2, 3]
     ],
-    key=["dim", "hidden_dim", "bucket_M"],
+    key=["dim", "hidden_dim", "bucket_M", "dtype_id"],
 )
 # grid = [ceil(S/Block_M) * ceil(hidden_dim/Block_N), B]
 @triton.jit
@@ -189,6 +190,7 @@ def _swiglu_kernel_forward_inference(
     BLOCK_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     gate_multiplier: tl.constexpr,
+    dtype_id: tl.constexpr,
 ):
     pid = tl.program_id(0)
     b = tl.program_id(1)
@@ -334,7 +336,7 @@ def _host_descriptor_pre_hook_bwd_dI(nargs):
         for w in [4, 8]
         for s in [2, 3]
     ],
-    key=["dim", "hidden_dim", "bucket_M"],
+    key=["dim", "hidden_dim", "bucket_M", "dtype_id"],
 )
 # grid = [ceil(S/Block_M) * ceil(dim/Block_N), B]
 @triton.jit
@@ -355,6 +357,7 @@ def _swiglu_kernel_backward_dI(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
+    dtype_id: tl.constexpr,
 ):
     pid = tl.program_id(0)
     b = tl.program_id(1)
@@ -417,6 +420,11 @@ def get_bucket_m(M, threshold=4096, bucket_size=128):
 
 
 DTYPE_SUPPORT_LIST = (torch.float16, torch.bfloat16, torch.float32)
+_DTYPE_IDS = {
+    torch.float16: 0,
+    torch.bfloat16: 1,
+    torch.float32: 2,
+}
 
 
 def _ensure_tma_compatible(t: torch.Tensor) -> torch.Tensor:
@@ -480,6 +488,7 @@ def gemm_swiglu(
     B, S, dim = input.shape
     hidden_dim = gate_weight.shape[0]
     bucket_M = get_bucket_m(B * S)
+    dtype_id = _DTYPE_IDS[input.dtype]
 
     if store_preact:
         # Optimization: merge 3 torch.empty calls into 1 to reduce allocator overhead.
@@ -521,6 +530,7 @@ def gemm_swiglu(
             hidden_dim,
             bucket_M,
             gate_multiplier=gate_multiplier,
+            dtype_id=dtype_id,
         )
         return AGU, _swiglu_kernel_forward.best_config
     else:
@@ -534,6 +544,7 @@ def gemm_swiglu(
             hidden_dim,
             bucket_M,
             gate_multiplier=gate_multiplier,
+            dtype_id=dtype_id,
         )
         return A, None
 
@@ -629,6 +640,7 @@ def swiglu_backward_dI(
         dim,
         hidden_dim,
         bucket_M,
+        dtype_id=_DTYPE_IDS[gate_weight.dtype],
     )
 
     return dI
