@@ -683,6 +683,10 @@ def _rms_norm_cutedsl_backward(
         )
     dy_flat = dy.view(-1, N).contiguous()
     M = dy_flat.shape[0]
+    if M == 0:
+        dx = dy if in_place else torch.empty_like(dy)
+        dw = torch.zeros(N, dtype=torch.float32, device=x_flat.device) if w_kernel is not None else None
+        return dx, dw
 
     # The mixed-dtype gemma route pre-casts x to fp32 in the forward, so
     # x_flat.dtype can be fp32 while dy comes in at the original input dtype

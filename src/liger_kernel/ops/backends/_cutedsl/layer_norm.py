@@ -661,6 +661,10 @@ def _layer_norm_cutedsl_backward(
         )
     dy_flat = dy.view(-1, N).contiguous()
     M = dy_flat.shape[0]
+    if M == 0:
+        dw = torch.zeros(N, dtype=torch.float32, device=x_flat.device)
+        db = torch.zeros(N, dtype=torch.float32, device=x_flat.device) if bias_f32 is not None else None
+        return torch.empty_like(dy), dw, db
 
     dx = torch.empty_like(dy_flat)
     sm_count = _bwd_sm_count(N, x_flat.device)

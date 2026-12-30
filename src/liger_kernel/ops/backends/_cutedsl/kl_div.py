@@ -426,8 +426,9 @@ def _kl_div_cutedsl_forward(
     t_flat = y_true.contiguous()
     loss_per_row = torch.empty(BT, dtype=torch.float32, device=y_pred.device)
 
-    compiled = _get_fwd_kernel(y_flat.dtype, t_flat.dtype, V, log_target, eps)
-    compiled(y_flat, t_flat, loss_per_row, Float32(float(eps)))
+    if BT > 0:
+        compiled = _get_fwd_kernel(y_flat.dtype, t_flat.dtype, V, log_target, eps)
+        compiled(y_flat, t_flat, loss_per_row, Float32(float(eps)))
 
     # Cross-row reduction (matches Triton's host-side logic).
     if reduction == "batchmean":
@@ -459,6 +460,8 @@ def _kl_div_cutedsl_backward(
     BT, V = y_true.shape
     t_flat = y_true.contiguous()
     new_grads = torch.empty_like(t_flat)
+    if BT == 0:
+        return new_grads
 
     # Reduction divisor (matches torch/Triton semantics): batchmean -> /BT, mean -> /(BT*V),
     # sum -> 1 ("none" never reaches here — the public wrapper delegates it to Triton).

@@ -454,6 +454,8 @@ def _softmax_cutedsl_forward(x: Tensor) -> Tuple[Tensor, Tensor]:
         )
     x_flat = x.view(-1, N).contiguous()
     out = torch.empty_like(x_flat)
+    if x_flat.shape[0] == 0:
+        return out.view(shape), out
 
     compiled = _get_fwd_kernel(x_flat.dtype, out.dtype, N)
     # CuTe DSL compiled kernels read torch.cuda.current_stream() at launch via
@@ -480,6 +482,8 @@ def _softmax_cutedsl_backward(dy: Tensor, y: Tensor) -> Tensor:
     if dy_flat.dtype != y_flat.dtype:
         dy_flat = dy_flat.to(y_flat.dtype)
     dx = torch.empty_like(dy_flat)
+    if dy_flat.shape[0] == 0:
+        return dx.view(shape)
 
     compiled = _get_bwd_kernel(dy_flat.dtype, y_flat.dtype, dx.dtype, N)
     compiled(dy_flat, y_flat, dx)
