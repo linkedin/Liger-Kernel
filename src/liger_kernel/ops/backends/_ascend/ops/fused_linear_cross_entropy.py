@@ -1,6 +1,9 @@
 import torch
 import triton
 
+from liger_kernel.ops.backends._ascend.ops._flce_vmajor import can_use_vmajor_fast_path
+from liger_kernel.ops.backends._ascend.ops._flce_vmajor import vmajor_fused_linear_cross_entropy_backward
+from liger_kernel.ops.backends._ascend.ops._flce_vmajor import vmajor_fused_linear_cross_entropy_forward
 from liger_kernel.ops.backends._ascend.ops.cross_entropy import _make_ce_stats_buffer
 from liger_kernel.ops.backends._ascend.ops.cross_entropy import _plain_ce_need_mask
 from liger_kernel.ops.backends._ascend.ops.cross_entropy import get_optimal_block_size
@@ -442,7 +445,8 @@ def fused_linear_cross_entropy_backward(ctx, grad_output):
             if chunk_id == 0:
                 torch.mm(dlogits_t, input_chunk, out=grad_weight)
             else:
-                grad_weight.addmm_(dlogits_t, input_chunk)
+                # On Ascend, mm + add_ avoids addmm_'s large hidden workspace and latency overhead.
+                grad_weight.add_(torch.mm(dlogits_t, input_chunk))
         else:
             grad_weight_ = torch.mm(dlogits_t, input_chunk)
             if grad_weight_.dtype != grad_weight.dtype:
@@ -539,6 +543,42 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
         ce_impl / ce_mode: accepted for NVIDIA FLCE signature parity; unused on Ascend.
         """
         _ = (ce_impl, ce_mode)
+        if can_use_vmajor_fast_path(
+            _input=_input,
+            weight=weight,
+            bias=bias,
+            ce_weight=ce_weight,
+            reduction=reduction,
+            softcap=softcap,
+            accum_dtype=accum_dtype,
+            use_token_scaling=use_token_scaling,
+            return_token_accuracy=return_token_accuracy,
+            return_predicted_tokens=return_predicted_tokens,
+        ):
+            x_req = bool(_input.requires_grad)
+            w_req = bool(weight.requires_grad)
+            loss, z_loss, dX, dW = vmajor_fused_linear_cross_entropy_forward(
+                _input=_input,
+                weight=weight,
+                target=target,
+                ignore_index=ignore_index,
+                lse_square_scale=lse_square_scale,
+                label_smoothing=label_smoothing,
+                reduction=reduction,
+                return_z_loss=return_z_loss,
+                x_req_grad=x_req,
+                w_req_grad=w_req,
+            )
+            empty = torch.empty(0, device=_input.device, dtype=_input.dtype)
+            ctx.save_for_backward(dX if dX is not None else empty, dW if dW is not None else empty)
+            ctx.used_vmajor = True
+            ctx.x_req_grad = x_req
+            ctx.w_req_grad = w_req
+            ctx.return_z_loss = return_z_loss
+            ctx.return_token_accuracy = return_token_accuracy
+            ctx.return_predicted_tokens = return_predicted_tokens
+            return loss, z_loss, None, None
+
         (
             loss,
             z_loss,
@@ -573,6 +613,7 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
         else:
             to_save.append(torch.empty(0, device=_input.device, dtype=_input.dtype))
         ctx.save_for_backward(*to_save)
+        ctx.used_vmajor = False
         ctx.bias = bias.detach() if bias is not None else None
         ctx.ce_weight = ce_weight.detach() if ce_weight is not None else None
         ctx.scaling_factors_full = scaling_factors_full
@@ -600,4 +641,6 @@ class LigerFusedLinearCrossEntropyFunction(torch.autograd.Function):
             del grad_output3
         if ctx.return_predicted_tokens:
             del grad_output4
+        if getattr(ctx, "used_vmajor", False):
+            return vmajor_fused_linear_cross_entropy_backward(ctx, grad_output)
         return fused_linear_cross_entropy_backward(ctx, grad_output)
