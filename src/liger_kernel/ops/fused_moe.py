@@ -311,7 +311,9 @@ class LigerFusedMoEFunction(torch.autograd.Function):
         # dA' = dO @ W2^T, SwiGLU backward, write d_pre_act and dS
         d_pre_act = torch.empty(TK, 2 * intermediate_dim, dtype=dO.dtype, device=dO.device)
         weighted_act = torch.empty(TK, intermediate_dim, dtype=dO.dtype, device=dO.device)
-        dS = torch.zeros(TK, dtype=dO.dtype, device=dO.device)  # zeros: atomic_add in kernel accumulates across N-tiles
+        # Accumulate across N-tiles in fp32 to avoid fp16 atomic overflow and bf16 cancellation,
+        # then cast to top_k_weights dtype on return.
+        dS = torch.zeros(TK, dtype=torch.float32, device=dO.device)
 
         if num_m_tiles > 0:
             _moe_bwd_down_proj_kernel[lambda meta: (num_m_tiles, triton.cdiv(intermediate_dim, meta["BLOCK_N"]))](
@@ -431,4 +433,4 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             stride_dW1_H=dgate_up_proj.stride(2),
         )
 
-        return dx, dgate_up_proj, ddown_proj, None, dS.view(T, K)
+        return dx, dgate_up_proj, ddown_proj, None, dS.to(topk_weights_flat.dtype).view(T, K)
