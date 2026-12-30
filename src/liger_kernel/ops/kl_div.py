@@ -220,11 +220,7 @@ def kldiv_backward_triton(target, grad_output, new_grads, log_target):
         log_target=log_target,
     )
 
-    # If cross entropy is the last layer, grad_output is 1.0. Skip the mul then.
-    if torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
-        return new_grads
-
-    return new_grads * grad_output
+    return new_grads.mul_(grad_output)
 
 
 class LigerKLDivLossFunction(torch.autograd.Function):
@@ -283,7 +279,8 @@ class LigerKLDivLossFunction(torch.autograd.Function):
         """
         (y_true,) = ctx.saved_tensors
 
-        if grad_output.numel() == 1 and ctx.reduction != "none" and infer_device() == "cuda":
+        # Keep a differentiable upstream scale in the autograd graph.
+        if ctx.reduction != "none" and not grad_output.requires_grad and infer_device() == "cuda":
             # Scalar upstream grad: fuse the grad_output multiply, the reduction scale and
             # the cast to the input dtype into the kernel (one pass over BT x V instead of
             # four, and no host sync from comparing grad_output to 1.0).
@@ -305,7 +302,7 @@ class LigerKLDivLossFunction(torch.autograd.Function):
             _kldiv_kernel_backward_scaled[(BT,)](
                 y_true,
                 y_true.stride(0),
-                grad_output.reshape(1).to(torch.float32),
+                grad_output.resolve_neg().reshape(1).to(torch.float32),
                 dx,
                 dx.stride(0),
                 V,
