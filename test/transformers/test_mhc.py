@@ -18,6 +18,9 @@ device = infer_device()
 MHC_SHAPES = [
     (2, 4, 2, 32),
     (1, 8, 4, 64),
+    # stream counts that are not powers of two
+    (2, 4, 3, 32),
+    (1, 8, 6, 64),
 ]
 
 MHC_DTYPE_TOLS = [
@@ -520,6 +523,52 @@ def test_mhc_mini_lm_output_match(vocab_size, hc, c, tmax):
         rtol=5e-2,
         extra_info="[head.weight.grad]",
     )
+
+
+@pytest.mark.parametrize("eps", [1e-6, 0.0])
+@pytest.mark.parametrize("HC", [1, 2, 3, 4, 5, 6, 7, 8])
+def test_mhc_sinkhorn_fwd_bwd_matches_reference(HC, eps):
+    # Both Sinkhorn backward kernels (stored history and recompute), for any stream count
+    from liger_kernel.ops.mhc import mhc_sinkhorn_bwd
+    from liger_kernel.ops.mhc import mhc_split_sinkhorn_fwd
+
+    set_seed(42)
+    N, tmax = 37, 8
+    M = HC * HC + 2 * HC
+
+    mix = torch.randn(N, M, device=device, dtype=torch.float32)
+    b = torch.randn(M, device=device, dtype=torch.float32) * 0.1
+    alpha_pre = torch.tensor(1.0, device=device, dtype=torch.float32)
+    alpha_post = torch.tensor(1.0, device=device, dtype=torch.float32)
+    alpha_res = torch.tensor(0.7, device=device, dtype=torch.float32)
+    grad_hres = torch.randn(N, HC, HC, device=device, dtype=torch.float32)
+
+    h_pre, h_post, h_res, hist = mhc_split_sinkhorn_fwd(
+        mix,
+        b,
+        alpha_pre,
+        alpha_post,
+        alpha_res,
+        tmax=tmax,
+        pre_eps=1e-4,
+        sinkhorn_eps=eps,
+        post_mult=2.0,
+        return_hist=True,
+    )
+    grad_hist = mhc_sinkhorn_bwd(mix, b, alpha_res, grad_hres, tmax=tmax, sinkhorn_eps=eps, hist=hist)
+    grad_recompute = mhc_sinkhorn_bwd(mix, b, alpha_res, grad_hres, tmax=tmax, sinkhorn_eps=eps)
+
+    pre_ref = torch.sigmoid(mix[:, :HC] * alpha_pre + b[:HC]) + 1e-4
+    post_ref = torch.sigmoid(mix[:, HC : 2 * HC] * alpha_post + b[HC : 2 * HC]) * 2.0
+    logits = (mix[:, 2 * HC :].view(N, HC, HC) * alpha_res + b[2 * HC :].view(HC, HC)).requires_grad_(True)
+    h_res_ref = mhc_sinkhorn_ref(logits, tmax=tmax, eps=eps)
+    (grad_ref,) = torch.autograd.grad(h_res_ref, logits, grad_hres)
+
+    assert_verbose_allclose(h_pre, pre_ref, rtol=5e-4, atol=5e-4)
+    assert_verbose_allclose(h_post, post_ref, rtol=5e-4, atol=5e-4)
+    assert_verbose_allclose(h_res, h_res_ref.detach(), rtol=1e-3, atol=1e-3)
+    assert_verbose_allclose(grad_hist, grad_ref, rtol=2e-3, atol=2e-3)
+    assert_verbose_allclose(grad_recompute, grad_ref, rtol=2e-3, atol=2e-3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
