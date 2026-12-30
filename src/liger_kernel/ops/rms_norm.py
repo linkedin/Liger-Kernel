@@ -392,7 +392,7 @@ def _block_rms_norm_backward_kernel(
         )
 
         # Get cached rms
-        rstd_row = tl.load(RSTD_ptr + row_idx * RSTD_row_stride, row_mask)
+        rstd_row = tl.load(RSTD_ptr + row_idx * RSTD_row_stride, mask=row_mask, other=0.0)
 
         X_row = X_row.to(tl.float32)
 
