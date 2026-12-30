@@ -195,6 +195,8 @@ def assert_jsd_edge_cases(jsd, device):
     almost all mass on they keep what fp32 softmax rounds away.
     """
     set_seed()
+    # Compute the fp64 golden reference on CPU when the accelerator does not support fp64 (e.g. Ascend NPU).
+    ref_device = "cpu" if torch.device(device).type == "npu" else device
     dominant_student, dominant_teacher = dominant_student_teacher_logits(device=device)
     cases = (
         (*near_teacher_logits(device), assert_near_teacher_grad),
@@ -204,10 +206,10 @@ def assert_jsd_edge_cases(jsd, device):
         for student, teacher, assert_grad in cases:
             weight = torch.eye(student.shape[-1], device=device)
             _input = student.clone().requires_grad_(True)
-            _ref = student.double().requires_grad_(True)
+            _ref = student.detach().to(device=ref_device).double().requires_grad_(True)
             jsd(_input, weight, teacher, beta).backward()
-            reference_jsd(_ref, teacher.double(), beta).backward()
-            assert_grad(_input.grad, _ref.grad, msg=f"beta={beta}")
+            reference_jsd(_ref, teacher.detach().to(device=ref_device).double(), beta).backward()
+            assert_grad(_input.grad.detach().to(device=ref_device), _ref.grad, msg=f"beta={beta}")
 
 
 def assert_cross_entropy_does_not_collapse(cross_entropy, dtype, rtol, device, reduction="none"):
