@@ -7,6 +7,8 @@ import torch.nn as nn
 from test.utils import assert_verbose_allclose
 from test.utils import set_seed
 
+from liger_kernel.ops.fused_neighborhood_attention import _neighborhood_mask_kernel
+from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.transformers.functional import liger_fused_neighborhood_attention
 from liger_kernel.transformers.fused_neighborhood_attention import LigerFusedNeighborhoodAttention
 from liger_kernel.transformers.fused_neighborhood_attention import LigerFusedNeighborhoodAttentionLayer
@@ -14,6 +16,9 @@ from liger_kernel.utils import infer_device
 
 device = infer_device()
 set_seed()
+
+# (L - 1) * L first exceeds 2**31 at L = 46342
+_MASK_OVERFLOW_SEQ_LEN = 46342
 
 
 class TorchNeighborhoodAttention(nn.Module):
@@ -570,3 +575,43 @@ def test_liger_fused_neighborhood_attention_functional_parameters(kernel_size, d
 
     assert not torch.isnan(output).any(), "Output contains NaN values"
     assert not torch.isinf(output).any(), "Output contains Inf values"
+
+
+def test_neighborhood_mask_large_row_offset():
+    """The mask kernel must address rows whose flat offset exceeds 2**31."""
+    seq_len, kernel_size = _MASK_OVERFLOW_SEQ_LEN, 7
+    # Offsets count elements, so a byte per entry still exercises the same overflow boundary.
+    try:
+        mask = torch.empty(seq_len, seq_len, device=device, dtype=torch.uint8)
+    except torch.OutOfMemoryError:
+        pytest.skip("requires 2.15 GB of device memory for the large mask")
+    BLOCK_SIZE, num_warps = calculate_settings(seq_len)
+
+    _neighborhood_mask_kernel[(seq_len,)](mask, seq_len, kernel_size, 1, BLOCK_SIZE, 2, num_warps)
+
+    half = kernel_size // 2
+    first, last = mask[0], mask[-1]
+    assert first[: half + 1].sum().item() == half + 1 and first[half + 1 :].sum().item() == 0
+    assert last[-(half + 1) :].sum().item() == half + 1 and last[: -(half + 1)].sum().item() == 0
+
+
+def test_public_neighborhood_attention_large_row_offset():
+    # Zero scores give a uniform distribution over the valid window. Probe both ends
+    # and backpropagate only from the last row so the expected dV is known exactly.
+    length = _MASK_OVERFLOW_SEQ_LEN
+    try:
+        q = torch.zeros(1, 1, length, 16, device=device, requires_grad=True)
+        k = torch.zeros_like(q, requires_grad=True)
+        v = torch.zeros_like(q)
+        v[:, :, 0] = 4.0
+        v[:, :, -1] = 8.0
+        v.requires_grad_()
+        out = liger_fused_neighborhood_attention(q, k, v, kernel_size=7, dilation=1)
+        torch.testing.assert_close(out[0, 0, 0], torch.ones_like(out[0, 0, 0]))
+        torch.testing.assert_close(out[0, 0, -1], torch.full_like(out[0, 0, -1], 2.0))
+        out[:, :, -1].sum().backward()
+        expected = torch.zeros_like(v)
+        expected[:, :, -4:] = 0.25
+        torch.testing.assert_close(v.grad, expected)
+    except torch.OutOfMemoryError:
+        pytest.skip("insufficient memory for dense attention at length 46342")
