@@ -7,6 +7,7 @@ from test.utils import set_seed
 from test.utils import supports_bfloat16
 
 from liger_kernel.ops import LigerDyTFunction
+from liger_kernel.ops.dyt import liger_dyt_bwd
 from liger_kernel.transformers.dyt import LigerDyT
 from liger_kernel.transformers.functional import liger_dyt
 
@@ -188,3 +189,19 @@ def test_liger_dyt_functional(B, T, hidden_size, beta, dtype, atol, rtol):
     assert_verbose_allclose(gamma1.grad, gamma2.grad, rtol=rtol, atol=atol)
     if beta:
         assert_verbose_allclose(beta1.grad, beta2.grad, rtol=rtol, atol=atol)
+
+
+def test_liger_dyt_bwd_noncontiguous_x():
+    # A 2D slice keeps stride (2N, 1). view(-1, N) does not densify it, and the
+    # backward kernel indexes rows with stride N.
+    buf = torch.randn(8, 128, device=device, dtype=torch.float32)
+    x = buf[:, :64]
+    assert not x.is_contiguous()
+
+    dy = torch.randn(8, 64, device=device, dtype=torch.float32)
+    alpha = torch.randn(1, device=device, dtype=torch.float32)
+    gamma = torch.randn(64, device=device, dtype=torch.float32)
+    beta = torch.randn(64, device=device, dtype=torch.float32)
+
+    with pytest.raises(AssertionError):
+        liger_dyt_bwd(dy, x, alpha, gamma, beta)
