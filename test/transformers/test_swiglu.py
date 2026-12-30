@@ -480,6 +480,58 @@ def test_silumul_default_multipliers_backward_compat():
     torch.testing.assert_close(b1.grad, b2.grad)
 
 
+@pytest.mark.parametrize("tiled", [False, True])
+def test_silumul_kernels_mutation_analysis(tiled):
+    """torch.compile must see that the kernels write only their outputs (#1330).
+
+    If Inductor's mutation analysis of a user Triton kernel fails, it treats every tensor
+    arg as mutated and adds clones and copy-backs around each launch. That made compiled
+    Liger SwiGLU ~2x slower than torch.compile on B300.
+    """
+    from torch._higher_order_ops.triton_kernel_wrap import identify_mutated_tensors
+
+    x = torch.empty(2, 64, device=device, dtype=torch.bfloat16)
+    common = dict(stride=64, gate_multiplier=1.0, n_cols=64, BLOCK_SIZE=64)
+    if tiled:
+        fwd, bwd = swiglu_ops._swiglu_forward_kernel_tiled, swiglu_ops._swiglu_backward_kernel_tiled
+    else:
+        fwd, bwd = swiglu_ops._swiglu_forward_kernel, swiglu_ops._swiglu_backward_kernel
+
+    fwd_mutated = identify_mutated_tensors(fwd, dict(a_ptr=x, b_ptr=x.clone(), c_ptr=x.clone(), **common), {})
+    bwd_args = dict(dc_ptr=x, a_ptr=x.clone(), b_ptr=x.clone(), da_ptr=x.clone(), db_ptr=x.clone(), **common)
+    bwd_mutated = identify_mutated_tensors(bwd, bwd_args, {})
+
+    assert sorted(fwd_mutated) == ["c_ptr"]
+    assert sorted(bwd_mutated) == ["da_ptr", "db_ptr"]
+
+
+@pytest.mark.parametrize("size", [(4, 256), (4, 12288)])
+def test_silumul_torch_compile_leaf_inputs(size):
+    """The #1330 repro: compiled SwiGLU on leaf tensors must compile and match eager.
+
+    Under torch.compile the backward writes fresh gradient buffers; overwriting the saved leaf inputs
+    in place is an error there.
+    """
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    a = torch.randn(*size, device=device, dtype=torch.float32, requires_grad=True)
+    b = torch.randn(*size, device=device, dtype=torch.float32, requires_grad=True)
+    grad = torch.randn(*size, device=device, dtype=torch.float32)
+
+    compiled = torch.compile(lambda x, y: LigerSiLUMulFunction.apply(x, y))
+    out = compiled(a, b)
+    out.backward(grad)
+
+    a_ref = a.detach().clone().requires_grad_(True)
+    b_ref = b.detach().clone().requires_grad_(True)
+    ref = torch.nn.functional.silu(a_ref) * b_ref
+    ref.backward(grad)
+
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(a.grad, a_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b.grad, b_ref.grad, atol=1e-5, rtol=1e-5)
+
+
 class _FalconH1MLPRef(torch.nn.Module):
     """Pure-PyTorch reference matching Falcon H1's MLP forward from issue #936."""
 
