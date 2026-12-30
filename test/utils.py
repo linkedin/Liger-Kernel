@@ -1107,6 +1107,46 @@ def revert_liger_kernel_to_qwen3_5_moe(model_config: MiniModelConfig, model_type
     print("Liger kernel patches have been reverted.")
 
 
+def revert_liger_kernel_to_qwen4(model_config: MiniModelConfig, model_type: str = "causal_lm"):
+    """
+    Revert all Liger kernel patches applied to Qwen4.
+    """
+
+    assert model_type in [
+        "causal_lm",
+        "conditional_generation",
+    ], f'model_type must be "causal_lm" or "conditional_generation", Got: {model_type}'
+
+    from transformers.models.qwen4 import modeling_qwen4
+
+    importlib.reload(modeling_qwen4)
+    if model_type == "causal_lm":
+        model_config.model_class = modeling_qwen4.Qwen4ForCausalLM
+    else:
+        model_config.model_class = modeling_qwen4.Qwen4ForConditionalGeneration
+    print("Liger kernel patches have been reverted.")
+
+
+def revert_liger_kernel_to_qwen4_moe(model_config: MiniModelConfig, model_type: str = "causal_lm"):
+    """
+    Revert all Liger kernel patches applied to Qwen4 MoE.
+    """
+
+    assert model_type in [
+        "causal_lm",
+        "conditional_generation",
+    ], f'model_type must be "causal_lm" or "conditional_generation", Got: {model_type}'
+
+    from transformers.models.qwen4_moe import modeling_qwen4_moe
+
+    importlib.reload(modeling_qwen4_moe)
+    if model_type == "causal_lm":
+        model_config.model_class = modeling_qwen4_moe.Qwen4MoeForCausalLM
+    else:
+        model_config.model_class = modeling_qwen4_moe.Qwen4MoeForConditionalGeneration
+    print("Liger kernel patches have been reverted.")
+
+
 def revert_liger_kernel_to_hunyuan_v1(model_config: MiniModelConfig):
     """
     Revert all Liger kernel patches applied to Hunyuanv1.

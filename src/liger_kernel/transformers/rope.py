@@ -29,6 +29,22 @@ def liger_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rot
     return dispatch("rope", q, k, cos, sin, position_ids, unsqueeze_dim, rotary_dim=rotary_dim)
 
 
+def liger_rotary_pos_emb_qwen4(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
+    """
+    liger_rotary_pos_emb for Qwen4 / Qwen4-MoE's apply_rotary_pos_emb, which the QSA indexer also calls
+    with queries alone. The Liger kernel rotates a query / key pair, so a lone tensor is rotated in PyTorch.
+    Reference: https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4/modeling_qwen4.py
+    """
+    if k is not None:
+        return liger_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    cos, sin = cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim)
+    rotary_dim = cos.shape[-1]
+    q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
+    half = rotary_dim // 2
+    rotated = torch.cat((-q_rot[..., half:], q_rot[..., :half]), dim=-1)
+    return torch.cat((q_rot * cos + rotated * sin, q_pass), dim=-1)
+
+
 def liger_rotary_pos_emb_gpt_oss(q, k, cos, sin):
     """
     liger_rotary_pos_emb for GPT-OSS's apply_rotary_pos_emb.
