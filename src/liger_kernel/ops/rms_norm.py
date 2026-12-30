@@ -479,7 +479,17 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
     if X.device.type == "xpu":
         set_large_grf_mode(kernel_args)
     with device_context(X.device):
-        if BLOCK_SIZE > 256 or n_rows < 4096 * 8 or row_mode:
+        # Group short rows earlier for NVIDIA prefill. Keep the original
+        # reduction order for other casting modes and input dtypes.
+        group_short_rows = (
+            X.is_cuda
+            and torch.version.hip is None
+            and casting_mode == _CASTING_MODE_LLAMA.value
+            and X.dtype == torch.bfloat16
+            and 64 <= n_cols <= 256
+        )
+        min_rows = 4096 if group_short_rows else 32768
+        if BLOCK_SIZE > 256 or n_rows < min_rows or row_mode:
             _rms_norm_forward_kernel[(n_rows,)](
                 Y,
                 Y.stride(0),
