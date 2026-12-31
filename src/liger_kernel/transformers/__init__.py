@@ -15,6 +15,7 @@ from liger_kernel.transformers.fused_linear_score_centering import LigerFusedLin
 from liger_kernel.transformers.geglu import LigerGEGLUMLP  # noqa: F401
 from liger_kernel.transformers.jsd import LigerJSD  # noqa: F401
 from liger_kernel.transformers.kl_div import LigerKLDIVLoss  # noqa: F401
+from liger_kernel.transformers.latent_moe import LigerNormalizedLatentMoE  # noqa: F401
 from liger_kernel.transformers.layer_norm import LigerLayerNorm  # noqa: F401
 from liger_kernel.transformers.llama4_rope import liger_llama4_text_rotary_pos_emb  # noqa: F401
 from liger_kernel.transformers.llama4_rope import liger_llama4_vision_rotary_pos_emb  # noqa: F401
@@ -200,6 +201,7 @@ __all__ = [
     "LigerLayerNorm",
     "LigerFusedAddRMSNorm",
     "LigerModulatedRMSNorm",
+    "LigerNormalizedLatentMoE",
     "LigerPolyNorm",
     "LigerReLUSquared",
     "LigerRMSNorm",
