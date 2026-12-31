@@ -77,6 +77,31 @@ def test_liger_group_norm_spatial_dims(shape, num_channels, num_groups, dtype, a
 
 
 @pytest.mark.parametrize(
+    "shape, num_channels, num_groups",
+    [
+        ((2, 8), 8, 2),
+        ((4, 16), 16, 4),
+    ],
+)
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-4, 1e-4),
+    ],
+)
+def test_liger_group_norm_2d_input(shape, num_channels, num_groups, dtype, atol, rtol):
+    _test_liger_group_norm(shape, num_channels, num_groups, dtype, atol, rtol)
+
+
+def test_liger_group_norm_repr():
+    group_norm = LigerGroupNorm(8, 2, eps=1e-5)
+    representation = repr(group_norm)
+    assert "num_channels=8" in representation
+    assert "num_groups=2" in representation
+    assert "eps=1e-05" in representation
+
+
+@pytest.mark.parametrize(
     "shape, num_groups, offset, dtype, atol, rtol",
     [
         # fp16: sum(x * x) over a 65536-element group exceeds the fp16 max (65504)
