@@ -16,6 +16,7 @@ from liger_kernel.ops import LigerGELUMulFunction
 from liger_kernel.ops import LigerGroupNormFunction
 from liger_kernel.ops import LigerJSDFunction
 from liger_kernel.ops import LigerKLDivLossFunction
+from liger_kernel.ops import LigerLatentMoEFunction
 from liger_kernel.ops import LigerLayerNormFunction
 from liger_kernel.ops import LigerMHCCoeffsFunction
 from liger_kernel.ops import LigerMHCPostResFunction
@@ -384,6 +385,16 @@ def liger_tvd(
 
 def liger_layer_norm(X, W, B, eps):
     return LigerLayerNormFunction.apply(X, W, B, eps)
+
+
+def liger_normalized_latent_moe(x, gamma, weight, eps: float = 1e-6, offset: float = 0.0):
+    """Apply RMSNorm to x[..., H] and project with weight[N, H].
+
+    The optional scale is gamma[H] + offset (unit scale if gamma is None).
+    For Kimi K3 Eq. (11), x is the aggregated routed latent and weight is
+    the up-projection. The result excludes the shared-expert contribution.
+    """
+    return LigerLatentMoEFunction.apply(x, gamma, weight, eps, offset)
 
 
 def liger_qwen2vl_mrope(q, k, cos, sin, mrope_section, unsqueeze_dim=1):
