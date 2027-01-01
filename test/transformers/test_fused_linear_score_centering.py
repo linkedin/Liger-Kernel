@@ -400,3 +400,78 @@ def test_fsdp2_cpu_mesh():
             nprocs=world_size,
             join=True,
         )
+
+
+def test_score_centering_torch_compile_matches_eager():
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    B, T, H, V, k = 2, 16, 32, 128, 8
+    lin = torch.nn.Linear(H, V, bias=False, dtype=torch.float32, device=device)
+    x, batch = make_batch(lin, B, T, k, temperature=0.7)
+    args = liger_args(batch)
+    liger_loss = LigerFusedLinearScoreCenteringLoss(score_center=True, temperature=0.7, chunk_size=16)
+
+    def fn(inp, weight):
+        return liger_loss(inp, weight, *args)[0]
+
+    compiled = torch.compile(fn)
+    x1, w1 = x.detach().clone().requires_grad_(True), lin.weight.detach().clone().requires_grad_(True)
+    x2, w2 = x.detach().clone().requires_grad_(True), lin.weight.detach().clone().requires_grad_(True)
+    out1 = fn(x1, w1)
+    out2 = compiled(x2, w2)
+    out1.backward()
+    out2.backward()
+    torch.testing.assert_close(out2, out1)
+    torch.testing.assert_close(x2.grad, x1.grad)
+    torch.testing.assert_close(w2.grad, w1.grad)
+
+
+def test_score_centering_no_fp64_in_ttir():
+    import re
+
+    import triton
+
+    from triton.compiler import ASTSource
+    from triton.compiler import compile as triton_compile
+
+    from liger_kernel.ops.fused_linear_score_centering import _score_centering_kernel
+
+    sig = dict(
+        X_ptr="*bf16",
+        X_stride="i64",
+        ids_ptr="*i64",
+        ids_stride="i64",
+        sampler_token_logps_ptr="*fp32",
+        sampler_topk_logps_ptr="*fp32",
+        sampler_topk_logps_stride="i64",
+        advantages_ptr="*fp32",
+        loss_ptr="*fp32",
+        entropy_ptr="*fp32",
+        kl_head_ptr="*fp32",
+        masked_ptr="*fp32",
+        n_cols="i32",
+        n_head="i32",
+        inv_temperature="fp64",
+        grad_scale="fp64",
+        eps="fp64",
+    )
+    src = ASTSource(
+        _score_centering_kernel,
+        signature=sig,
+        constexprs=dict(
+            LOG_LOW=0.0,
+            LOG_HIGH=0.0,
+            HAS_CORRECTION=False,
+            HAS_LOW=False,
+            HAS_HIGH=False,
+            CLAMP=False,
+            PPO=False,
+            SCORE_CENTER=True,
+            HAS_GRADIENTS=True,
+            BLOCK_SIZE=1024,
+            BLOCK_HEAD=16,
+        ),
+    )
+    target = triton.runtime.driver.active.get_current_target()
+    ttir = str(triton_compile(src, target=target, options=dict(num_warps=4)).asm["ttir"])
+    assert not re.search(r"(arith\.(mul|add|sub|div)f|math\.\w+).*f64", ttir)

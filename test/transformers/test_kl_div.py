@@ -159,3 +159,56 @@ def test_torch_compile_matches_eager(log_target, reduction):
     out1.backward()
     out2.backward()
     torch.testing.assert_close(x2.grad, x1.grad)
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
+@pytest.mark.parametrize("reduction", ["batchmean", "mean", "sum"])
+def test_torch_compile_backward_scaled_matches_eager(reduction):
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    liger_kldiv = LigerKLDIVLoss(reduction=reduction, log_target=False)
+    compiled = torch.compile(liger_kldiv)
+    x = torch.randn(64, 4096, device=device, dtype=torch.bfloat16).log_softmax(dim=-1)
+    y = torch.randn(64, 4096, device=device, dtype=torch.bfloat16).softmax(dim=-1)
+    grad_out = torch.tensor(2.5, device=device, dtype=torch.float32)
+
+    x1 = x.detach().clone().requires_grad_(True)
+    x2 = x.detach().clone().requires_grad_(True)
+    out1 = liger_kldiv(x1, y)
+    out2 = compiled(x2, y)
+    out1.backward(grad_out)
+    out2.backward(grad_out)
+    torch.testing.assert_close(out2, out1)
+    if infer_device() == "cuda":
+        assert torch.equal(x2.grad, x1.grad)
+    else:
+        torch.testing.assert_close(x2.grad, x1.grad)
+
+
+def test_kldiv_backward_scaled_no_fp64_in_ttir():
+    import re
+
+    import triton
+
+    from triton.compiler import ASTSource
+    from triton.compiler import compile as triton_compile
+
+    from liger_kernel.ops.kl_div import _kldiv_kernel_backward_scaled
+
+    sig = dict(
+        target_ptr="*bf16",
+        target_stride="i64",
+        grad_output_ptr="*fp32",
+        dx_ptr="*bf16",
+        dx_stride="i64",
+        n_cols="i32",
+        scale="fp64",
+    )
+    src = ASTSource(
+        _kldiv_kernel_backward_scaled,
+        signature=sig,
+        constexprs=dict(BLOCK_SIZE=1024, log_target=False, APPLY_SCALE=True),
+    )
+    target = triton.runtime.driver.active.get_current_target()
+    ttir = str(triton_compile(src, target=target, options=dict(num_warps=4)).asm["ttir"])
+    assert not re.search(r"(arith\.(mul|add|sub|div)f|math\.\w+).*f64", ttir)

@@ -147,6 +147,9 @@ def _kldiv_kernel_backward_scaled(
     target_ptr += pid * target_stride
     dx_ptr += pid * dx_stride
     g = tl.load(grad_output_ptr).to(tl.float32)
+    # Pin the scalar to fp32 (Inductor specializes non-constexpr Python floats to fp64;
+    # see _kldiv_kernel_forward).
+    scale = tl.cast(scale, tl.float32)
 
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
