@@ -6,8 +6,18 @@ import triton.language as tl
 
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import is_hip
 
 MAX_FUSED_SIZE = 65536
+# On AMD ROCm, backward holds both dy and y plus argmax-correction temporaries, causing
+# heavy VGPR spills to private scratch memory at BLOCK_SIZE > 16384 for 16-bit dtypes
+# (and > 32768 for fp32). Capping the backward block size eliminates the spills while
+# keeping the 65536 single-block forward path untouched. On wave64 targets (CDNA/GCN),
+# capping num_warps at 8 for BLOCK_SIZE <= 16384 gives an additional speedup; on wave32
+# targets (RDNA) we preserve num_warps to avoid doubling per-lane register pressure.
+BACKWARD_MAX_FUSED_SIZE_HIP = 16384
+BACKWARD_MAX_FUSED_SIZE_HIP_FP32 = 32768
+BACKWARD_MAX_NUM_WARPS_HIP = 8
 
 
 @triton.jit
@@ -156,6 +166,32 @@ def _softmax_forward(x: torch.Tensor) -> Tuple[torch.Tensor, int, int, bool]:
     return y2d.view(*batch, n_cols), BLOCK_SIZE, num_warps, multi_block_launch
 
 
+def _is_hip_wave64() -> bool:
+    if not is_hip():
+        return False
+    try:
+        return triton.runtime.driver.active.get_current_target().warp_size == 64
+    except Exception:
+        return False
+
+
+def _resolve_backward_launch_config(
+    n_cols: int,
+    block_size: int,
+    num_warps: int,
+    multi_block_launch: bool,
+    dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[int, int, bool]:
+    if is_hip():
+        single_block_limit = BACKWARD_MAX_FUSED_SIZE_HIP_FP32 if dtype == torch.float32 else BACKWARD_MAX_FUSED_SIZE_HIP
+        if n_cols > single_block_limit:
+            block_size = min(block_size, BACKWARD_MAX_FUSED_SIZE_HIP)
+            multi_block_launch = True
+        if _is_hip_wave64() and block_size <= BACKWARD_MAX_FUSED_SIZE_HIP:
+            num_warps = min(num_warps, BACKWARD_MAX_NUM_WARPS_HIP)
+    return block_size, num_warps, multi_block_launch or n_cols > block_size
+
+
 def _softmax_backward(
     dy: torch.Tensor,
     y: torch.Tensor,
@@ -169,7 +205,11 @@ def _softmax_backward(
     n_rows = dy2d.shape[0]
     dx2d = torch.empty_like(dy2d)
 
-    if not multi_block_launch and n_cols <= BLOCK_SIZE:
+    block_size, bwd_num_warps, use_multi_block = _resolve_backward_launch_config(
+        n_cols, BLOCK_SIZE, num_warps, multi_block_launch, dtype=dy2d.dtype
+    )
+
+    if not use_multi_block:
         _softmax_single_block_backward_kernel[(n_rows,)](
             dy2d,
             dy2d.stride(0),
@@ -178,8 +218,8 @@ def _softmax_backward(
             dx2d,
             dx2d.stride(0),
             n_cols,
-            BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=num_warps,
+            BLOCK_SIZE=block_size,
+            num_warps=bwd_num_warps,
         )
     else:
         _softmax_multi_block_backward_kernel[(n_rows,)](
@@ -190,8 +230,8 @@ def _softmax_backward(
             dx2d,
             dx2d.stride(0),
             n_cols,
-            BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=num_warps,
+            BLOCK_SIZE=block_size,
+            num_warps=bwd_num_warps,
         )
 
     return dx2d.view(*batch, n_cols)
