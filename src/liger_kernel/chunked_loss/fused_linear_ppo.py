@@ -11,7 +11,7 @@ _SELECTIVE_LOGPROB_SEQ_CHUNK_SIZE = 2048
 
 
 def _maybe_mark_dynamic_dim1(tensor):
-    if tensor is not None:
+    if tensor is not None and not torch.compiler.is_compiling():
         torch._dynamo.maybe_mark_dynamic(tensor, 1)
 
 
@@ -278,7 +278,8 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
             vespo_lambda_neg=vespo_lambda_neg,
             num_items_in_batch=num_items_in_batch,
         )
-        compiled_compute_loss = torch.compile(compute_loss) if compiled else compute_loss
+        use_inner_compile = compiled and not torch.compiler.is_compiling()
+        compiled_compute_loss = torch.compile(compute_loss) if use_inner_compile else compute_loss
 
         def fused_fwd_bwd(
             input_chunk,
@@ -427,15 +428,15 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
             # tensor and a view of it makes the recompile for a new batch size fail inside Dynamo
             # (InternalTorchDynamoError: IndexError in produce_guards, seen on torch 2.10 and 2.11).
             # Copying the small chunk removes the alias.
-            if compiled:
+            if use_inner_compile:
                 attention_mask_chunk = attention_mask_chunk.clone()
-            _maybe_mark_dynamic_dim1(input_chunk)
-            _maybe_mark_dynamic_dim1(selected_token_ids_chunk)
-            _maybe_mark_dynamic_dim1(attention_mask_chunk)
-            _maybe_mark_dynamic_dim1(ref_per_token_logps_chunk)
-            _maybe_mark_dynamic_dim1(ref_input_chunk)
-            _maybe_mark_dynamic_dim1(old_per_token_logps_chunk)
-            _maybe_mark_dynamic_dim1(vllm_is_ratio_chunk)
+                _maybe_mark_dynamic_dim1(input_chunk)
+                _maybe_mark_dynamic_dim1(selected_token_ids_chunk)
+                _maybe_mark_dynamic_dim1(attention_mask_chunk)
+                _maybe_mark_dynamic_dim1(ref_per_token_logps_chunk)
+                _maybe_mark_dynamic_dim1(ref_input_chunk)
+                _maybe_mark_dynamic_dim1(old_per_token_logps_chunk)
+                _maybe_mark_dynamic_dim1(vllm_is_ratio_chunk)
 
             accumulate_chunk(
                 input_chunk,
@@ -577,22 +578,9 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, *grad_metrics):
         """Backward pass for PPO loss."""
-        grad_input, grad_weight, grad_bias = ctx.saved_tensors
-
-        if grad_output != 1.0:
-            grad_input = grad_input * grad_output
-            if grad_weight is not None:
-                grad_weight = grad_weight * grad_output
-            if grad_bias is not None:
-                grad_bias = grad_bias * grad_output
-
+        grads = _scale_ppo_grads(ctx.saved_tensors, grad_output)
         return (
-            grad_input,
-            grad_weight,
-            None,  # grad_selected_token_ids
-            None,  # grad_attention_mask
-            None,  # grad_advantages
-            grad_bias,
+            *grads,
             None,  # grad_ref_per_token_logps
             None,  # grad_old_per_token_logps
             None,  # grad_ref_input
@@ -615,3 +603,25 @@ class LigerFusedLinearPPOBase(torch.autograd.Function):
             None,  # grad_use_bias_correction_kl
             None,  # grad_num_items_in_batch
         )
+
+
+def _scale_ppo_grads(saved_tensors, grad_output):
+    """Plain helper used by subclass backward methods so AOTAutograd does not trace
+    another autograd.Function.backward(ctx, ...) across PyTorch versions (e.g. 2.14)."""
+    grad_input, grad_weight, grad_bias = saved_tensors
+
+    if grad_output != 1.0:
+        grad_input = grad_input * grad_output
+        if grad_weight is not None:
+            grad_weight = grad_weight * grad_output
+        if grad_bias is not None:
+            grad_bias = grad_bias * grad_output
+
+    return (
+        grad_input,
+        grad_weight,
+        None,  # grad_selected_token_ids
+        None,  # grad_attention_mask
+        None,  # grad_advantages
+        grad_bias,
+    )

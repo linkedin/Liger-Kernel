@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from liger_kernel.chunked_loss.fused_linear_distillation import LigerFusedLinearDistillationBase
+from liger_kernel.chunked_loss.fused_linear_distillation import _scale_distillation_grads
 
 
 class LigerFusedLinearCosineSimilarityFunction(LigerFusedLinearDistillationBase):
@@ -36,9 +37,8 @@ class LigerFusedLinearCosineSimilarityFunction(LigerFusedLinearDistillationBase)
             loss = loss.masked_fill(target == ignore_index, 0.0)
         return loss.sum()
 
-    @classmethod
+    @staticmethod
     def forward(
-        cls,
         ctx,
         student_input: torch.Tensor,
         student_weight: torch.Tensor,
@@ -56,8 +56,8 @@ class LigerFusedLinearCosineSimilarityFunction(LigerFusedLinearDistillationBase)
         chunk_size: int = 1024,
         return_soft_hard_loss: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        return super().forward(
-            cls=cls,
+        return LigerFusedLinearDistillationBase.forward(
+            cls=LigerFusedLinearCosineSimilarityFunction,
             ctx=ctx,
             student_input=student_input,
             student_weight=student_weight,
@@ -78,7 +78,7 @@ class LigerFusedLinearCosineSimilarityFunction(LigerFusedLinearDistillationBase)
 
     @staticmethod
     def backward(ctx, grad_output, *args):
-        grads = LigerFusedLinearDistillationBase.backward(ctx, grad_output, *args)[:6]
+        grads = _scale_distillation_grads(ctx.saved_tensors, grad_output)
 
         return (
             *grads,
