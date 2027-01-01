@@ -270,7 +270,8 @@ class LigerFusedLinearDistillationBase(torch.autograd.Function):
                 hard_loss_acc.add_(chunk_hard_loss)
             return chunk_grad_input
 
-        if compiled:
+        use_inner_compile = compiled and not torch.compiler.is_compiling()
+        if use_inner_compile:
             accumulate_chunk = torch.compile(accumulate_chunk)
 
         num_chunks = max(1, student_input.shape[0] // CHUNK_SIZE)
@@ -295,10 +296,16 @@ class LigerFusedLinearDistillationBase(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, *args):
-        grad_input, grad_weight, grad_bias = ctx.saved_tensors
-        if torch.ne(grad_output, torch.tensor(1.0, device=grad_output.device)):
-            grad_input = grad_input * grad_output
-            grad_weight = grad_weight * grad_output
-            grad_bias = grad_bias * grad_output if grad_bias is not None else None
+        return _scale_distillation_grads(ctx.saved_tensors, grad_output)
 
-        return grad_input, grad_weight, None, None, None, grad_bias
+
+def _scale_distillation_grads(saved_tensors, grad_output):
+    """Plain helper used by subclass backward methods so AOTAutograd does not trace
+    another autograd.Function.backward(ctx, ...) across PyTorch versions (e.g. 2.14)."""
+    grad_input, grad_weight, grad_bias = saved_tensors
+    if torch.ne(grad_output, torch.tensor(1.0, device=grad_output.device)):
+        grad_input = grad_input * grad_output
+        grad_weight = grad_weight * grad_output
+        grad_bias = grad_bias * grad_output if grad_bias is not None else None
+
+    return grad_input, grad_weight, None, None, None, grad_bias

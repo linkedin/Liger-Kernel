@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from liger_kernel.chunked_loss.fused_linear_unpaired_preference import LigerFusedLinearUnpairedPreferenceBase
+from liger_kernel.chunked_loss.fused_linear_unpaired_preference import _scale_unpaired_preference_grads
 
 
 class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
@@ -68,9 +69,8 @@ class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
 
         return losses.sum() / (full_target.shape[0]), chosen_rewards_sum, rejected_rewards_sum
 
-    @classmethod
+    @staticmethod
     def forward(
-        cls,
         ctx,
         _input,
         weight,
@@ -109,8 +109,8 @@ class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
         Returns:
             torch.Tensor: Computed loss
         """
-        return super().forward(
-            cls=cls,
+        return LigerFusedLinearUnpairedPreferenceBase.forward(
+            cls=LigerFusedLinearKTOFunction,
             ctx=ctx,
             _input=_input,
             weight=weight,
@@ -131,7 +131,7 @@ class LigerFusedLinearKTOFunction(LigerFusedLinearUnpairedPreferenceBase):
 
     @staticmethod
     def backward(ctx, *grad_output):
-        grads = LigerFusedLinearUnpairedPreferenceBase.backward(ctx, grad_output)[:5]
+        grads = _scale_unpaired_preference_grads(ctx.saved_tensors, grad_output[0])
         return (
             *grads,
             None,

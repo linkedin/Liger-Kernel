@@ -2,6 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from liger_kernel.chunked_loss.fused_linear_preference import LigerFusedLinearPreferenceBase
+from liger_kernel.chunked_loss.fused_linear_preference import _scale_preference_grads
 
 
 class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
@@ -152,9 +153,8 @@ class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
 
         return loss, chosen_rewards, rejected_rewards
 
-    @classmethod
+    @staticmethod
     def forward(
-        cls,
         ctx,
         _input,
         weight,
@@ -199,8 +199,8 @@ class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
         Returns:
             torch.Tensor: Computed loss
         """
-        return super().forward(
-            cls=cls,
+        return LigerFusedLinearPreferenceBase.forward(
+            cls=LigerFusedLinearDPOFunction,
             ctx=ctx,
             _input=_input,
             weight=weight,
@@ -224,7 +224,7 @@ class LigerFusedLinearDPOFunction(LigerFusedLinearPreferenceBase):
 
     @staticmethod
     def backward(ctx, *grad_output):
-        grads = LigerFusedLinearPreferenceBase.backward(ctx, grad_output)[:4]
+        grads = _scale_preference_grads(ctx.saved_tensors, grad_output[0])
         return *grads, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 

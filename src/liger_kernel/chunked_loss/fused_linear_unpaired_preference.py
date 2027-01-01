@@ -6,6 +6,17 @@ import torch
 from torch.nn import functional as F
 
 
+def _scale_unpaired_preference_grads(saved_tensors, grad_loss):
+    """Plain helper used by subclass backward methods so AOTAutograd does not trace
+    another autograd.Function.backward(ctx, ...) across PyTorch versions (e.g. 2.14)."""
+    grad_input, grad_weight, grad_bias = saved_tensors
+    if torch.ne(grad_loss, torch.tensor(1.0, device=grad_loss.device)):
+        grad_input = grad_input * grad_loss if grad_input is not None else None
+        grad_weight = grad_weight * grad_loss if grad_weight is not None else None
+        grad_bias = grad_bias * grad_loss if grad_bias is not None else None
+    return grad_input, grad_weight, None, None, grad_bias
+
+
 class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
     @abstractmethod
     def preference_loss_fn(*args, **kwargs):
@@ -193,7 +204,8 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
                 if aux.ndim == 0:
                     aggregated_aux_outputs[i].add_(aux)
 
-        if compiled:
+        use_inner_compile = compiled and not torch.compiler.is_compiling()
+        if use_inner_compile:
             fused_fwd_bwd = torch.compile(fused_fwd_bwd)
 
         # When not paired, use labels to separate chosen and rejected
@@ -218,12 +230,16 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
             (_ref_input_chunks if use_ref_model else [None] * len(_input_chunks)),
             _preference_labels_chunks,
         ):
-            # mark input_chunk, target_chunk, and target dimension 1 (sequence length) as dynamic to prevent torch.compile recompilation
-            torch._dynamo.mark_dynamic(input_chunk, 1)
-            torch._dynamo.mark_dynamic(target_chunk, 1)
-            torch._dynamo.mark_dynamic(target, 1)
-            torch._dynamo.mark_dynamic(ref_input_chunk, 1) if use_ref_model else None
-            torch._dynamo.mark_dynamic(preference_labels_chunk, 1)
+            # Guard both use_inner_compile and is_compiling() here: Dynamo resume frames after
+            # a graph break can re-enter the loop body under tracing with an earlier boolean.
+            if use_inner_compile and not torch.compiler.is_compiling():
+                # mark input_chunk, target_chunk, and target dimension 1 (sequence length) as dynamic to prevent torch.compile recompilation
+                torch._dynamo.mark_dynamic(input_chunk, 1)
+                torch._dynamo.mark_dynamic(target_chunk, 1)
+                torch._dynamo.mark_dynamic(target, 1)
+                if use_ref_model:
+                    torch._dynamo.mark_dynamic(ref_input_chunk, 1)
+                torch._dynamo.mark_dynamic(preference_labels_chunk, 1)
 
             # accumulate loss, gradients, and metrics
             accumulate_chunk(input_chunk, target_chunk, preference_labels_chunk, ref_input_chunk)
@@ -251,13 +267,7 @@ class LigerFusedLinearUnpairedPreferenceBase(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_output):
-        grad_input, grad_weight, grad_bias = ctx.saved_tensors
-        if torch.ne(grad_output[0][0], torch.tensor(1.0, device=grad_output[0][0].device)):
-            grad_input = grad_input * grad_output[0][0] if grad_input is not None else None
-            grad_weight = grad_weight * grad_output[0][0] if grad_weight is not None else None
-            grad_bias = grad_bias * grad_output[0][0] if grad_bias is not None else None
-
-        return grad_input, grad_weight, None, None, grad_bias
+        return _scale_unpaired_preference_grads(ctx.saved_tensors, grad_output[0][0])
 
     @staticmethod
     def chunk_forward(

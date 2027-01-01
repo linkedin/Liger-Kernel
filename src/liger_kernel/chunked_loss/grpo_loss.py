@@ -5,6 +5,7 @@ from typing import Optional
 import torch
 
 from liger_kernel.chunked_loss.fused_linear_ppo import LigerFusedLinearPPOBase
+from liger_kernel.chunked_loss.fused_linear_ppo import _scale_ppo_grads
 
 
 def k3_loss_fn(log_p, log_q):
@@ -270,9 +271,8 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
         metrics.append((is_clipped * attention_mask).sum() / torch.clamp(full_attention_mask.sum(), min=1.0))
         return loss, metrics
 
-    @classmethod
+    @staticmethod
     def forward(
-        cls,
         ctx,
         _input,
         weight,
@@ -360,8 +360,8 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
                 f"Use importance_sampling_level='token' instead."
             )
 
-        return super().forward(
-            cls=cls,
+        return LigerFusedLinearPPOBase.forward(
+            cls=LigerFusedLinearGRPOFunction,
             ctx=ctx,
             _input=_input,
             weight=weight,
@@ -404,11 +404,9 @@ class LigerFusedLinearGRPOFunction(LigerFusedLinearPPOBase):
             grad_output: Gradient of the loss (scalar)
             grad_metrics: Gradients of the metrics (not used in backward computation)
         """
-        grads = LigerFusedLinearPPOBase.backward(ctx, grad_output)
+        grads = _scale_ppo_grads(ctx.saved_tensors, grad_output)
         return (
-            *grads[
-                :6
-            ],  # grad_input, grad_weight, grad_selected_token_ids, grad_attention_mask, grad_advantages, grad_bias
+            *grads,  # grad_input, grad_weight, grad_selected_token_ids, grad_attention_mask, grad_advantages, grad_bias
             None,  # grad_ref_per_token_logps
             None,  # grad_old_per_token_logps
             None,  # grad_ref_input

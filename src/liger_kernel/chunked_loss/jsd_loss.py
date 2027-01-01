@@ -6,6 +6,7 @@ from typing import Union
 import torch
 
 from liger_kernel.chunked_loss.fused_linear_distillation import LigerFusedLinearDistillationBase
+from liger_kernel.chunked_loss.fused_linear_distillation import _scale_distillation_grads
 
 
 def _log_normalizer(logits, max_logits):
@@ -107,9 +108,8 @@ class LigerFusedLinearJSDFunction(LigerFusedLinearDistillationBase):
 
         return jsd_loss.sum()
 
-    @classmethod
+    @staticmethod
     def forward(
-        cls,
         ctx,
         student_input: torch.Tensor,
         student_weight: torch.Tensor,
@@ -146,8 +146,8 @@ class LigerFusedLinearJSDFunction(LigerFusedLinearDistillationBase):
         Returns:
             torch.Tensor: Computed loss, or tuple (loss, soft_loss, hard_loss) if return_soft_hard_loss=True
         """
-        return super().forward(
-            cls=cls,
+        return LigerFusedLinearDistillationBase.forward(
+            cls=LigerFusedLinearJSDFunction,
             ctx=ctx,
             student_input=student_input,
             student_weight=student_weight,
@@ -168,7 +168,7 @@ class LigerFusedLinearJSDFunction(LigerFusedLinearDistillationBase):
 
     @staticmethod
     def backward(ctx, grad_output, *args):
-        grads = LigerFusedLinearDistillationBase.backward(ctx, grad_output, *args)[:6]
+        grads = _scale_distillation_grads(ctx.saved_tensors, grad_output)
 
         return (
             *grads,
