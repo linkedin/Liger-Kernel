@@ -165,3 +165,73 @@ def test_dominant_entry_does_not_collapse(V, dtype, rtol):
     liger_softmax(_input).backward(dy)
 
     assert_grad_close_per_row(_input.grad, _ref.grad, rtol)
+
+
+@pytest.mark.parametrize(
+    "dtype, n_cols, fwd_block, fwd_warps, fwd_multi, expected_block, expected_warps, expected_multi",
+    [
+        (torch.bfloat16, 1024, 1024, 4, False, 1024, 4, False),
+        (torch.bfloat16, 4096, 4096, 8, False, 4096, 8, False),
+        (torch.bfloat16, 8192, 8192, 16, False, 8192, 8, False),
+        (torch.bfloat16, 16384, 16384, 16, False, 16384, 8, False),
+        (torch.bfloat16, 32768, 32768, 16, False, 16384, 8, True),
+        (torch.bfloat16, 65536, 65536, 16, False, 16384, 8, True),
+        (torch.bfloat16, 151936, 65536, 16, True, 16384, 8, True),
+        (torch.float32, 32768, 32768, 16, False, 32768, 16, False),
+        (torch.float32, 65536, 65536, 16, False, 16384, 8, True),
+        (torch.float32, 151936, 65536, 16, True, 16384, 8, True),
+    ],
+)
+def test_softmax_backward_launch_config_hip_wave64(
+    monkeypatch, dtype, n_cols, fwd_block, fwd_warps, fwd_multi, expected_block, expected_warps, expected_multi
+):
+    from liger_kernel.ops import softmax as softmax_ops
+
+    monkeypatch.setattr(softmax_ops, "is_hip", lambda: True)
+    monkeypatch.setattr(softmax_ops, "_is_hip_wave64", lambda: True)
+    block_size, num_warps, use_multi_block = softmax_ops._resolve_backward_launch_config(
+        n_cols, fwd_block, fwd_warps, fwd_multi, dtype=dtype
+    )
+    assert (block_size, num_warps, use_multi_block) == (expected_block, expected_warps, expected_multi)
+
+
+@pytest.mark.parametrize(
+    "dtype, n_cols, fwd_block, fwd_warps, fwd_multi, expected_block, expected_warps, expected_multi",
+    [
+        (torch.bfloat16, 16384, 16384, 16, False, 16384, 16, False),
+        (torch.bfloat16, 65536, 65536, 16, False, 16384, 16, True),
+        (torch.float32, 32768, 32768, 16, False, 32768, 16, False),
+        (torch.float32, 151936, 65536, 16, True, 16384, 16, True),
+    ],
+)
+def test_softmax_backward_launch_config_hip_wave32_preserves_warps(
+    monkeypatch, dtype, n_cols, fwd_block, fwd_warps, fwd_multi, expected_block, expected_warps, expected_multi
+):
+    from liger_kernel.ops import softmax as softmax_ops
+
+    monkeypatch.setattr(softmax_ops, "is_hip", lambda: True)
+    monkeypatch.setattr(softmax_ops, "_is_hip_wave64", lambda: False)
+    block_size, num_warps, use_multi_block = softmax_ops._resolve_backward_launch_config(
+        n_cols, fwd_block, fwd_warps, fwd_multi, dtype=dtype
+    )
+    assert (block_size, num_warps, use_multi_block) == (expected_block, expected_warps, expected_multi)
+
+
+@pytest.mark.parametrize(
+    "n_cols, fwd_block, fwd_warps, fwd_multi, expected_multi",
+    [
+        (4096, 4096, 8, False, False),
+        (65536, 65536, 32, False, False),
+        (151936, 65536, 32, True, True),
+    ],
+)
+def test_softmax_backward_launch_config_cuda_unchanged(
+    monkeypatch, n_cols, fwd_block, fwd_warps, fwd_multi, expected_multi
+):
+    from liger_kernel.ops import softmax as softmax_ops
+
+    monkeypatch.setattr(softmax_ops, "is_hip", lambda: False)
+    block_size, num_warps, use_multi_block = softmax_ops._resolve_backward_launch_config(
+        n_cols, fwd_block, fwd_warps, fwd_multi
+    )
+    assert (block_size, num_warps, use_multi_block) == (fwd_block, fwd_warps, expected_multi)
