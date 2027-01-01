@@ -128,6 +128,10 @@ def _score_centering_kernel(
     X_ptr += row * X_stride
     ids_ptr += row * ids_stride
     sampler_topk_logps_ptr += row * sampler_topk_logps_stride
+    # Pin Python float scalars to fp32 so torch.compile/Inductor does not promote the loop to fp64.
+    inv_temperature = tl.cast(inv_temperature, tl.float32)
+    grad_scale = tl.cast(grad_scale, tl.float32)
+    eps = tl.cast(eps, tl.float32)
 
     # online logsumexp, plus sum(exp(z - m) * z) for the entropy
     m = float("-inf")

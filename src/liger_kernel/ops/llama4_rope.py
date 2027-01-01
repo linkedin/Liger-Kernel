@@ -54,6 +54,8 @@ def _llama4_rope_kernel(
     q_base = q_ptr + base_offset * q_row_stride
     k_base = k_ptr + base_offset * k_row_stride
     freq_base = seq_idx * freqs_row_stride
+    # Pin Python float scalar to fp32 so torch.compile/Inductor does not promote rotations to fp64.
+    imag_sign = tl.cast(imag_sign, tl.float32)
 
     # Tiling over dim/2
     for d_start in tl.static_range(0, head_dim_half, BLOCK_SIZE):

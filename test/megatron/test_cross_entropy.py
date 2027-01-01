@@ -732,3 +732,61 @@ def test_tp_vocab_parallel_ce_parity(tp_size, s, b, v_global, formula, mode, lab
             nprocs=tp_size,
             join=True,
         )
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
+def test_vocab_parallel_ce_torch_compile_matches_eager(label_smoothing):
+    from liger_kernel.ops.vocab_parallel_cross_entropy import LigerVocabParallelCEFunction
+
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    x = torch.randn(16, 2, 4096, device=device, dtype=torch.bfloat16)
+    tgt = torch.randint(0, 4096, (16, 2), device=device)
+
+    def fn(logits):
+        return LigerVocabParallelCEFunction.apply(logits, tgt, None, -100, label_smoothing, "pytorch", "global").mean()
+
+    compiled = torch.compile(fn, fullgraph=True)
+    x1 = x.detach().clone().requires_grad_(True)
+    x2 = x.detach().clone().requires_grad_(True)
+    out1 = fn(x1)
+    out2 = compiled(x2)
+    out1.backward()
+    out2.backward()
+    torch.testing.assert_close(out2, out1)
+    torch.testing.assert_close(x2.grad, x1.grad)
+
+
+@pytest.mark.parametrize("has_label_smoothing", [False, True])
+def test_vocab_parallel_ce_backward_no_fp64_in_ttir(has_label_smoothing):
+    import re
+
+    import triton
+
+    from triton.compiler import ASTSource
+    from triton.compiler import compile as triton_compile
+
+    from liger_kernel.ops.vocab_parallel_cross_entropy import liger_vocab_parallel_ce_backward_kernel
+
+    sig = dict(
+        EXP_ptr="*fp32",
+        EXP_stride="i64",
+        sum_exp_ptr="*fp32",
+        sum_exp_others_ptr="*fp32",
+        Y_ptr="*i64",
+        grad_out_ptr="*fp32",
+        vocab_start="i32",
+        n_cols="i32",
+        ignore_index="i32",
+        alpha_eff="fp64",
+        eps_eff="fp64",
+    )
+    src = ASTSource(
+        liger_vocab_parallel_ce_backward_kernel,
+        signature=sig,
+        constexprs=dict(HAS_LABEL_SMOOTHING=has_label_smoothing, BLOCK_SIZE=1024),
+    )
+    target = triton.runtime.driver.active.get_current_target()
+    ttir = str(triton_compile(src, target=target, options=dict(num_warps=4)).asm["ttir"])
+    assert not re.search(r"(arith\.(mul|add|sub|div)f|math\.\w+).*f64", ttir)

@@ -163,6 +163,9 @@ def liger_vocab_parallel_ce_backward_kernel(
     y_local = y_global - vocab_start
     sum_exp_global = tl.load(sum_exp_ptr + program_id)
     grad_out = tl.load(grad_out_ptr + program_id).cast(tl.float32)
+    # Pin Python float scalars to fp32 so torch.compile/Inductor does not promote the loop to fp64.
+    alpha_eff = tl.cast(alpha_eff, tl.float32)
+    eps_eff = tl.cast(eps_eff, tl.float32)
     # softmax(x_y) - (1 - alpha), with softmax(x_y) - 1 taken from the other classes to avoid the cancellation
     grad_target = alpha_eff - tl.load(sum_exp_others_ptr + program_id) / sum_exp_global
     if HAS_LABEL_SMOOTHING:

@@ -219,3 +219,65 @@ def test_row_offset_does_not_wrap_int32(bsz, seq_len, num_q_heads, num_kv_heads,
     ref_q, ref_k = apply_rotary_emb(q_last, k_last, freqs_cis[:, -1:])
     assert torch.allclose(q_out[:, -1:].float(), ref_q, atol=1e-1, rtol=1e-5)
     assert torch.allclose(k_out[:, -1:].float(), ref_k, atol=1e-1, rtol=1e-5)
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
+def test_llama4_rope_torch_compile_matches_eager():
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    q = torch.randn(2, 512, 16, 128, device=device, dtype=torch.bfloat16)
+    k = torch.randn(2, 512, 8, 128, device=device, dtype=torch.bfloat16)
+    freqs = torch.polar(torch.ones(512, 64, device=device), torch.randn(512, 64, device=device))
+    dq = torch.randn_like(q)
+    dk = torch.randn_like(k)
+
+    def fn(a, b):
+        return LigerLlama4RopeFunction.apply(a, b, freqs)
+
+    compiled = torch.compile(fn, fullgraph=True)
+
+    q1, k1 = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+    qe, ke = fn(q1, k1)
+    torch.autograd.backward((qe, ke), (dq.clone(), dk.clone()))
+
+    q2, k2 = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+    qc, kc = compiled(q2, k2)
+    torch.autograd.backward((qc, kc), (dq.clone(), dk.clone()))
+
+    assert torch.equal(qc, qe)
+    assert torch.equal(kc, ke)
+    assert torch.equal(q2.grad, q1.grad)
+    assert torch.equal(k2.grad, k1.grad)
+
+
+def test_llama4_rope_no_fp64_in_ttir():
+    import re
+
+    import triton
+
+    from triton.compiler import ASTSource
+    from triton.compiler import compile as triton_compile
+
+    from liger_kernel.ops.llama4_rope import _llama4_rope_kernel
+
+    sig = dict(
+        q_ptr="*bf16",
+        k_ptr="*bf16",
+        freqs_complex_ptr="*fp32",
+        q_row_stride="i64",
+        k_row_stride="i64",
+        q_head_stride="i64",
+        k_head_stride="i64",
+        freqs_row_stride="i64",
+        seq_len="i32",
+        batch_size="i32",
+        imag_sign="fp64",
+    )
+    src = ASTSource(
+        _llama4_rope_kernel,
+        signature=sig,
+        constexprs=dict(head_dim_half=64, n_q_heads=16, n_k_heads=8, BLOCK_SIZE=64),
+    )
+    target = triton.runtime.driver.active.get_current_target()
+    ttir = str(triton_compile(src, target=target, options=dict(num_warps=4)).asm["ttir"])
+    assert not re.search(r"(arith\.(mul|add|sub|div)f|math\.\w+).*f64", ttir)
