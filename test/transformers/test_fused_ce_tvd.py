@@ -217,3 +217,59 @@ def test_dominant_target_does_not_collapse(dtype, rtol):
     assert_cross_entropy_does_not_collapse(
         lambda x, y, reduction: LigerFusedCETVDFunction.apply(x, torch.randn_like(x), y)[0], dtype, rtol, device
     )
+
+
+@pytest.mark.parametrize(
+    "BT, V",
+    [
+        (1, 128),  # BT < SM count
+        (3, 151937),  # BT < L2-pinned grid size on large non-aligned vocab
+        (512, 151936),  # persistent multi-wave L2-pinned regime
+    ],
+)
+@pytest.mark.parametrize(*_DTYPE_PARAMS)
+def test_persistent_l2_pinned_regimes(BT, V, dtype, atol, rtol):
+    """Exercise persistent strided loops, tail masks, and ignored rows in the L2-pinned regime."""
+    torch.manual_seed(42)
+    student = torch.randn(BT, V, device=device, dtype=dtype)
+    teacher = torch.randn(BT, V, device=device, dtype=dtype)
+    target = torch.randint(0, V, (BT,), device=device, dtype=torch.long)
+    if BT >= 3:
+        target[1] = -100
+        target[-1] = -100
+
+    grad_ce = torch.randn(BT, device=device, dtype=torch.float32)
+    grad_tvd = torch.randn(BT, device=device, dtype=torch.float32)
+
+    student_ref = student.clone().requires_grad_(True)
+    ce_ref, tvd_ref = torch_ce_tvd(student_ref, teacher, target)
+    (ce_ref * grad_ce + tvd_ref * grad_tvd).sum().backward()
+
+    student_liger = student.clone().requires_grad_(True)
+    ce, tvd = LigerFusedCETVDFunction.apply(student_liger, teacher, target)
+    (ce * grad_ce + tvd * grad_tvd).sum().backward()
+
+    assert torch.allclose(ce, ce_ref, atol=atol, rtol=rtol)
+    assert torch.allclose(tvd, tvd_ref, atol=atol, rtol=rtol)
+    assert torch.allclose(student_liger.grad, student_ref.grad, atol=atol, rtol=rtol)
+
+
+def test_empty_batch_and_all_ignored():
+    """Empty BT=0 and all-ignored rows return zero loss and zero gradients."""
+    student_empty = torch.empty(0, 1024, device=device, dtype=torch.float32, requires_grad=True)
+    teacher_empty = torch.empty(0, 1024, device=device, dtype=torch.float32)
+    target_empty = torch.empty(0, device=device, dtype=torch.long)
+
+    ce, tvd = LigerFusedCETVDFunction.apply(student_empty, teacher_empty, target_empty)
+    assert ce.shape == (0,) and tvd.shape == (0,)
+    (ce.sum() + tvd.sum()).backward()
+    assert student_empty.grad is not None and student_empty.grad.shape == (0, 1024)
+
+    student = torch.randn(8, 4096, device=device, dtype=torch.float32, requires_grad=True)
+    teacher = torch.randn(8, 4096, device=device, dtype=torch.float32)
+    target = torch.full((8,), -100, device=device, dtype=torch.long)
+    ce, tvd = LigerFusedCETVDFunction.apply(student, teacher, target, -100)
+    assert torch.equal(ce, torch.zeros_like(ce))
+    assert torch.equal(tvd, torch.zeros_like(tvd))
+    (ce.sum() + tvd.sum()).backward()
+    assert torch.equal(student.grad, torch.zeros_like(student.grad))
