@@ -59,7 +59,8 @@ class TorchMultiTokenAttention(torch.nn.Module):
         s_inf = scores.masked_fill(~mask, inf)
         probs = F.softmax(s_inf, dim=-1)
         probs = F.pad(probs, (self.K // 2, self.K // 2, self.K - 1, 0))
-        out_c = F.conv2d(probs, self.weight, self.bias, groups=self.groups)
+        with torch.backends.cudnn.flags(allow_tf32=False):
+            out_c = F.conv2d(probs, self.weight, self.bias, groups=self.groups)
         return out_c.masked_fill(~mask, zero)
 
 
@@ -127,7 +128,8 @@ def test_multi_token_attention_correctness(B, C_in, C_out, L, K, groups, bias, d
     loss1 = out1.sum()
     loss2 = out2.sum()
     loss1.backward()
-    loss2.backward()
+    with torch.backends.cudnn.flags(allow_tf32=False):
+        loss2.backward()
 
     assert_verbose_allclose(scores1.grad, scores2.grad, atol=atol, rtol=rtol)
     assert_verbose_allclose(liger_attn.weight.grad, ref_attn.weight.grad, atol=atol, rtol=rtol)
@@ -196,7 +198,8 @@ def test_multi_token_attention_functional(B, C_in, C_out, L, K, groups, bias, dt
     loss1 = out1.sum()
     loss2 = out2.sum()
     loss1.backward()
-    loss2.backward()
+    with torch.backends.cudnn.flags(allow_tf32=False):
+        loss2.backward()
 
     assert_verbose_allclose(scores1.grad, scores2.grad, atol=atol, rtol=rtol)
     assert_verbose_allclose(weight1.grad, ref_attn.weight.grad, atol=atol, rtol=rtol)
@@ -225,7 +228,8 @@ class TorchSparseMultiTokenAttention(TorchMultiTokenAttention):
         tau = torch.where(k_sparsemax == 0, torch.full_like(tau, float("inf")), tau)
         probs = torch.clamp(z - tau, min=0)
         probs = F.pad(probs, (self.K // 2, self.K // 2, self.K - 1, 0))
-        out_c = F.conv2d(probs, self.weight, self.bias, groups=self.groups)
+        with torch.backends.cudnn.flags(allow_tf32=False):
+            out_c = F.conv2d(probs, self.weight, self.bias, groups=self.groups)
         return out_c.masked_fill(~mask, zero)
 
 
@@ -355,3 +359,119 @@ def test_sparse_multi_token_attention_functional(B, C_in, C_out, L, K, groups, b
     assert_verbose_allclose(weight1.grad, ref_attn.weight.grad, atol=atol, rtol=rtol)
     if bias:
         assert_verbose_allclose(bias1.grad, ref_attn.bias.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(device == "xpu", reason="Skip for xpu")
+@pytest.mark.parametrize(
+    "B,C_in,C_out,L,K,stride,padding,dilation,groups",
+    [
+        (2, 4, 6, 128, 3, 1, 1, 1, 1),  # fused 3x3 path, C_in != C_out
+        (2, 8, 8, 256, 3, 1, 1, 1, 1),  # fused 3x3 path, BF16/FP32 benchmark shape
+        (1, 2, 4, 130, 3, 1, 1, 1, 1),  # non-aligned L on fused 3x3 path
+        (1, 2, 2, 2100, 3, 1, 1, 1, 1),  # tiled causal softmax (L > 2048) + fused 3x3
+        (2, 4, 6, 128, 5, 1, 2, 1, 1),  # K=5 general path + flipped-weight dInput
+        (2, 4, 4, 128, 3, 1, 1, 1, 2),  # groups=2 general path
+        (1, 2, 2, 1, 3, 1, 1, 1, 1),  # L=1 boundary
+    ],
+)
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-4, 1e-4),
+        pytest.param(
+            torch.bfloat16,
+            2e-2,
+            2e-2,
+            marks=pytest.mark.skipif(
+                not supports_bfloat16(),
+                reason="bfloat16 not supported on this device",
+            ),
+        ),
+    ],
+)
+def test_multi_token_attention_fused_and_edge_shapes(
+    B, C_in, C_out, L, K, stride, padding, dilation, groups, bias, dtype, atol, rtol
+):
+    set_seed(123)
+    scores = torch.randn(B, C_in, L, L, device=device, dtype=dtype)
+    weight = torch.randn(C_out, C_in // groups, K, K, device=device, dtype=dtype) * 0.2
+    bias_t = torch.randn(C_out, device=device, dtype=dtype) * 0.1 if bias else None
+
+    scores1 = scores.detach().clone().requires_grad_(True)
+    weight1 = weight.detach().clone().requires_grad_(True)
+    bias1 = bias_t.detach().clone().requires_grad_(True) if bias else None
+
+    scores2 = scores.detach().clone().requires_grad_(True)
+    weight2 = weight.detach().clone().requires_grad_(True)
+    bias2 = bias_t.detach().clone().requires_grad_(True) if bias else None
+
+    out1 = liger_multi_token_attention(
+        scores1,
+        weight1,
+        bias1,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=groups,
+    )
+
+    mask = _make_mask(L, device)
+    s_inf = scores2.masked_fill(~mask, -1e9)
+    probs = F.softmax(s_inf, dim=-1)
+    pad_top = dilation * (K - 1)
+    pad_bot = 2 * padding - pad_top
+    probs = F.pad(probs, (0, 0, pad_top, pad_bot))
+    with torch.backends.cudnn.flags(allow_tf32=False):
+        out2 = F.conv2d(
+            probs,
+            weight2,
+            bias2,
+            stride=stride,
+            padding=(0, padding),
+            dilation=dilation,
+            groups=groups,
+        ).masked_fill(~mask, 0.0)
+
+    assert_verbose_allclose(out1, out2, atol=atol, rtol=rtol)
+
+    grad_out = torch.randn_like(out1)
+    with torch.backends.cudnn.flags(allow_tf32=False):
+        out1.backward(grad_out)
+        out2.backward(grad_out.clone())
+
+    assert_verbose_allclose(scores1.grad, scores2.grad, atol=atol, rtol=rtol)
+    assert_verbose_allclose(weight1.grad, weight2.grad, atol=atol, rtol=rtol)
+    if bias:
+        assert_verbose_allclose(bias1.grad, bias2.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(device == "xpu", reason="Skip for xpu")
+def test_multi_token_attention_determinism():
+    set_seed(7)
+    B, C, L, K = 2, 4, 192, 3
+    scores = torch.randn(B, C, L, L, device=device, dtype=torch.float32)
+    weight = torch.randn(C, C, K, K, device=device, dtype=torch.float32) * 0.2
+    bias = torch.randn(C, device=device, dtype=torch.float32) * 0.1
+    grad_out = torch.randn(B, C, L, L, device=device, dtype=torch.float32)
+
+    s1, w1, b1 = (
+        scores.clone().requires_grad_(True),
+        weight.clone().requires_grad_(True),
+        bias.clone().requires_grad_(True),
+    )
+    s2, w2, b2 = (
+        scores.clone().requires_grad_(True),
+        weight.clone().requires_grad_(True),
+        bias.clone().requires_grad_(True),
+    )
+
+    out1 = liger_multi_token_attention(s1, w1, b1, stride=1, padding=1)
+    out1.backward(grad_out)
+    out2 = liger_multi_token_attention(s2, w2, b2, stride=1, padding=1)
+    out2.backward(grad_out)
+
+    assert torch.equal(out1, out2)
+    assert torch.equal(s1.grad, s2.grad)
+    assert torch.equal(w1.grad, w2.grad)
+    assert torch.equal(b1.grad, b2.grad)
