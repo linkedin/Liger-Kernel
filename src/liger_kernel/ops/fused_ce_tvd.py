@@ -29,6 +29,44 @@ from liger_kernel.ops.utils import target_nll
 # row. Matching ops/tvd.py keeps register pressure comparable.
 MAX_FUSED_SIZE = 65536 // 4
 
+# Cache (L2_cache_size, multi_processor_count) per CUDA device index.
+_DEVICE_HW_INFO_CACHE: dict[int, tuple[int, int]] = {}
+
+
+def _get_device_hw_info(device: torch.device) -> tuple[int, int]:
+    if device.type != "cuda":
+        return 0, 0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    info = _DEVICE_HW_INFO_CACHE.get(idx)
+    if info is None:
+        props = torch.cuda.get_device_properties(idx)
+        l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+        sm_count = int(getattr(props, "multi_processor_count", 0) or 0)
+        info = (l2_bytes, sm_count)
+        _DEVICE_HW_INFO_CACHE[idx] = info
+    return info
+
+
+def _get_forward_grid_size(
+    device: torch.device, BT: int, V: int, student_elem_bytes: int, teacher_elem_bytes: int
+) -> int:
+    """Size the persistent forward grid so active rows fit inside the device L2 cache.
+
+    The two-pass online softmax + TVD kernel reads each row's student and teacher
+    logits twice. Launching ``BT`` blocks concurrently thrashes L2 on large
+    vocabularies (e.g., 128K-256K), doubling HBM traffic when Pass 2 misses.
+    Capping concurrent blocks to ``min(BT, sm_count, L2_cache_size // row_bytes)``
+    keeps Pass 1 outputs resident in L2 (via ``evict_last``) for Pass 2
+    (``evict_first``), turning Pass 2 into an L2 hit without regressing small
+    vocabularies where all SMs already fit in L2.
+    """
+    row_bytes = V * (student_elem_bytes + teacher_elem_bytes)
+    l2_bytes, sm_count = _get_device_hw_info(device)
+    if l2_bytes > 0 and sm_count > 0 and row_bytes > 0:
+        l2_rows = max(1, l2_bytes // row_bytes)
+        return min(BT, sm_count, l2_rows)
+    return BT
+
 
 def get_num_warps(BLOCK_SIZE: int) -> int:
     num_warps = 4
@@ -54,98 +92,111 @@ def _fused_ce_tvd_forward_kernel(
     student_lse_ptr,
     teacher_lse_ptr,
     sigma_ptr,
+    n_rows,
     n_cols,
     ignore_index: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """One program per token row.
+    """Persistent L2-pinned forward kernel for per-token CE + TVD.
 
-    Writes the per-token CE and TVD alongside the three scalars the backward
-    pass needs to rebuild both distributions: the two log-sum-exps and
-    ``sigma = sum_v p_v * sign(p_v - q_v)``, the softmax-Jacobian correction.
+    Each program processes rows strided by ``num_programs`` so the number of
+    concurrently active rows matches the device L2 capacity. Pass 1 marks
+    loads ``evict_last`` to retain them in L2 for Pass 2, and Pass 2 marks
+    loads ``evict_first`` to release cache lines immediately after reduction.
     """
-    pid = tl.program_id(0).to(tl.int64)
-    student_ptr += pid * student_stride
-    teacher_ptr += pid * teacher_stride
-
-    target = tl.load(target_ptr + pid)
-    if target == ignore_index:
-        tl.store(ce_ptr + pid, 0.0)
-        tl.store(tvd_ptr + pid, 0.0)
-        # Sentinel log-sum-exps are never consumed: backward returns early on
-        # the same predicate.
-        tl.store(student_lse_ptr + pid, 0.0)
-        tl.store(teacher_lse_ptr + pid, 0.0)
-        tl.store(sigma_ptr + pid, 0.0)
-        return
-
+    start_pid = tl.program_id(0).to(tl.int64)
+    num_programs = tl.num_programs(0).to(tl.int64)
+    s_stride = tl.cast(student_stride, tl.int64)
+    t_stride = tl.cast(teacher_stride, tl.int64)
     base_offsets = tl.arange(0, BLOCK_SIZE)
 
-    # Pass 1: online max / sum-exp for both rows at once.
-    student_max = -float("inf")
-    student_sumexp = 0.0
-    # Without the target term, so the CE survives once p_target rounds to 1.
-    student_sumexp_others = 0.0
-    teacher_max = -float("inf")
-    teacher_sumexp = 0.0
+    for pid in range(start_pid, n_rows, num_programs):
+        s_row = student_ptr + pid * s_stride
+        t_row = teacher_ptr + pid * t_stride
 
-    for i in range(0, n_cols, BLOCK_SIZE):
-        offsets = i + base_offsets
-        mask = offsets < n_cols
+        target = tl.load(target_ptr + pid)
+        if target == ignore_index:
+            tl.store(ce_ptr + pid, 0.0)
+            tl.store(tvd_ptr + pid, 0.0)
+            # Sentinel log-sum-exps are never consumed: backward returns early on
+            # the same predicate.
+            tl.store(student_lse_ptr + pid, 0.0)
+            tl.store(teacher_lse_ptr + pid, 0.0)
+            tl.store(sigma_ptr + pid, 0.0)
+        else:
+            # Pass 1: online max / sum-exp for both rows at once.
+            student_max = -float("inf")
+            student_sumexp = 0.0
+            # Without the target term, so the CE survives once p_target rounds to 1.
+            student_sumexp_others = 0.0
+            teacher_max = -float("inf")
+            teacher_sumexp = 0.0
 
-        student = tl.load(student_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-        teacher = tl.load(teacher_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+            for i in range(0, n_cols, BLOCK_SIZE):
+                offsets = i + base_offsets
+                mask = offsets < n_cols
 
-        student_block_max = tl.max(student, axis=0)
-        new_student_max = tl.maximum(student_max, student_block_max)
-        student_scale = tl.exp(student_max - new_student_max)
-        student_exp = tl.exp(student - new_student_max)
-        student_sumexp = student_sumexp * student_scale + tl.sum(student_exp, axis=0)
-        student_sumexp_others = student_sumexp_others * student_scale + tl.sum(
-            tl.where(offsets != target, student_exp, 0.0), axis=0
-        )
-        student_max = new_student_max
+                student = tl.load(s_row + offsets, mask=mask, other=-float("inf"), eviction_policy="evict_last").to(
+                    tl.float32
+                )
+                teacher = tl.load(t_row + offsets, mask=mask, other=-float("inf"), eviction_policy="evict_last").to(
+                    tl.float32
+                )
 
-        teacher_block_max = tl.max(teacher, axis=0)
-        new_teacher_max = tl.maximum(teacher_max, teacher_block_max)
-        teacher_sumexp = teacher_sumexp * tl.exp(teacher_max - new_teacher_max) + tl.sum(
-            tl.exp(teacher - new_teacher_max), axis=0
-        )
-        teacher_max = new_teacher_max
+                student_block_max = tl.max(student, axis=0)
+                new_student_max = tl.maximum(student_max, student_block_max)
+                student_scale = tl.exp(student_max - new_student_max)
+                student_exp = tl.exp(student - new_student_max)
+                student_sumexp = student_sumexp * student_scale + tl.sum(student_exp, axis=0)
+                student_sumexp_others = student_sumexp_others * student_scale + tl.sum(
+                    tl.where(offsets != target, student_exp, 0.0), axis=0
+                )
+                student_max = new_student_max
 
-    student_lse = student_max + tl.log(student_sumexp)
-    teacher_lse = teacher_max + tl.log(teacher_sumexp)
+                teacher_block_max = tl.max(teacher, axis=0)
+                new_teacher_max = tl.maximum(teacher_max, teacher_block_max)
+                teacher_sumexp = teacher_sumexp * tl.exp(teacher_max - new_teacher_max) + tl.sum(
+                    tl.exp(teacher - new_teacher_max), axis=0
+                )
+                teacher_max = new_teacher_max
 
-    # Pass 2: total variation and the Jacobian correction scalar.
-    abs_diff_sum = 0.0
-    sigma = 0.0
-    for i in range(0, n_cols, BLOCK_SIZE):
-        offsets = i + base_offsets
-        mask = offsets < n_cols
+            student_lse = student_max + tl.log(student_sumexp)
+            teacher_lse = teacher_max + tl.log(teacher_sumexp)
 
-        student = tl.load(student_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-        teacher = tl.load(teacher_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+            # Pass 2: total variation and the Jacobian correction scalar.
+            abs_diff_sum = 0.0
+            sigma = 0.0
+            for i in range(0, n_cols, BLOCK_SIZE):
+                offsets = i + base_offsets
+                mask = offsets < n_cols
 
-        # Masked lanes carry -inf, so both probabilities vanish and contribute
-        # nothing to either accumulator.
-        p = tl.exp(student - student_lse)
-        q = tl.exp(teacher - teacher_lse)
+                student = tl.load(s_row + offsets, mask=mask, other=-float("inf"), eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                teacher = tl.load(t_row + offsets, mask=mask, other=-float("inf"), eviction_policy="evict_first").to(
+                    tl.float32
+                )
 
-        diff = p - q
-        # sign() with a zero subgradient at ties, matching torch.abs backward so
-        # the eager reference and this kernel agree exactly.
-        sign = tl.where(diff > 0, 1.0, tl.where(diff < 0, -1.0, 0.0))
+                # Masked lanes carry -inf, so both probabilities vanish and contribute
+                # nothing to either accumulator.
+                p = tl.exp(student - student_lse)
+                q = tl.exp(teacher - teacher_lse)
 
-        abs_diff_sum += tl.sum(tl.abs(diff), axis=0)
-        sigma += tl.sum(p * sign, axis=0)
+                diff = p - q
+                # sign() with a zero subgradient at ties, matching torch.abs backward so
+                # the eager reference and this kernel agree exactly.
+                sign = tl.where(diff > 0, 1.0, tl.where(diff < 0, -1.0, 0.0))
 
-    student_at_target = tl.load(student_ptr + target).to(tl.float32)
+                abs_diff_sum += tl.sum(tl.abs(diff), axis=0)
+                sigma += tl.sum(p * sign, axis=0)
 
-    tl.store(ce_ptr + pid, target_nll(student_at_target, student_max, student_sumexp_others))
-    tl.store(tvd_ptr + pid, 0.5 * abs_diff_sum)
-    tl.store(student_lse_ptr + pid, student_lse)
-    tl.store(teacher_lse_ptr + pid, teacher_lse)
-    tl.store(sigma_ptr + pid, sigma)
+            student_at_target = tl.load(s_row + tl.cast(target, tl.int64)).to(tl.float32)
+
+            tl.store(ce_ptr + pid, target_nll(student_at_target, student_max, student_sumexp_others))
+            tl.store(tvd_ptr + pid, 0.5 * abs_diff_sum)
+            tl.store(student_lse_ptr + pid, student_lse)
+            tl.store(teacher_lse_ptr + pid, teacher_lse)
+            tl.store(sigma_ptr + pid, sigma)
 
 
 @triton.jit
@@ -178,9 +229,9 @@ def _fused_ce_tvd_backward_kernel(
     term is the ``sigma`` scalar the forward pass already reduced.
     """
     pid = tl.program_id(0).to(tl.int64)
-    student_ptr += pid * student_stride
-    teacher_ptr += pid * teacher_stride
-    grad_student_ptr += pid * grad_student_stride
+    student_ptr += pid * tl.cast(student_stride, tl.int64)
+    teacher_ptr += pid * tl.cast(teacher_stride, tl.int64)
+    grad_student_ptr += pid * tl.cast(grad_student_stride, tl.int64)
 
     base_offsets = tl.arange(0, BLOCK_SIZE)
 
@@ -225,17 +276,23 @@ def fused_ce_tvd_forward(
 ):
     BT, V = student_logits.shape
 
-    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
-    num_warps = get_num_warps(BLOCK_SIZE)
-
     ce = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
     tvd = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
     student_lse = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
     teacher_lse = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
     sigma = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
 
+    if BT == 0:
+        return ce, tvd, student_lse, teacher_lse, sigma
+
+    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+    num_warps = get_num_warps(BLOCK_SIZE)
+    grid_size = _get_forward_grid_size(
+        student_logits.device, BT, V, student_logits.element_size(), teacher_logits.element_size()
+    )
+
     with device_context(student_logits.device):
-        _fused_ce_tvd_forward_kernel[(BT,)](
+        _fused_ce_tvd_forward_kernel[(grid_size,)](
             student_logits,
             student_logits.stride(0),
             teacher_logits,
@@ -246,6 +303,7 @@ def fused_ce_tvd_forward(
             student_lse,
             teacher_lse,
             sigma,
+            BT,
             V,
             ignore_index=ignore_index,
             BLOCK_SIZE=BLOCK_SIZE,
@@ -269,10 +327,12 @@ def fused_ce_tvd_backward(
 ) -> torch.Tensor:
     BT, V = student_logits.shape
 
+    grad_student = torch.empty_like(student_logits)
+    if BT == 0:
+        return grad_student
+
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
     num_warps = get_num_warps(BLOCK_SIZE)
-
-    grad_student = torch.empty_like(student_logits)
 
     with device_context(student_logits.device):
         _fused_ce_tvd_backward_kernel[(BT,)](
